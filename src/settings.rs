@@ -258,24 +258,45 @@ fn layout_providers() {
             .map(|p| Layout { fields: p.fields.clone(), labels: p.labels.clone(), help: p.help, toggle: p.toggle, up: p.up, down: p.down, status: p.status, header: p.header })
             .collect()
     });
+    // Repintar la zona anterior y la nueva de cada marco al mover: el
+    // padre dibuja FRAMES, que no se mueve solo con el EDIT.
+    let mut repainted: Vec<(RECT, RECT)> = Vec::new();
     for (idx, p) in snapshot.iter().enumerate().rev() {
         let top = PROV_TOP + idx as i32 * PROV_STEP;
         let two = p.fields.len() > 1;
         // Campos: el último primero, para que el primero quede el último en Z.
         for (fi, h) in p.fields.iter().enumerate().rev() {
             let (x, w) = if !two { (200, 500) } else if fi == 0 { (200, 240) } else { (452, 248) };
+            let new_frame = RECT { left: s(x), top: s(top + 66), right: s(x + w), bottom: s(top + 98) };
+            let old_frame = FRAMES.with_borrow(|v| v.iter().find(|(fh, _)| fh == h).map(|(_, r)| *r));
             move_hwnd(*h, x + 10, top + 66 + edit_y_off, w - 20, edit_h);
+            FRAMES.with_borrow_mut(|v| {
+                if let Some(entry) = v.iter_mut().find(|(fh, _)| fh == h) {
+                    entry.1 = new_frame;
+                }
+            });
+            if let Some(old) = old_frame {
+                if old != new_frame {
+                    repainted.push((old, new_frame));
+                }
+            }
         }
         if let Some(help) = p.help { move_hwnd(help, 200, top + 100, 500, 20); }
         for (li, h) in p.labels.iter().enumerate().rev() {
             let (x, w) = if !two { (200, 500) } else if li == 0 { (200, 240) } else { (452, 248) };
             move_hwnd(*h, x, top + 44, w, 20);
         }
-        move_hwnd(p.down, 593, top, 28, 32);
-        move_hwnd(p.up, 561, top, 28, 32);
-        move_hwnd(p.toggle, 505, top, 52, 32);
-        move_hwnd(p.status, 370, top, 130, 32);
+        move_hwnd(p.down, 672, top, 28, 32);
+        move_hwnd(p.up, 644, top, 28, 32);
+        move_hwnd(p.toggle, 592, top, 52, 32);
+        move_hwnd(p.status, 462, top, 130, 32);
         move_hwnd(p.header, 200, top, 170, 32);
+    }
+    for (old, new) in repainted {
+        unsafe {
+            let _ = InvalidateRect(u.hwnd, Some(&old), false);
+            let _ = InvalidateRect(u.hwnd, Some(&new), false);
+        }
     }
     refresh_provider_statuses();
 }
@@ -359,6 +380,99 @@ fn measure_text(dc: HDC, font: HFONT, s: &str) -> i32 {
     sz.cx
 }
 
+/// Ancho lógico de un botón según su texto (medido en píxeles físicos y
+/// convertido), con 48 px de margen: nunca se corta el texto.
+fn measured_button_width(dc: HDC, font: HFONT, text: &str, dpi: u32, min: i32) -> i32 {
+    (measure_text(dc, font, text) * 96 / dpi as i32 + 48).max(min)
+}
+
+/// Subclase del desplegable: tras el pintado original tapa el anillo
+/// exterior con el color FIELD y dibuja la flecha, para que solo se
+/// vea el marco del padre (PrintWindow ignora SetWindowRgn).
+extern "system" fn combo_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, u_id: usize, _: usize) -> LRESULT {
+    unsafe {
+        if msg == WM_NCDESTROY {
+            let _ = RemoveWindowSubclass(h, Some(combo_proc), u_id);
+            return DefSubclassProc(h, msg, wp, lp);
+        }
+        let r = DefSubclassProc(h, msg, wp, lp);
+        // PrintWindow pinta con WM_PRINT, no con WM_PAINT: hay que tapar
+        // el anillo en ambos. En WM_PRINT el DC viene en `lp`.
+        // WM_PRINT real es 133 (0x85); la constante de `windows` 0.58
+        // vale 791, así que se compara con el literal.
+        let from_print = msg == 133;
+        if msg != WM_PAINT && !from_print {
+            return r;
+        }
+        let mut rc = RECT::default();
+        if GetClientRect(h, &mut rc).is_err() || rc.right <= 0 || rc.bottom <= 0 {
+            return r;
+        }
+        let dpi = ui().map(|u| u.dpi).unwrap_or_else(|| GetDpiForWindow(h));
+        let s = |v| scale(v, dpi);
+        let t = s(2).max(1);
+        let dc = if from_print { HDC(lp.0 as *mut _) } else { GetDC(h) };
+        if dc.0.is_null() {
+            return r;
+        }
+        // Anillo exterior de 2 px lógicos en FIELD, y la banda de la
+        // flecha también en FIELD para que no se vea el botón nativo.
+        let w = rc.right;
+        let hgt = rc.bottom;
+        theme::fill_rect_color(dc, &RECT { left: 0, top: 0, right: w, bottom: t }, theme::FIELD);
+        theme::fill_rect_color(dc, &RECT { left: 0, top: hgt - t, right: w, bottom: hgt }, theme::FIELD);
+        theme::fill_rect_color(dc, &RECT { left: 0, top: t, right: t, bottom: hgt - t }, theme::FIELD);
+        theme::fill_rect_color(dc, &RECT { left: w - t, top: t, right: w, bottom: hgt - t }, theme::FIELD);
+        let strip = s(17).max(t + 1);
+        theme::fill_rect_color(dc, &RECT { left: w - strip, top: 0, right: w, bottom: hgt }, theme::FIELD);
+        let arrow = RECT { left: w - strip + t, top: t, right: w - t, bottom: hgt - t };
+        let ifont = theme::icon_font(dpi);
+        theme::glyph(dc, ifont, '\u{e70d}', &arrow, theme::FG);
+        let _ = DeleteObject(ifont);
+        if !from_print {
+            let _ = ReleaseDC(h, dc);
+        }
+        r
+    }
+}
+
+/// Subclase del EDIT interior del desplegable: pinta por encima del
+/// padre, así que tapa con FIELD su borde superior e izquierdo (los
+/// que coinciden con el anillo del desplegable).
+extern "system" fn edit_frame_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, u_id: usize, _: usize) -> LRESULT {
+    unsafe {
+        if msg == WM_NCDESTROY {
+            let _ = RemoveWindowSubclass(h, Some(edit_frame_proc), u_id);
+            return DefSubclassProc(h, msg, wp, lp);
+        }
+        let r = DefSubclassProc(h, msg, wp, lp);
+        let from_print = msg == 133;
+        if std::env::var_os("LC_DEBUG_COMBO").is_some() { eprintln!("edit msg={msg} from_print={from_print}"); }
+        if msg != WM_PAINT && !from_print {
+            return r;
+        }
+        let mut rc = RECT::default();
+        if GetClientRect(h, &mut rc).is_err() || rc.right <= 0 || rc.bottom <= 0 {
+            return r;
+        }
+        let dpi = ui().map(|u| u.dpi).unwrap_or_else(|| GetDpiForWindow(h));
+        let t = scale(2, dpi).max(1);
+        let dc = if from_print { HDC(lp.0 as *mut _) } else { GetDC(h) };
+        if dc.0.is_null() {
+            return r;
+        }
+        // El borde del EDIT está fuera de su área cliente: se pinta con
+        // coordenadas negativas para cubrir también el marco.
+        theme::fill_rect_color(dc, &RECT { left: -4, top: -4, right: rc.right + 4, bottom: t }, theme::FIELD);
+        theme::fill_rect_color(dc, &RECT { left: -4, top: -4, right: t, bottom: rc.bottom + 4 }, theme::FIELD);
+        theme::fill_rect_color(dc, &RECT { left: -4, top: rc.bottom, right: rc.right + 4, bottom: rc.bottom + 4 }, theme::FIELD);
+        if !from_print {
+            let _ = ReleaseDC(h, dc);
+        }
+        r
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum VisionUi {
     Yes,
@@ -440,12 +554,13 @@ struct CardLayout {
 
 /// Geometría de la tarjeta de visión (500×84 lógicos): icono de 32 px
 /// centrado en vertical, título a y=14, subtítulo a y=38, origen a y=58
-/// y «Comprobar» dentro, a la derecha y centrado, de 104×32.
-fn card_layout(rc: &RECT, dpi: u32) -> CardLayout {
+/// y «Comprobar» dentro, a la derecha y centrado; su ancho (en píxeles
+/// físicos) se mide según su texto al crear la ventana.
+fn card_layout(rc: &RECT, dpi: u32, check_w: i32) -> CardLayout {
     let s = |v| scale(v, dpi);
     let h = rc.bottom - rc.top;
     let icon = RECT { left: rc.left + s(12), top: rc.top + (h - s(32)) / 2, right: rc.left + s(12) + s(32), bottom: rc.top + (h - s(32)) / 2 + s(32) };
-    let check = RECT { left: rc.right - s(104) - s(12), top: rc.top + (h - s(32)) / 2, right: rc.right - s(12), bottom: rc.top + (h - s(32)) / 2 + s(32) };
+    let check = RECT { left: rc.right - check_w - s(12), top: rc.top + (h - s(32)) / 2, right: rc.right - s(12), bottom: rc.top + (h - s(32)) / 2 + s(32) };
     let text_right = check.left - s(12);
     let x = rc.left + s(50);
     CardLayout {
@@ -468,7 +583,11 @@ extern "system" fn card_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             let mut rc = RECT::default();
             let _ = GetClientRect(h, &mut rc);
             let (state, origin) = vision_state(&u);
-            let lay = card_layout(&rc, u.dpi);
+            let lay = card_layout(&rc, u.dpi, scale(104, u.dpi));
+            // Todo el rectángulo antes del redondeado: sin esto las
+            // esquinas salen blancas (el rectángulo redondeado no las
+            // rellena y WM_ERASEBKGND no pinta nada).
+            theme::fill_rect_color(dc, &rc, theme::BG);
             theme::round_rect_bordered(dc, &rc, state.bg(), state.color(), scale(6, u.dpi));
             theme::round_rect_fill(dc, &lay.icon, state.color(), lay.icon.bottom - lay.icon.top);
             let ifont = theme::icon_font(u.dpi);
@@ -661,18 +780,18 @@ fn open_impl(owner: HWND, force_dpi: Option<u32>, offscreen: bool) {
         label(m, "API key (se guarda cifrada; vacía si no hace falta)", 142, 500);
         let key = field(m, &cfg.api_key(), tab | ES_AUTOHSCROLL as u32 | ES_PASSWORD as u32, 0, 200, 164, 500);
         label(m, "Modelo", 208, 500);
-        // «Actualizar lista»: ancho según su texto (mínimo 132); el
+        // «Actualizar lista» y «Comprobar»: ancho según su texto; el
         // desplegable ocupa el resto de la línea, a 32 px de alto.
-        let reload_w_logical = {
+        let (reload_w_logical, check_w_logical) = {
             let dc = CreateCompatibleDC(None);
-            let measured = measure_text(dc, font, "Actualizar lista");
+            let widths = (measured_button_width(dc, font, "Actualizar lista", dpi, 132), measured_button_width(dc, font, "Comprobar", dpi, 84));
             let _ = DeleteDC(dc);
-            (measured * 96 / dpi as i32 + 48).max(132)
+            widths
         };
         let combo_w = 500 - 12 - reload_w_logical;
         // Como los demás campos: el padre dibuja el marco de 32 px y el
-        // COMBOBOX va dentro, con altura de la fuente (texto centrado) y
-        // recortado con SetWindowRgn para ocultar su borde nativo.
+        // COMBOBOX va dentro, con altura de la fuente (texto centrado); la
+        // subclase `combo_proc` tapa su borde nativo tras cada pintado.
         let combo_h = edit_h + 6;
         let combo_y = 230 + (32 - combo_h) / 2;
         let model = child(w!("COMBOBOX"), "", tab | WS_VSCROLL.0 | (CBS_DROPDOWN | CBS_AUTOHSCROLL) as u32, 0, 0, 200, combo_y, combo_w, combo_h);
@@ -684,12 +803,12 @@ fn open_impl(owner: HWND, force_dpi: Option<u32>, offscreen: bool) {
         // Índice -1: la parte de edición y los ítems miden tmHeight.
         let _ = send(model, CB_SETITEMHEIGHT, (-1i32) as usize, s(edit_h) as isize);
         let _ = SetWindowPos(model, None, s(200), s(combo_y), s(combo_w), s(combo_h), SWP_NOZORDER | SWP_NOACTIVATE);
-        // Recorta 2 px a cada lado: queda el marco del padre y el
-        // texto centrado. La región pasa a ser del sistema: no se
-        // libera tras la llamada.
-        let rgn = CreateRectRgn(2, 2, s(combo_w) - 2, s(combo_h) - 2);
-        if !rgn.0.is_null() {
-            let _ = SetWindowRgn(model, rgn, true);
+        let _ = SetWindowSubclass(model, Some(combo_proc), 2, 0);
+        // El EDIT interior pinta después que el desplegable: también se
+        // subclasa para que su borde no vuelva a asomar en el anillo.
+        let edit_child = FindWindowExW(model, HWND::default(), w!("EDIT"), None).unwrap_or_default();
+        if !edit_child.0.is_null() {
+            let _ = SetWindowSubclass(edit_child, Some(edit_frame_proc), 3, 0);
         }
         set_text(model, &cfg.model);
         let reload_b = child(w!("BUTTON"), "Actualizar lista", tab | BS_OWNERDRAW as u32, 0, ID_RELOAD, 200 + combo_w + 12, 230, reload_w_logical, 32);
@@ -703,7 +822,7 @@ fn open_impl(owner: HWND, force_dpi: Option<u32>, offscreen: bool) {
         m.push(card);
         // card_layout devuelve píxeles físicos: se pasan a lógicos con el
         // factor dpi/96 (sin restar nada) y `child` los vuelve a escalar.
-        let card_lay = card_layout(&RECT { left: s(200), top: s(286), right: s(700), bottom: s(286) + s(84) }, dpi);
+        let card_lay = card_layout(&RECT { left: s(200), top: s(286), right: s(700), bottom: s(286) + s(84) }, dpi, s(check_w_logical));
         let to_logical = |v: i32| v * 96 / dpi as i32;
         let check = child(w!("BUTTON"), "Comprobar", tab | BS_OWNERDRAW as u32 | WS_CLIPSIBLINGS.0, 0, ID_CHECK, to_logical(card_lay.check.left), to_logical(card_lay.check.top), to_logical(card_lay.check.right - card_lay.check.left), to_logical(card_lay.check.bottom - card_lay.check.top));
         m.push(check);
@@ -720,9 +839,9 @@ fn open_impl(owner: HWND, force_dpi: Option<u32>, offscreen: bool) {
         let vision_on = child(w!("BUTTON"), "Enviar la imagen si el modelo la admite", tab | BS_OWNERDRAW as u32, 0, ID_VISION_ON, 200, 172, 500, 32);
         c.push(vision_on);
         help(c, "Si no la admite, se leerá el texto con OCR.", 212, 500);
-        label(c, "Buscador para los enlaces", 232, 500);
-        let browser_search = field(c, &cfg.browser_search_url, tab | ES_AUTOHSCROLL as u32, 0, 200, 254, 500);
-        help(c, "{q} se sustituye por el texto buscado. Vacío usa Google.", 288, 500);
+        label(c, "Buscador para los enlaces", 248, 500);
+        let browser_search = field(c, &cfg.browser_search_url, tab | ES_AUTOHSCROLL as u32, 0, 200, 270, 500);
+        help(c, "{q} se sustituye por el texto buscado. Vacío usa Google.", 304, 500);
         // Sección Búsqueda web: una tarjeta por proveedor, en el orden de
         // `cfg.search_providers`. El borrador vive en `PROVIDERS` hasta
         // «Guardar».
@@ -730,7 +849,7 @@ fn open_impl(owner: HWND, force_dpi: Option<u32>, offscreen: bool) {
         section_title(b, "Búsqueda web", 16);
         help(b, "Permite que el modelo consulte internet cuando lo necesite.", 46, 500);
         help(b, "Solo se envía la consulta, nunca la captura.", 66, 500);
-        let web_on = child(w!("BUTTON"), "Búsqueda web (Tavily, Firecrawl o Camofox)", tab | BS_OWNERDRAW as u32, 0, ID_WEB_ON, 200, 96, 500, 32);
+        let web_on = child(w!("BUTTON"), "Permitir búsquedas en internet", tab | BS_OWNERDRAW as u32, 0, ID_WEB_ON, 200, 96, 500, 32);
         b.push(web_on);
         help(b, "Se prueban en este orden. Si uno falla, se pasa al siguiente.", 140, 500);
         // Segundo campo de una fila de dos: a x=452, como el resto.
@@ -752,18 +871,21 @@ fn open_impl(owner: HWND, force_dpi: Option<u32>, offscreen: bool) {
             let header = child(w!("STATIC"), &format!("{}. {}", i + 1, provider_name(&p.id)), 0, 0, 0, 200, top, 170, 32);
             set_font(header, bold);
             b.push(header);
-            let status = child(w!("STATIC"), "", 1, 0, 0, 370, top, 130, 32); // SS_RIGHT: estado a la derecha
+            // Alineados a la derecha con el borde de los campos (x=700):
+            // estado justo a la izquierda del interruptor, todos a 32 px
+            // de alto y centrados en vertical en la misma fila.
+            let status = child(w!("STATIC"), "", 1, 0, 0, 462, top, 130, 32); // SS_RIGHT: estado a la derecha
             set_font(status, small);
             b.push(status);
-            let toggle = child(w!("BUTTON"), "", tab | BS_OWNERDRAW as u32, 0, ID_PROV_BASE + 3 * i, 505, top, 52, 32);
+            let toggle = child(w!("BUTTON"), "", tab | BS_OWNERDRAW as u32, 0, ID_PROV_BASE + 3 * i, 592, top, 52, 32);
             b.push(toggle);
-            let up = child(w!("BUTTON"), "Subir", tab | BS_OWNERDRAW as u32, 0, ID_PROV_BASE + 3 * i + 1, 561, top, 28, 32);
+            let up = child(w!("BUTTON"), "Subir", tab | BS_OWNERDRAW as u32, 0, ID_PROV_BASE + 3 * i + 1, 644, top, 28, 32);
             b.push(up);
-            let down = child(w!("BUTTON"), "Bajar", tab | BS_OWNERDRAW as u32, 0, ID_PROV_BASE + 3 * i + 2, 593, top, 28, 32);
+            let down = child(w!("BUTTON"), "Bajar", tab | BS_OWNERDRAW as u32, 0, ID_PROV_BASE + 3 * i + 2, 672, top, 28, 32);
             b.push(down);
             let mut labels: Vec<HWND> = Vec::new();
             let mut fields: Vec<HWND> = Vec::new();
-            let mut help_h: Option<HWND> = None;
+            let help_h: Option<HWND> = None;
             match p.id.as_str() {
                 "tavily" => {
                     labels.push(label(b, "Clave", top + 44, 500));
@@ -780,7 +902,10 @@ fn open_impl(owner: HWND, force_dpi: Option<u32>, offscreen: bool) {
                     labels.push(label_second(b, "Clave de acceso (opcional)", top + 44));
                     fields.push(field(b, &cfg.camofox_url, tab | ES_AUTOHSCROLL as u32, 0, 200, top + 66, 240));
                     fields.push(field_second(b, &cfg.camofox_key(), tab | ES_AUTOHSCROLL as u32 | ES_PASSWORD as u32, 0, top + 66));
-                    help_h = Some(help(b, "Ejemplo de dirección: localhost:9377", top + 100, 500));
+                    // El ejemplo va dentro del campo (cue banner), no como
+                    // ayuda pegada a la tarjeta siguiente.
+                    let cue = wide("Ejemplo: localhost:9377");
+                    let _ = send(fields[0], EM_SETCUEBANNER, 1, cue.as_ptr() as isize);
                 }
                 _ => {}
             }
@@ -1480,25 +1605,23 @@ mod tests {
         }
     }
 
-    fn capture_png(hwnd: HWND, path: &std::path::Path) {
+    /// Captura el área cliente en píxeles BGRA top-down, repitiendo hasta
+    /// dos capturas idénticas. DIB de 32 bpp: se lee directamente, sin
+    /// GetDIBits (que devolvía solo negro/blanco en estas capturas).
+    fn capture_bits(hwnd: HWND) -> (Vec<u8>, i32, i32) {
         unsafe {
             let mut r = RECT::default();
             let _ = GetClientRect(hwnd, &mut r);
             let (w, h) = (r.right - r.left, r.bottom - r.top);
-            // DIB de 32 bpp en orden top-down: se lee directamente, sin
-            // GetDIBits (que devolvía solo negro/blanco en estas capturas).
             let info = crate::util::bitmap_info(w, h);
             let mut bits_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
             let bmp = CreateDIBSection(HDC::default(), &info, DIB_RGB_COLORS, &mut bits_ptr, HANDLE::default(), 0).expect("sección DIB de Ajustes");
             let dc = CreateCompatibleDC(HDC::default());
             let old = SelectObject(dc, bmp);
             // PrintWindow pinta ventana e hijos en el DC destino (incluye
-            // controles owner-draw). WM_PRINT por hijo solo pintaba dos
-            // controles: el resto devolvía 1 sin dibujar nada.
-            // Repintado forzado de ventana e hijos, cola vacía y repetición
-            // hasta que dos capturas seguidas sean idénticas: sin esto se
-            // fotografiaba un fotograma anterior o a medio pintar tras
-            // cambiar de sección.
+            // controles owner-draw). Repintado forzado, cola vacía y
+            // repetición hasta dos capturas idénticas: sin esto se
+            // fotografiaba un fotograma anterior o a medio pintar.
             let mut bits = Vec::new();
             let mut previous: Option<Vec<u8>> = None;
             for _ in 0..5 {
@@ -1510,8 +1633,7 @@ mod tests {
                 );
                 drain_queue();
                 // PW_CLIENTONLY solo: PW_RENDERFULLCONTENT depende de la
-                // composición y la ventana está fuera de pantalla; el
-                // pintado síncrono de PW_CLIENTONLY basta.
+                // composición y la ventana está fuera de pantalla.
                 let ok = windows::Win32::Storage::Xps::PrintWindow(
                     hwnd,
                     dc,
@@ -1524,23 +1646,39 @@ mod tests {
                 }
                 previous = Some(bits.clone());
             }
-            assert_children_painted(hwnd, &bits, w);
             SelectObject(dc, old);
             let _ = DeleteObject(bmp);
             let _ = DeleteDC(dc);
-            for px in bits.as_chunks_mut::<4>().0 {
-                px.swap(0, 2);
-                px[3] = 255;
-            }
-            if let Some(parent) = path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            let mut f = std::fs::File::create(path).expect("PNG de Ajustes");
-            let mut enc = png::Encoder::new(&mut f, w as u32, h as u32);
-            enc.set_color(png::ColorType::Rgba);
-            enc.set_depth(png::BitDepth::Eight);
-            let mut wr = enc.write_header().expect("cabecera PNG");
-            wr.write_image_data(&bits).expect("datos PNG");
+            (bits, w, h)
+        }
+    }
+
+    fn capture_png(hwnd: HWND, path: &std::path::Path) {
+        let (mut bits, w, h) = capture_bits(hwnd);
+        assert_children_painted(hwnd, &bits, w);
+        for px in bits.as_chunks_mut::<4>().0 {
+            px.swap(0, 2);
+            px[3] = 255;
+        }
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let mut f = std::fs::File::create(path).expect("PNG de Ajustes");
+        let mut enc = png::Encoder::new(&mut f, w as u32, h as u32);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut wr = enc.write_header().expect("cabecera PNG");
+        wr.write_image_data(&bits).expect("datos PNG");
+    }
+
+    /// Rectángulo de un hijo en coordenadas de cliente de `parent`.
+    fn client_rect(parent: HWND, child: HWND) -> RECT {
+        let mut r = RECT::default();
+        unsafe {
+            assert!(GetWindowRect(child, &mut r).is_ok());
+            let mut pts = [POINT { x: r.left, y: r.top }, POINT { x: r.right, y: r.bottom }];
+            let _ = MapWindowPoints(HWND::default(), parent, &mut pts);
+            RECT { left: pts[0].x, top: pts[0].y, right: pts[1].x, bottom: pts[1].y }
         }
     }
 
@@ -1590,6 +1728,18 @@ mod tests {
             unsafe { let _ = UpdateWindow(hwnd); };
             capture_png(hwnd, &dir.join(format!("ajustes-busqueda-orden-{name}dpi.png")));
             unsafe { let _ = DestroyWindow(hwnd); };
+            // Aviso inferior con el mensaje más largo de «ningún proveedor»:
+            // sin clave ni dirección en ningún proveedor activado.
+            write_fictional_config(None);
+            open_impl(HWND::default(), Some(dpi), true);
+            let hwnd = window();
+            show_section(SECTION_BUSQUEDA);
+            let fields: Vec<HWND> = PROVIDERS.with_borrow(|v| v.iter().flat_map(|p| p.fields.clone()).collect());
+            for h in fields { set_text(h, ""); }
+            save(ui().unwrap());
+            unsafe { let _ = UpdateWindow(hwnd); };
+            capture_png(hwnd, &dir.join(format!("ajustes-busqueda-aviso-{name}dpi.png")));
+            unsafe { let _ = DestroyWindow(hwnd); };
         }
     }
 
@@ -1613,14 +1763,26 @@ mod tests {
         for dpi in [96u32, 120, 144, 192] {
             let s = |v| scale(v, dpi);
             let rc = RECT { left: 0, top: 0, right: s(500), bottom: s(84) };
-            let lay = card_layout(&rc, dpi);
+            let check_dc = unsafe { CreateCompatibleDC(None) };
+            let check_font = make_font(13, dpi, false);
+            let check_w = s(measured_button_width(check_dc, check_font, "Comprobar", dpi, 84));
+            let _ = unsafe { DeleteDC(check_dc) };
+            let _ = unsafe { DeleteObject(check_font) };
+            let lay = card_layout(&rc, dpi, check_w);
             assert_eq!(lay.icon.bottom - lay.icon.top, s(32), "icono de 32 px");
             assert_eq!((lay.icon.top + lay.icon.bottom) / 2, (rc.top + rc.bottom) / 2, "icono centrado en vertical");
             assert_eq!(lay.title.top, rc.top + s(14), "título en y=14");
             assert_eq!(lay.subtitle.top, rc.top + s(38), "subtítulo en y=38");
             assert_eq!(lay.origin.top, rc.top + s(58), "origen en y=58");
             assert!(lay.check.left >= rc.left && lay.check.right <= rc.right, "Comprobar dentro de la tarjeta");
-            assert_eq!(lay.check.right - lay.check.left, s(104), "Comprobar de 104");
+            assert_eq!(lay.check.right - lay.check.left, check_w, "Comprobar con su ancho medido");
+            // El texto medido de «Comprobar» cabe en su rectángulo.
+            let dc2 = unsafe { CreateCompatibleDC(None) };
+            let f2 = make_font(13, dpi, false);
+            let w_check = measure_text(dc2, f2, "Comprobar");
+            assert!(w_check <= lay.check.right - lay.check.left, "dpi {dpi}: «Comprobar» {w_check} > {}", lay.check.right - lay.check.left);
+            let _ = unsafe { DeleteDC(dc2) };
+            let _ = unsafe { DeleteObject(f2) };
             assert_eq!(lay.check.bottom - lay.check.top, s(32), "Comprobar de 32");
             assert_eq!((lay.check.top + lay.check.bottom) / 2, (rc.top + rc.bottom) / 2, "Comprobar centrado");
             let dc = unsafe { CreateCompatibleDC(None) };
@@ -1670,7 +1832,10 @@ mod tests {
                     && check_r.top >= card_r.top && check_r.bottom <= card_r.bottom,
                 "dpi {dpi}: Comprobar {check_r:?} fuera de la tarjeta {card_r:?}"
             );
-            assert_eq!(check_r.right - check_r.left, s(104), "dpi {dpi}: Comprobar de 104");
+            let dc = unsafe { CreateCompatibleDC(None) };
+            let expected_w = s(measured_button_width(dc, u.font, "Comprobar", dpi, 84));
+            let _ = unsafe { DeleteDC(dc) };
+            assert_eq!(check_r.right - check_r.left, expected_w, "dpi {dpi}: Comprobar con su ancho medido");
             assert_eq!(check_r.bottom - check_r.top, s(32), "dpi {dpi}: Comprobar de 32");
             // El punto central de Comprobar debe resolver al botón, no a la tarjeta.
             let center = POINT { x: (check_r.left + check_r.right) / 2, y: (check_r.top + check_r.bottom) / 2 };
@@ -1825,6 +1990,188 @@ mod tests {
             unsafe {
                 let _ = DestroyWindow(hwnd);
             }
+        }
+    }
+
+    #[test]
+    fn marcos_de_proveedores_en_las_6_permutaciones() {
+        let _guard = DATA_LOCK.lock().unwrap();
+        let perms: Vec<[&str; 3]> = vec![
+            ["tavily", "firecrawl", "camofox"],
+            ["tavily", "camofox", "firecrawl"],
+            ["firecrawl", "tavily", "camofox"],
+            ["firecrawl", "camofox", "tavily"],
+            ["camofox", "tavily", "firecrawl"],
+            ["camofox", "firecrawl", "tavily"],
+        ];
+        for dpi in [96u32, 144] {
+            let s = |v| scale(v, dpi);
+            for perm in &perms {
+                write_fictional_config(None);
+                open_impl(HWND::default(), Some(dpi), true);
+                let hwnd = window();
+                PROVIDERS.with_borrow_mut(|v| {
+                    v.sort_by_key(|p| perm.iter().position(|id| *id == p.id).unwrap_or(usize::MAX));
+                });
+                layout_providers();
+                show_section(SECTION_BUSQUEDA);
+                drain_queue();
+                let snapshot: Vec<(String, Vec<HWND>, HWND, HWND, HWND, HWND, HWND)> = PROVIDERS.with_borrow(|v| {
+                    v.iter().map(|p| (p.id.clone(), p.fields.clone(), p.header, p.status, p.toggle, p.up, p.down)).collect()
+                });
+                assert_eq!(
+                    snapshot.iter().map(|(id, _, _, _, _, _, _)| id.as_str()).collect::<Vec<_>>(),
+                    *perm,
+                    "dpi {dpi}: orden tras layout_providers"
+                );
+                for (idx, (id, fields, header, status, toggle, up, down)) in snapshot.iter().enumerate() {
+                    let top = PROV_TOP + idx as i32 * PROV_STEP;
+                    let two = fields.len() > 1;
+                    for (fi, h) in fields.iter().enumerate() {
+                        let (x, w) = if !two { (200, 500) } else if fi == 0 { (200, 240) } else { (452, 248) };
+                        let frame = FRAMES.with_borrow(|v| v.iter().find(|(fh, _)| fh == h).map(|(_, r)| *r))
+                            .unwrap_or_else(|| panic!("dpi {dpi} {id}: sin marco para el campo {fi}"));
+                        assert_eq!(
+                            frame,
+                            RECT { left: s(x), top: s(top + 66), right: s(x + w), bottom: s(top + 98) },
+                            "dpi {dpi} {id} campo {fi}: el marco no sigue al campo"
+                        );
+                        let er = client_rect(hwnd, *h);
+                        assert_eq!(er.left, frame.left + s(10), "dpi {dpi} {id} campo {fi}: margen izquierdo");
+                        assert_eq!(er.right, frame.right - s(10), "dpi {dpi} {id} campo {fi}: margen derecho");
+                        assert!(er.top >= frame.top && er.bottom <= frame.bottom, "dpi {dpi} {id} campo {fi}: EDIT {er:?} fuera del marco {frame:?}");
+                    }
+                    for (name, h, exp_left, exp_right) in [
+                        ("cabecera", *header, s(200), s(370)),
+                        ("estado", *status, s(462), s(592)),
+                        ("interruptor", *toggle, s(592), s(644)),
+                        ("subir", *up, s(644), s(672)),
+                        ("bajar", *down, s(672), s(700)),
+                    ] {
+                        let r = client_rect(hwnd, h);
+                        assert_eq!(r, RECT { left: exp_left, top: s(top), right: exp_right, bottom: s(top + 32) },
+                            "dpi {dpi} {id} {name}: {r:?} no alineado a la derecha en la fila");
+                    }
+                }
+                unsafe { let _ = DestroyWindow(hwnd); };
+            }
+        }
+    }
+
+    #[test]
+    fn anillo_del_desplegable_es_field() {
+        let _guard = DATA_LOCK.lock().unwrap();
+        for dpi in [96u32, 144] {
+            write_fictional_config(None);
+            open_impl(HWND::default(), Some(dpi), true);
+            let hwnd = window();
+            show_section(SECTION_MODELO);
+            let (bits, _w, _h) = capture_bits(hwnd);
+            let model = ui().unwrap().model;
+            // Área cliente del desplegable en coordenadas de la ventana:
+            // el anillo se tapa dentro de ella, no en el borde exterior.
+            let mut crc = RECT::default();
+            unsafe {
+                assert!(GetClientRect(model, &mut crc).is_ok());
+                let mut pts = [POINT { x: crc.left, y: crc.top }, POINT { x: crc.right, y: crc.bottom }];
+                let _ = MapWindowPoints(model, hwnd, &mut pts);
+                crc = RECT { left: pts[0].x, top: pts[0].y, right: pts[1].x, bottom: pts[1].y };
+            }
+            let r = crc;
+            let s = |v| scale(v, dpi);
+            let t = s(2).max(1);
+            let field_px = [0x2au8, 0x25, 0x24];
+            let pixel = |x: i32, y: i32| -> [u8; 3] {
+                let i = ((y * _w + x) * 4) as usize;
+                [bits[i], bits[i + 1], bits[i + 2]]
+            };
+            for y in r.top..r.top + t {
+                for x in r.left..r.right {
+                    assert_eq!(pixel(x, y), field_px, "dpi {dpi}: anillo superior ({x},{y}) no es FIELD");
+                }
+            }
+            for y in r.bottom - t..r.bottom {
+                for x in r.left..r.right {
+                    assert_eq!(pixel(x, y), field_px, "dpi {dpi}: anillo inferior ({x},{y}) no es FIELD");
+                }
+            }
+            for y in r.top..r.bottom {
+                for x in r.left..r.left + t {
+                    assert_eq!(pixel(x, y), field_px, "dpi {dpi}: anillo izquierdo ({x},{y}) no es FIELD");
+                }
+                for x in r.right - t..r.right {
+                    assert_eq!(pixel(x, y), field_px, "dpi {dpi}: anillo derecho ({x},{y}) no es FIELD");
+                }
+            }
+            unsafe { let _ = DestroyWindow(hwnd); };
+        }
+    }
+
+    #[test]
+    fn texto_de_botones_cabe_en_su_rectangulo() {
+        let _guard = DATA_LOCK.lock().unwrap();
+        for dpi in [96u32, 120, 144, 192] {
+            let s = |v| scale(v, dpi);
+            write_fictional_config(None);
+            open_impl(HWND::default(), Some(dpi), true);
+            let hwnd = window();
+            for idx in [SECTION_MODELO, SECTION_CAPTURA, SECTION_BUSQUEDA] {
+                show_section(idx);
+                drain_queue();
+                let dc = unsafe { CreateCompatibleDC(None) };
+                for (h, class, r) in visible_children(hwnd) {
+                    if class != "BUTTON" {
+                        continue;
+                    }
+                    let text = window_text(h);
+                    if text.is_empty() {
+                        continue;
+                    }
+                    let font: HFONT = HFONT(send(h, WM_GETFONT, 0, 0) as *mut _);
+                    if font.0.is_null() {
+                        continue;
+                    }
+                    let w = measure_text(dc, font, &text);
+                    // Con icono, el texto arranca a +36 y acaba a -8.
+                    let avail = if ["Modelo", "Captura y chat", "Búsqueda web", "Actualizar lista", "Comprobar"].contains(&text.as_str()) {
+                        r.right - r.left - s(44)
+                    } else {
+                        r.right - r.left
+                    };
+                    assert!(w <= avail, "dpi {dpi} sección {idx}: «{text}» {w} > {avail}");
+                }
+                unsafe { let _ = DeleteDC(dc); };
+            }
+            unsafe { let _ = DestroyWindow(hwnd); };
+        }
+    }
+
+    #[test]
+    fn aviso_largo_no_tapa_tercera_tarjeta_ni_botones() {
+        let _guard = DATA_LOCK.lock().unwrap();
+        for dpi in [96u32, 144] {
+            write_fictional_config(None);
+            open_impl(HWND::default(), Some(dpi), true);
+            let hwnd = window();
+            show_section(SECTION_BUSQUEDA);
+            let fields: Vec<HWND> = PROVIDERS.with_borrow(|v| v.iter().flat_map(|p| p.fields.clone()).collect());
+            for h in fields { set_text(h, ""); }
+            let u = ui().unwrap();
+            save(u);
+            assert_eq!(
+                window_text(u.note),
+                "La búsqueda web está activada pero a los proveedores activados les falta la clave o la dirección: complétalas en sus tarjetas.",
+                "dpi {dpi}: el aviso debe ser el más largo de «ningún proveedor»"
+            );
+            let note_r = client_rect(hwnd, u.note);
+            let last_field = PROVIDERS.with_borrow(|v| v.last().and_then(|p| p.fields.last().copied())).unwrap();
+            let last_r = client_rect(hwnd, last_field);
+            assert!(note_r.top > last_r.bottom, "dpi {dpi}: el aviso {note_r:?} tapa la tercera tarjeta {last_r:?}");
+            for h in [u.save_b, u.cancel_b] {
+                let r = client_rect(hwnd, h);
+                assert!(note_r.bottom <= r.top, "dpi {dpi}: el aviso {note_r:?} tapa a un botón {r:?}");
+            }
+            unsafe { let _ = DestroyWindow(hwnd); };
         }
     }
 

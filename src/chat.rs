@@ -865,9 +865,33 @@ fn text_range(view: HWND, range: CHARRANGE) -> String {
     String::from_utf16_lossy(&buf[..end])
 }
 
+/// Normaliza los saltos de `EM_GETTEXTEX` a `\r\n` y quita el U+200B
+/// que se añade a los campos cuyo resultado es la propia URL: `\r`,
+/// `\n` y el salto suave `\v` (U+000B, de `\line`) son todos `\r\n`.
+fn normalize_line_breaks(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push_str("\r\n");
+            }
+            '\n' | '\u{0b}' => out.push_str("\r\n"),
+            '\u{200b}' => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// Solo el texto visible de la selección: `EM_GETTEXTEX` con
 /// `GT_SELECTION | GT_NOHIDDENTEXT` no devuelve la parte oculta de los
-/// campos (`HYPERLINK "…"`) ni el U+200B de los enlaces.
+/// campos (`HYPERLINK "…"`) ni el U+200B de los enlaces. `GT_USECRLF`
+/// devuelve `\r\n` (el búfer va sobredimensionado: cada `\r` crece un
+/// carácter) y `normalize_line_breaks` remata los saltos suaves.
 fn selection_text(view: HWND) -> Option<(CHARRANGE, String)> {
     let mut range = CHARRANGE::default();
     send(view, EM_EXGETSEL, 0, &mut range as *mut _ as isize);
@@ -875,22 +899,19 @@ fn selection_text(view: HWND) -> Option<(CHARRANGE, String)> {
         return None;
     }
     let n = ((range.cpMax - range.cpMin) + 1).max(2) as usize;
-    let mut buf = vec![0u16; n];
+    let mut buf = vec![0u16; 2 * n + 3];
     let gte = GETTEXTEX {
         // `cb` es el tamaño del búfer en bytes y 1200 (UTF-16) devuelve
         // los caracteres en UTF-16LE, no en el codepage ANSI por defecto.
         cb: (buf.len() * 2) as u32,
-        flags: GETTEXTEX_FLAGS(GT_SELECTION.0 | GT_NOHIDDENTEXT.0),
+        flags: GETTEXTEX_FLAGS(GT_SELECTION.0 | GT_NOHIDDENTEXT.0 | GT_USECRLF.0),
         codepage: 1200,
         lpDefaultChar: windows::core::PCSTR::null(),
         lpUsedDefChar: std::ptr::null_mut(),
     };
     send(view, EM_GETTEXTEX, &gte as *const _ as usize, buf.as_mut_ptr() as isize);
     let end = buf.iter().position(|&u| u == 0).unwrap_or(buf.len());
-    let text: String = String::from_utf16_lossy(&buf[..end])
-        .chars()
-        .filter(|&c| c != '\u{200b}')
-        .collect();
+    let text = normalize_line_breaks(&String::from_utf16_lossy(&buf[..end]));
     (!text.trim().is_empty()).then_some((range, text))
 }
 
@@ -906,33 +927,61 @@ fn hide_selection_button() {
 }
 
 /// Rectángulo del botón flotante junto al ancla de la selección: centrado
-/// sobre ella, encima si cabe y si no debajo, sin salirse de la vista.
-fn selection_button_rect(anchor: POINT, view: RECT, bw: i32, bh: i32, gap: i32) -> RECT {
-    let left = (anchor.x - bw / 2).clamp(view.left, (view.right - bw).max(view.left));
-    let above = anchor.y - gap - bh;
+/// sobre ella, encima si cabe y si no debajo del fondo real de la línea,
+/// sin salirse de la vista. `anchor` y `line_bottom` van en coordenadas
+/// de cliente del RichEdit y `view` en las de la ventana padre: se suman
+/// `view.left`/`view.top` al convertir. `None` si el ancla está fuera de
+/// la zona visible del cliente.
+fn selection_button_rect(anchor: POINT, line_bottom: i32, view: RECT, bw: i32, bh: i32, gap: i32) -> Option<RECT> {
+    if anchor.x < 0 || anchor.x >= view.right - view.left || anchor.y < 0 || anchor.y >= view.bottom - view.top {
+        return None;
+    }
+    let parent = POINT { x: anchor.x + view.left, y: anchor.y + view.top };
+    let parent_line_bottom = line_bottom + view.top;
+    let left = (parent.x - bw / 2).clamp(view.left, (view.right - bw).max(view.left));
+    let above = parent.y - gap - bh;
     let top = if above >= view.top {
         above
     } else {
-        (anchor.y + gap).min((view.bottom - bh).max(view.top))
+        let top = (parent_line_bottom + gap).min((view.bottom - bh).max(view.top));
+        if top < parent_line_bottom + gap {
+            return None;
+        }
+        top
     };
-    RECT { left, top, right: left + bw, bottom: top + bh }
+    Some(RECT { left, top, right: left + bw, bottom: top + bh })
 }
 
-unsafe fn place_selection_button(hwnd: HWND, view: HWND, btn: HWND, range: CHARRANGE) {
+unsafe fn place_selection_button(hwnd: HWND, view: HWND, btn: HWND, range: CHARRANGE) -> bool {
     let dpi = GetDpiForWindow(hwnd);
     let (bw, bh) = (scale(200, dpi), scale(28, dpi));
     let mut pt = POINT::default();
     let cp = if range.cpMax > range.cpMin { range.cpMax - 1 } else { range.cpMin };
     let _ = send(view, EM_POSFROMCHAR, cp as usize, &mut pt as *mut _ as isize);
+    // Fondo real de la línea: `y` de la siguiente línea, o una altura
+    // de línea si el ancla ya está en la última.
+    let mut line_bottom = pt.y + scale(28, dpi);
+    let line = send(view, EM_LINEFROMCHAR, cp as usize, 0);
+    let count = send(view, EM_GETLINECOUNT, 0, 0);
+    if line >= 0 && line + 1 < count {
+        let next_start = send(view, EM_LINEINDEX, (line + 1) as usize, 0);
+        let mut next_pt = POINT::default();
+        if send(view, EM_POSFROMCHAR, next_start as usize, &mut next_pt as *mut _ as isize) != 0 {
+            line_bottom = next_pt.y;
+        }
+    }
     let v = areas(hwnd).view;
-    let r = selection_button_rect(pt, v, bw, bh, scale(6, dpi));
+    let Some(r) = selection_button_rect(pt, line_bottom, v, bw, bh, scale(6, dpi)) else {
+        return false;
+    };
     let _ = SetWindowPos(btn, None, r.left, r.top, bw, bh, SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    true
 }
 
-/// Texto que va al portapapeles: visible, sin el U+200B que se añade a
-/// los campos cuyo resultado es la propia URL.
+/// Texto que va al portapapeles: visible, con saltos `\r\n` y sin el
+/// U+200B que se añade a los campos cuyo resultado es la propia URL.
 fn clipboard_text(text: &str) -> String {
-    text.chars().filter(|&c| c != '\u{200b}').collect()
+    normalize_line_breaks(text)
 }
 
 /// Pone el texto visible (sin U+200B) en el portapapeles como
@@ -963,7 +1012,11 @@ fn copy_visible_selection(view: HWND) {
 /// Contenido de la caja tras citar una selección: el EDIT clásico
 /// necesita `\r\n`, no `\n` solo.
 fn quote_text(text: &str, draft: &str) -> String {
-    let quoted = text.lines().map(|l| format!("> {l}")).collect::<Vec<_>>().join("\r\n");
+    let quoted = normalize_line_breaks(text)
+        .lines()
+        .map(|l| format!("> {l}"))
+        .collect::<Vec<_>>()
+        .join("\r\n");
     if draft.trim().is_empty() {
         quoted
     } else {
@@ -986,8 +1039,9 @@ fn update_selection_button() {
     }) else {
         return;
     };
-    unsafe {
-        place_selection_button(hwnd, view, btn, range);
+    if !unsafe { place_selection_button(hwnd, view, btn, range) } {
+        // Ancla fuera de la zona visible: no se muestra el botón.
+        hide_selection_button();
     }
 }
 
@@ -1235,22 +1289,47 @@ mod tests {
         // Centro de la vista (96 y 144 ppp): encima, pegado a la selección.
         for dpi in [96u32, 144] {
             let (bw, bh) = (scale(200, dpi), scale(28, dpi));
-            let r = selection_button_rect(POINT { x: 200, y: 200 }, rect(0, 0, 400, 300), bw, bh, scale(6, dpi));
+            let r = selection_button_rect(POINT { x: 200, y: 200 }, 218, rect(0, 0, 400, 300), bw, bh, scale(6, dpi)).expect("dentro de la vista");
             assert_eq!(r.bottom, 200 - scale(6, dpi), "dpi {dpi}");
             assert_eq!(r.left, 200 - bw / 2, "dpi {dpi}");
             assert!(r.left >= 0 && r.right <= 400, "dpi {dpi}: {r:?}");
         }
         // Borde superior: debajo de la selección.
-        let r = selection_button_rect(POINT { x: 200, y: 10 }, rect(0, 0, 400, 300), 200, 28, 6);
+        let r = selection_button_rect(POINT { x: 200, y: 10 }, 28, rect(0, 0, 400, 300), 200, 28, 6).expect("dentro de la vista");
         assert!(r.top >= 10, "{r:?}");
         // Borde izquierdo y derecho: el rectángulo no sale de la vista.
-        let r = selection_button_rect(POINT { x: 2, y: 200 }, rect(0, 0, 400, 300), 200, 28, 6);
+        let r = selection_button_rect(POINT { x: 2, y: 200 }, 218, rect(0, 0, 400, 300), 200, 28, 6).expect("dentro de la vista");
         assert_eq!(r.left, 0, "{r:?}");
-        let r = selection_button_rect(POINT { x: 398, y: 200 }, rect(0, 0, 400, 300), 200, 28, 6);
+        let r = selection_button_rect(POINT { x: 398, y: 200 }, 218, rect(0, 0, 400, 300), 200, 28, 6).expect("dentro de la vista");
         assert_eq!(r.right, 400, "{r:?}");
         // Borde inferior: encima, dentro de la vista.
-        let r = selection_button_rect(POINT { x: 200, y: 298 }, rect(0, 0, 400, 300), 200, 28, 6);
+        let r = selection_button_rect(POINT { x: 200, y: 298 }, 316, rect(0, 0, 400, 300), 200, 28, 6).expect("dentro de la vista");
         assert!(r.bottom <= 300 && r.top >= 0, "{r:?}");
+    }
+
+    #[test]
+    fn selection_button_rect_converts_client_coords_to_parent() {
+        // `EM_POSFROMCHAR` da coordenadas de cliente del RichEdit, pero
+        // el botón es hijo de la ventana: hay que sumar `v.left`/`v.top`.
+        let r = selection_button_rect(POINT { x: 200, y: 200 }, 218, rect(14, 140, 514, 440), 200, 28, 6).expect("dentro de la vista");
+        assert_eq!(r.left, 114, "{r:?}");
+        assert_eq!(r.bottom, 334, "{r:?}");
+    }
+
+    #[test]
+    fn selection_button_rect_below_uses_line_bottom_not_anchor_top() {
+        // El ancla es la parte superior de la línea: debajo hay que
+        // esperar a `line_bottom + gap`, no a `anchor.y + gap`.
+        let r = selection_button_rect(POINT { x: 200, y: 10 }, 34, rect(0, 0, 400, 300), 200, 28, 6).expect("dentro de la vista");
+        assert_eq!(r.top, 40, "{r:?}");
+    }
+
+    #[test]
+    fn selection_button_rect_is_none_when_anchor_is_off_view() {
+        // Ancla desplazada fuera de la zona visible (y u x): sin botón.
+        assert_eq!(selection_button_rect(POINT { x: 200, y: -5 }, 20, rect(0, 0, 400, 300), 200, 28, 6), None);
+        assert_eq!(selection_button_rect(POINT { x: 200, y: 999 }, 1017, rect(0, 0, 400, 300), 200, 28, 6), None);
+        assert_eq!(selection_button_rect(POINT { x: 999, y: 200 }, 218, rect(0, 0, 400, 300), 200, 28, 6), None);
     }
 
     #[test]
@@ -1282,6 +1361,73 @@ mod tests {
     fn clipboard_text_drops_zero_width_space() {
         assert_eq!(clipboard_text("https://ejemplo.es/x\u{200b}"), "https://ejemplo.es/x");
         assert_eq!(clipboard_text("a\u{200b}b"), "ab");
+    }
+
+    #[test]
+    fn clipboard_text_normalizes_cr_and_soft_breaks_to_crlf() {
+        // `EM_GETTEXTEX` sin `GT_USECRLF` devuelve `\r` y `\line` llega
+        // como `\v` (U+000B): ambos deben quedar como `\r\n` al copiar.
+        assert_eq!(clipboard_text("a\rb\u{0b}c\r\nd\ne\u{200b}"), "a\r\nb\r\nc\r\nd\r\ne");
+    }
+
+    #[test]
+    fn quote_text_uses_crlf_for_cr_and_soft_breaks() {
+        assert_eq!(quote_text("uno\rdos\u{0b}tres", ""), "> uno\r\n> dos\r\n> tres");
+    }
+
+    /// Dos párrafos y una lista en RichEdit real: la copia lleva `\r\n`
+    /// y la cita pone `> ` en cada línea, sin líneas vacías de más.
+    #[test]
+    fn selection_text_uses_crlf_for_paragraphs_and_lists() {
+        let hidden = hidden_view();
+        let view = hidden.view;
+        let body = message_rtf(
+            &Message {
+                role: "assistant".into(),
+                text: "Primero texto\n\n- uno\n- dos".into(),
+                auto: false,
+            },
+            "https://b.es/?q={q}",
+            true,
+        );
+        replace_from(view, 0, &body, true);
+        let _ = send(view, EM_EXSETSEL, 0, &CHARRANGE { cpMin: 0, cpMax: -1 } as *const _ as isize);
+        let (_range, text) = selection_text(view).expect("hay selección");
+        let clip = clipboard_text(&text);
+        assert!(clip.contains("Primero texto\r\n"), "clip: {clip:?}");
+        assert!(!clip.contains('\u{b}'), "clip: {clip:?}");
+        assert!(
+            clip.bytes().enumerate().all(|(i, b)| b != b'\r' || clip.as_bytes().get(i + 1) == Some(&b'\n')),
+            "salto \\r suelto en {clip:?}"
+        );
+        assert!(
+            clip.bytes().enumerate().all(|(i, b)| b != b'\n' || clip.as_bytes().get(i - 1) == Some(&b'\r')),
+            "salto \\n suelto en {clip:?}"
+        );
+        let quoted = quote_text(&text, "");
+        let lines: Vec<&str> = quoted.lines().collect();
+        assert!(lines.len() >= 4, "citado: {quoted:?}");
+        assert!(
+            lines.iter().all(|l| l.starts_with("> ") && l.len() > 2),
+            "citado: {quoted:?}"
+        );
+    }
+
+    /// `md::plain` une líneas de un mensaje con `\line`: al seleccionarlas
+    /// el salto suave debe salir como `\r\n`, no como `\v`.
+    #[test]
+    fn selection_text_soft_line_break_becomes_crlf() {
+        let hidden = hidden_view();
+        let view = hidden.view;
+        replace_from(
+            view,
+            0,
+            &message_rtf(&Message { role: "user".into(), text: "uno\ndos".into(), auto: false }, "https://b.es/?q={q}", true),
+            true,
+        );
+        let _ = send(view, EM_EXSETSEL, 0, &CHARRANGE { cpMin: 0, cpMax: -1 } as *const _ as isize);
+        let (_range, text) = selection_text(view).expect("hay selección");
+        assert!(clipboard_text(&text).contains("uno\r\ndos"), "texto: {text:?}");
     }
 
     #[test]
@@ -1402,7 +1548,7 @@ mod tests {
         // Desde «El» (tras la etiqueta «Companion\r») hasta el final.
         let _ = send(view, EM_EXSETSEL, 0, &CHARRANGE { cpMin: 10, cpMax: -1 } as *const _ as isize);
         let (_range, text) = selection_text(view).expect("hay selección");
-        assert_eq!(text.trim_end_matches('\r'), "El coche y Rust, https://ejemplo.es/x");
+        assert_eq!(text.trim_end_matches(['\r', '\n']), "El coche y Rust, https://ejemplo.es/x");
     }
 
     /// RichEdit oculto (sin mostrar ni dar el foco) con el RTF real de una

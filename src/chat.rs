@@ -36,6 +36,7 @@ const ID_NEW: usize = 11;
 const ID_INPUT: usize = 12;
 const TIMER_FLUSH: usize = 1;
 const TIMER_HIDE: usize = 2;
+const TIMER_TRIM: usize = 3;
 
 struct Chat {
     hwnd: HWND,
@@ -93,6 +94,7 @@ fn show_chat() {
     if let Some(h) = with(|c| c.hwnd) {
         unsafe {
             let _ = KillTimer(h, TIMER_HIDE);
+            let _ = KillTimer(h, TIMER_TRIM);
             let _ = ShowWindow(h, SW_SHOW);
         }
         make_thumb();
@@ -106,8 +108,11 @@ fn hide_chat() {
     let draft = window_text(input);
     unsafe {
         let _ = ShowWindow(hwnd, SW_HIDE);
+        // El trim no va aquí: justo después suele abrirse el selector.
+        // Se programa una sola vez a ~2 s y solo actúa si el chat sigue
+        // oculto, sin respuesta en curso y sin selector abierto.
+        let _ = SetTimer(hwnd, TIMER_TRIM, 2000, None);
     }
-    trim_working_set();
     if busy {
         return;
     }
@@ -149,6 +154,7 @@ fn destroy_chat() {
             SAVED_RECT.with(|s| *s.borrow_mut() = Some(rect));
         }
         let _ = KillTimer(hwnd, TIMER_HIDE);
+        let _ = KillTimer(hwnd, TIMER_TRIM);
         let _ = KillTimer(hwnd, TIMER_FLUSH);
         // Vaciar los WM_APP_EVENT en cola, liberando sus Box.
         let mut m = MSG::default();
@@ -198,6 +204,7 @@ fn open(owner: HWND, conv: Conversation, shot: Arc<Shot>, near: Option<RECT>) {
     if let Some(h) = with(|c| c.hwnd) {
         unsafe {
             let _ = KillTimer(h, TIMER_HIDE);
+            let _ = KillTimer(h, TIMER_TRIM);
         }
     }
     let mut body = String::new();
@@ -738,6 +745,16 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     let _ = SetTimer(hwnd, TIMER_HIDE, 60_000, None);
                 } else if hide_still_idle() {
                     destroy_chat();
+                }
+                return LRESULT(0);
+            }
+            WM_TIMER if wp.0 == TIMER_TRIM => {
+                let _ = KillTimer(hwnd, TIMER_TRIM);
+                let hidden_idle = with(|c| (c.cancel.is_none(), c.hwnd)).is_some_and(|(idle, h)| {
+                    idle && !IsWindowVisible(h).as_bool()
+                });
+                if hidden_idle && !crate::overlay::is_open() {
+                    trim_working_set();
                 }
                 return LRESULT(0);
             }

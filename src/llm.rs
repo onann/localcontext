@@ -14,6 +14,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Mutex,
     },
+    time::Instant,
 };
 
 /// Solo para la copia enviada: las palabras en negrita se convierten en
@@ -491,6 +492,33 @@ fn rejects_tools(status: u16, body: &[u8]) -> bool {
     status >= 400 && String::from_utf8_lossy(body).to_lowercase().contains("tool")
 }
 
+/// Escribe la traza del turno si `harness_trace` está activo. Sin claves
+/// ni cabeceras: solo modo, consultas, proveedor, resultados, tiempos,
+/// citas y motivo de parada.
+fn write_turn_trace(
+    cfg: &Config,
+    started: Instant,
+    mode: harness::Mode,
+    attempts: &[crate::trace::Attempt],
+    text: &str,
+    sources: &[Source],
+    stop: &str,
+) {
+    if !cfg.harness_trace {
+        return;
+    }
+    let (citations_valid, citations_removed) = crate::markdown::count_citations(text, sources);
+    crate::trace::write(cfg, &crate::trace::Record {
+        ts: crate::history::now(),
+        mode: harness::label(mode),
+        queries: attempts,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+        citations_valid,
+        citations_removed,
+        stop,
+    });
+}
+
 /// Responde al último mensaje de `conv`. Se ejecuta en un hilo propio.
 pub fn answer_mode(
     cfg: &Config,
@@ -500,7 +528,15 @@ pub fn answer_mode(
     emit: &dyn Fn(Event),
     forced: Option<harness::Mode>,
 ) {
+    // El modo se decide una vez, a partir del último mensaje del usuario
+    // (o el forzado por el botón «Traducir»); la fecha también es la de
+    // este turno, no de cada reintento de visión.
+    let mode = forced.unwrap_or_else(|| harness::classify(last_user_text(&conv)));
+    let spec = harness::spec(mode);
+    let today = harness::today_local();
+    let trace_started = Instant::now();
     if cfg.model.trim().is_empty() {
+        write_turn_trace(cfg, trace_started, mode, &[], "", &[], "no_model");
         return emit(Event::Error("No hay ningún modelo elegido. Selecciónalo en Ajustes, desde el icono de la bandeja.".into()));
     }
     let path = image_path(&conv.id);
@@ -522,13 +558,6 @@ pub fn answer_mode(
                 v.unwrap_or(true)
             });
 
-    // El modo se decide una vez, a partir del último mensaje del usuario
-    // (o el forzado por el botón «Traducir»); la fecha también es la de
-    // este turno, no de cada reintento de visión.
-    let mode = forced.unwrap_or_else(|| harness::classify(last_user_text(&conv)));
-    let spec = harness::spec(mode);
-    let today = harness::today_local();
-
     loop {
         if !vision && conv.ocr.is_none() {
             emit(Event::Status("Leyendo el texto de la captura…".into()));
@@ -537,10 +566,14 @@ pub fn answer_mode(
                     emit(Event::Ocr(t.clone()));
                     conv.ocr = Some(t);
                 }
-                Err(e) => return emit(Event::Error(format!("El OCR de Windows ha fallado: {}", e.message()))),
+                Err(e) => {
+                    write_turn_trace(cfg, trace_started, mode, &[], "", &[], "ocr_failed");
+                    return emit(Event::Error(format!("El OCR de Windows ha fallado: {}", e.message())));
+                }
             }
         }
         if !vision && conv.ocr.as_deref() == Some("") {
+            write_turn_trace(cfg, trace_started, mode, &[], "", &[], "no_text_in_capture");
             return emit(Event::Error(format!(
                 "«{}» no admite imágenes y en la captura no hay texto legible. Para identificar objetos hace falta un modelo con visión; elígelo en Ajustes.",
                 cfg.model
@@ -550,6 +583,7 @@ pub fn answer_mode(
         // completo: la captura sin comprimir ya no se necesita.
         shot.release_img();
         if cancel.load(Ordering::Relaxed) {
+            write_turn_trace(cfg, trace_started, mode, &[], "", &[], "cancelled");
             return;
         }
         emit(Event::Status(if vision { "Mirando la captura…".into() } else { "Pensando (solo texto OCR)…".into() }));
@@ -567,8 +601,12 @@ pub fn answer_mode(
         // Fuentes del turno, numeradas por URL entre rondas.
         let mut source_by_url: HashMap<String, usize> = HashMap::new();
         let mut sources: Vec<Source> = Vec::new();
+        // Para la traza: búsquedas hechas y texto completo del turno.
+        let mut trace_attempts: Vec<crate::trace::Attempt> = Vec::new();
+        let mut turn_text = String::new();
         while round < spec.max_rounds {
             if cancel.load(Ordering::Relaxed) {
+                write_turn_trace(cfg, trace_started, mode, &trace_attempts, &turn_text, &sources, "cancelled");
                 return;
             }
             // La última ronda va sin tools para forzar una respuesta final.
@@ -600,16 +638,23 @@ pub fn answer_mode(
                 !cancel.load(Ordering::Relaxed)
             });
             if cancel.load(Ordering::Relaxed) {
+                write_turn_trace(cfg, trace_started, mode, &trace_attempts, &turn_text, &sources, "cancelled");
                 return;
             }
             let (status, err) = match (res, stream_err) {
-                (Err(e), _) => return emit(Event::Error(format!("No he podido completar la petición a {}: {e}", cfg.endpoint))),
+                (Err(e), _) => {
+                    write_turn_trace(cfg, trace_started, mode, &trace_attempts, &turn_text, &sources, "http_error");
+                    return emit(Event::Error(format!("No he podido completar la petición a {}: {e}", cfg.endpoint)));
+                }
                 (Ok(_), Some(b)) => (500, b),
                 (Ok(s), None) => (s, err),
             };
             if status == 200 {
                 let calls = finalize_tool_calls(&calls);
+                turn_text.push_str(&round_text);
                 if !with_tools || calls.is_empty() {
+                    let stop = if got { "done" } else { "no_text" };
+                    write_turn_trace(cfg, trace_started, mode, &trace_attempts, &turn_text, &sources, stop);
                     return emit(if got { Event::Done } else { Event::Error("El modelo no ha devuelto ningún texto.".into()) });
                 }
                 // Los mensajes de herramienta viven solo en este turno: el
@@ -624,6 +669,7 @@ pub fn answer_mode(
                 }));
                 for call in &calls {
                     if cancel.load(Ordering::Relaxed) {
+                        write_turn_trace(cfg, trace_started, mode, &trace_attempts, &turn_text, &sources, "cancelled");
                         return;
                     }
                     let content = if call.name != "buscar_web" {
@@ -635,13 +681,28 @@ pub fn answer_mode(
                         match consulta {
                             Some(q) if !q.trim().is_empty() => {
                                 emit(Event::Status(format!("Buscando en la web: {}…", q.trim())));
-                                match search::search(cfg, &q) {
-                                    Ok(r) => {
+                                let started = Instant::now();
+                                match search::search_traced(cfg, &q) {
+                                    Ok((r, provider)) => {
+                                        trace_attempts.push(crate::trace::Attempt {
+                                            query: q.trim().to_string(),
+                                            provider: Some(provider.into()),
+                                            results: r.len(),
+                                            elapsed_ms: started.elapsed().as_millis() as u64,
+                                        });
                                         let text = numbered_results(&r, &mut source_by_url, &mut sources);
                                         emit(Event::Sources(sources.clone()));
                                         text
                                     }
-                                    Err(e) => format!("La búsqueda ha fallado: {e}"),
+                                    Err(e) => {
+                                        trace_attempts.push(crate::trace::Attempt {
+                                            query: q.trim().to_string(),
+                                            provider: None,
+                                            results: 0,
+                                            elapsed_ms: started.elapsed().as_millis() as u64,
+                                        });
+                                        format!("La búsqueda ha fallado: {e}")
+                                    }
                                 }
                             }
                             _ => "No se ha podido interpretar la consulta de búsqueda.".into(),
@@ -649,6 +710,7 @@ pub fn answer_mode(
                     };
                     messages.push(json!({"role": "tool", "tool_call_id": call.id, "content": content}));
                     if cancel.load(Ordering::Relaxed) {
+                        write_turn_trace(cfg, trace_started, mode, &trace_attempts, &turn_text, &sources, "cancelled");
                         return;
                     }
                 }
@@ -669,9 +731,11 @@ pub fn answer_mode(
                 strip_search_instruction(&mut messages, &cfg.system_prompt, mode, &today);
                 continue;
             }
+            write_turn_trace(cfg, trace_started, mode, &trace_attempts, &turn_text, &sources, "http_error");
             return emit(Event::Error(http_error(status, &err)));
         }
         if !vision_fallback {
+            write_turn_trace(cfg, trace_started, mode, &trace_attempts, &turn_text, &sources, "max_rounds");
             return emit(Event::Error("El modelo no ha devuelto una respuesta final tras las búsquedas.".into()));
         }
     }

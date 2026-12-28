@@ -119,6 +119,61 @@ pub fn strip_citations(text: &str) -> String {
     }
 }
 
+/// Cuenta las citas `[n]` válidas y las eliminadas al pintar, con las
+/// mismas reglas que `render_with`: fuera de código y fences, sin contar
+/// la lista final de «Fuentes:»/«Referencias:». Un `[?]` solo se elimina
+/// si hubo fuentes (con fuentes se borra; sin ellas se ve «Sin verificar»,
+/// así que no cuenta como eliminada). Para las trazas del arnés.
+pub fn count_citations(text: &str, sources: &[Source]) -> (usize, usize) {
+    let (mut valid, mut removed) = (0usize, 0usize);
+    let mut in_fence = false;
+    for line in text.lines() {
+        let lower = line.trim_start().to_lowercase();
+        if lower.starts_with("fuentes:") || lower.starts_with("referencias:") {
+            break;
+        }
+        if line.trim_start().starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        let c: Vec<char> = line.chars().collect();
+        let mut i = 0;
+        let mut in_code = false;
+        while i < c.len() {
+            if c[i] == '`' {
+                in_code = !in_code;
+                i += 1;
+                continue;
+            }
+            if !in_code && c[i] == '[' {
+                if let Some((nums, next)) = parse_citation(&c, i) {
+                    for n in nums {
+                        if sources.iter().any(|s| s.number == n && links::is_safe_http_url(&s.url)) {
+                            valid += 1;
+                        } else {
+                            removed += 1;
+                        }
+                    }
+                    i = next;
+                    continue;
+                }
+                if is_unverified(&c, i) {
+                    if !sources.is_empty() {
+                        removed += 1;
+                    }
+                    i += 3;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+    }
+    (valid, removed)
+}
+
 fn escape(out: &mut String, c: char) {
     match c {
         '\\' | '{' | '}' => {
@@ -694,6 +749,19 @@ mod tests {
         assert!(!r.contains("Fuentes"), "{r}");
         assert!(!r.contains("https://dos.es"), "{r}");
         assert!(r.contains(r#"HYPERLINK "https://uno.es""#), "{r}");
+    }
+
+    #[test]
+    fn count_citations_mirrors_render_rules() {
+        let srcs = vec![
+            Source { number: 1, title: "Uno".into(), url: "https://uno.es".into() },
+            Source { number: 2, title: "Dos".into(), url: "https://dos.es".into() },
+        ];
+        assert_eq!(count_citations("Texto[1] y[2, 3].", &srcs), (2, 1));
+        assert_eq!(count_citations("Código `a[1]` y bloque\n```\na[9]\n```", &srcs), (0, 0));
+        assert_eq!(count_citations("Dudoso[?].", &srcs), (0, 1));
+        assert_eq!(count_citations("Dudoso[?].", &[]), (0, 0));
+        assert_eq!(count_citations("Fuentes:\n- https://x.es[1]", &srcs), (0, 0));
     }
 
     #[test]

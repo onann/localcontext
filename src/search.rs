@@ -451,11 +451,14 @@ type Providers = Vec<(&'static str, Box<dyn Fn(&str) -> Result<Vec<SearchResult>
 
 /// Prueba los proveedores en orden; salta los no configurados y pasa al
 /// siguiente ante error de red, estado no 2xx o cero resultados.
-pub(crate) fn run_providers(query: &str, providers: Providers) -> Result<Vec<SearchResult>, String> {
+pub(crate) fn run_providers(
+    query: &str,
+    providers: Providers,
+) -> Result<(Vec<SearchResult>, &'static str), String> {
     let mut last = String::from("No hay ningún proveedor de búsqueda configurado");
     for (name, run) in &providers {
         match run(query) {
-            Ok(r) if !r.is_empty() => return Ok(r),
+            Ok(r) if !r.is_empty() => return Ok((r, name)),
             Ok(_) => last = format!("{name} no ha devuelto resultados"),
             Err(e) => last = format!("{name}: {e}"),
         }
@@ -465,7 +468,9 @@ pub(crate) fn run_providers(query: &str, providers: Providers) -> Result<Vec<Sea
 
 /// Recorre solo los proveedores activados Y configurados, en el orden
 /// elegido en `search_providers`, pasando al siguiente ante un fallo.
-pub fn search(cfg: &Config, query: &str) -> Result<Vec<SearchResult>, String> {
+/// Igual que `search`, pero también dice qué proveedor ha respondido
+/// (para las trazas del arnés; sin claves ni cabeceras).
+pub fn search_traced(cfg: &Config, query: &str) -> Result<(Vec<SearchResult>, &'static str), String> {
     let mut providers: Providers = Vec::new();
     for p in cfg.usable_search_providers() {
         match p.id.as_str() {
@@ -765,8 +770,9 @@ mod tests {
             ..Default::default()
         };
         assert!(cfg.set_firecrawl_key("fc-test"));
-        let out = search(&cfg, "q").unwrap();
-        assert_eq!(out[0].title, "FC");
+        let out = search_traced(&cfg, "q").unwrap();
+        assert_eq!(out.0[0].title, "FC");
+        assert_eq!(out.1, "Firecrawl");
         assert_eq!(good.requests.lock().unwrap().len(), 1);
         // Tavily activado pero sin clave: se salta sin consultar (no hay servidor Tavily).
         let mut cfg2 = Config {
@@ -778,7 +784,7 @@ mod tests {
             ..Default::default()
         };
         assert!(cfg2.set_firecrawl_key("fc-test"));
-        assert_eq!(search(&cfg2, "q").unwrap()[0].title, "FC");
+        assert_eq!(search_traced(&cfg2, "q").unwrap().0[0].title, "FC");
     }
 
     #[test]
@@ -795,7 +801,7 @@ mod tests {
         };
         assert!(cfg.set_firecrawl_key("fc-test"));
         assert!(!cfg.any_search_provider());
-        assert!(search(&cfg, "q").is_err());
+        assert!(search_traced(&cfg, "q").is_err());
         assert!(good.requests.lock().unwrap().is_empty(), "desactivado nunca se consulta");
     }
 
@@ -813,7 +819,8 @@ mod tests {
             ],
         )
         .unwrap();
-        assert_eq!(out[0].title, "OK");
+        assert_eq!(out.0[0].title, "OK");
+        assert_eq!(out.1, "Firecrawl");
     }
 
     #[test]

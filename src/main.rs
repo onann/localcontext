@@ -14,6 +14,7 @@ mod ocr;
 mod overlay;
 mod search;
 mod settings;
+mod trace;
 mod util;
 
 use config::Config;
@@ -231,6 +232,7 @@ unsafe fn menu(hwnd: HWND) {
             if MessageBoxW(hwnd, q, w!("LocalCompanion"), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES {
                 chat::forget();
                 history::clear();
+                trace::clear();
             }
         }
         ID_EXIT => {

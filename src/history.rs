@@ -100,6 +100,8 @@ pub fn list() -> Vec<Conversation> {
 
 pub fn purge() {
     purge_dir(&dir(), now());
+    // Las trazas del arnés comparten la retención de 7 días.
+    crate::trace::purge();
 }
 
 /// Borra lo que lleva más de 7 días sin actividad, incluidas capturas huérfanas.

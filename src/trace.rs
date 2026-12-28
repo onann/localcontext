@@ -89,7 +89,7 @@ fn line_ts(line: &str) -> Option<u64> {
 
 /// Líneas que no han caducado: las de menos de 7 días según su `ts`,
 /// y las que no traen marca (no se puede saber su edad).
-fn fresh_lines<'a>(content: &'a str, now_secs: u64) -> Vec<&'a str> {
+fn fresh_lines(content: &str, now_secs: u64) -> Vec<&str> {
     content
         .lines()
         .filter(|l| !l.trim().is_empty())

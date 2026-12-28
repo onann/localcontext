@@ -697,7 +697,7 @@ fn flush(final_text: bool) {
             let _ = KillTimer(hwnd, TIMER_FLUSH);
         }
         if !text.is_empty() {
-            let msg = Message { role: "assistant".into(), text, auto: false, sources, direct, ..Default::default() };
+            let msg = Message { role: "assistant".into(), text, auto: false, sources, direct };
             replace_from(view, start, &message_rtf(&msg, &template, final_text), false);
         }
     }
@@ -714,7 +714,7 @@ fn finish() {
         if text.trim().is_empty() {
             c.conv.messages.pop();
         } else {
-            c.conv.messages.push(Message { role: "assistant".into(), text, auto: false, sources, direct, ..Default::default() });
+            c.conv.messages.push(Message { role: "assistant".into(), text, auto: false, sources, direct });
             if let Err(e) = c.conv.save() {
                 eprintln!("No se pudo guardar el historial: {e}");
             }

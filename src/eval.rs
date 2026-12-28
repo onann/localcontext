@@ -191,6 +191,7 @@ fn run_case(cfg: &Config, case: &Case, index: usize) -> (bool, bool, Vec<usize>,
 fn casos_json_es_valido_y_suficiente() {
     let cases = load_cases();
     assert!(cases.len() >= 15, "hacen falta al menos 15 casos, hay {}", cases.len());
+    assert!(cases.iter().any(|c| c.nuevo), "faltan los casos nuevos marcados");
     for c in &cases {
         assert!(!c.id.is_empty() && !c.descripcion.is_empty() && !c.consulta_final.is_empty() && !c.captura.is_empty(), "caso incompleto: {:?}", c.id);
         // Resultados vacíos con debe_buscar=true es válido: el caso

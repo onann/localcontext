@@ -119,7 +119,7 @@ fn sources_tail_start(lines: &[&str], has_sources: bool) -> Option<usize> {
 /// Sin fuentes, una cita pegada a una palabra (`arr[1]`) o `[0]` es
 /// texto del original, no una referencia a eliminar.
 fn preserve_no_source(c: &[char], start: usize, nums: &[usize]) -> bool {
-    nums.iter().any(|&n| n == 0)
+    nums.contains(&0)
         || c.get(start - 1).is_some_and(|ch| ch.is_alphanumeric() || *ch == '_')
 }
 

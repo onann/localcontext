@@ -487,17 +487,6 @@ pub fn search(cfg: &Config, query: &str) -> Result<Vec<SearchResult>, String> {
     run_providers(query, providers)
 }
 
-pub fn format_results(results: &[SearchResult]) -> String {
-    let mut out = String::new();
-    for (i, r) in results.iter().enumerate() {
-        if i > 0 {
-            out.push('\n');
-        }
-        out.push_str(&format!("{}. {} — {}\n{}", i + 1, r.title, r.url, r.snippet));
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

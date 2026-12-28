@@ -61,6 +61,8 @@ struct Chat {
     cancel: Option<Arc<AtomicBool>>,
     /// Respuesta parcial y posición donde empieza en la vista.
     partial: String,
+    /// Fuentes acumuladas del turno en curso, para pintar citas.
+    pending_sources: Vec<crate::history::Source>,
     start: i32,
     dirty: bool,
     /// Plantilla de búsqueda del navegador, de `Config::load()`.
@@ -290,7 +292,7 @@ fn message_rtf(m: &Message, template: &str, final_text: bool) -> String {
         // En los mensajes del usuario no hay enlaces de palabras clave.
         md::label("Tú") + &md::plain(&m.text, md::TEXT)
     } else {
-        md::label("Companion") + &md::render_with(&m.text, template, final_text)
+        md::label("Companion") + &md::render_with(&m.text, template, final_text, &m.sources)
     }
 }
 
@@ -334,7 +336,7 @@ fn create(owner: HWND, conv: &Conversation) -> Option<()> {
             hwnd, owner, view, input, send: send_b, again, sel_btn,
             font: HFONT::default(), small: HFONT::default(),
             conv: conv.clone(), shot: None, thumb: None, status: String::new(),
-            gen: next_gen(), cancel: None, partial: String::new(), start: 0, dirty: false,
+            gen: next_gen(), cancel: None, partial: String::new(), pending_sources: Vec::new(), start: 0, dirty: false,
             search_template: Config::load().browser_search_url,
             sel_range: CHARRANGE::default(), sel_text: String::new(),
         }));
@@ -521,7 +523,7 @@ fn append(view: HWND, body: &str, force_end: bool) {
 
 fn ask(text: String, auto: bool) {
     let Some((hwnd, view, template)) = with(|c| (c.hwnd, c.view, c.search_template.clone())) else { return };
-    let msg = Message { role: "user".into(), text, auto };
+    let msg = Message { role: "user".into(), text, auto, ..Default::default() };
     if !auto {
         append(view, &message_rtf(&msg, &template, true), true);
     }
@@ -533,6 +535,7 @@ fn ask(text: String, auto: bool) {
         let cancel = Arc::new(AtomicBool::new(false));
         c.cancel = Some(cancel.clone());
         c.partial.clear();
+        c.pending_sources.clear();
         c.start = start;
         Some((c.conv.clone(), shot, c.gen, cancel))
     })
@@ -562,6 +565,9 @@ fn on_event(gen: usize, e: Event) {
         Event::Status(s) => set_status(&s),
         Event::Ocr(t) => {
             with(|c| c.conv.ocr = Some(t));
+        }
+        Event::Sources(s) => {
+            with(|c| c.pending_sources = s);
         }
         Event::Delta(t) => {
             let first = with(|c| {
@@ -593,15 +599,16 @@ fn on_event(gen: usize, e: Event) {
 }
 
 fn flush(final_text: bool) {
-    if let Some((hwnd, view, start, text, template)) = with(|c| {
+    if let Some((hwnd, view, start, text, template, sources)) = with(|c| {
         c.dirty = false;
-        (c.hwnd, c.view, c.start, c.partial.clone(), c.search_template.clone())
+        (c.hwnd, c.view, c.start, c.partial.clone(), c.search_template.clone(), c.pending_sources.clone())
     }) {
         unsafe {
             let _ = KillTimer(hwnd, TIMER_FLUSH);
         }
         if !text.is_empty() {
-            replace_from(view, start, &message_rtf(&Message { role: "assistant".into(), text, auto: false }, &template, final_text), false);
+            let msg = Message { role: "assistant".into(), text, auto: false, sources };
+            replace_from(view, start, &message_rtf(&msg, &template, final_text), false);
         }
     }
 }
@@ -612,10 +619,11 @@ fn finish() {
     with(|c| {
         c.cancel = None;
         let text = std::mem::take(&mut c.partial);
+        let sources = std::mem::take(&mut c.pending_sources);
         if text.trim().is_empty() {
             c.conv.messages.pop();
         } else {
-            c.conv.messages.push(Message { role: "assistant".into(), text, auto: false });
+            c.conv.messages.push(Message { role: "assistant".into(), text, auto: false, sources });
             if let Err(e) = c.conv.save() {
                 eprintln!("No se pudo guardar el historial: {e}");
             }
@@ -1383,7 +1391,7 @@ mod tests {
     fn field_destination_restores_previous_selection() {
         let hidden = hidden_view();
         let view = hidden.view;
-        replace_from(view, 0, &message_rtf(&Message { role: "assistant".into(), text: "**coche**".into(), auto: false }, "https://b.es/?q={q}", true), true);
+        replace_from(view, 0, &message_rtf(&Message { role: "assistant".into(), text: "**coche**".into(), auto: false, ..Default::default() }, "https://b.es/?q={q}", true), true);
         let range = storage_range(view, "coche");
         let _ = send(view, EM_EXSETSEL, 0, &CHARRANGE { cpMin: 0, cpMax: 2 } as *const _ as isize);
         assert_eq!(field_destination(view, range).as_deref(), Some("https://b.es/?q=coche"));
@@ -1421,6 +1429,7 @@ mod tests {
                 role: "assistant".into(),
                 text: "Primero texto\n\n- uno\n- dos".into(),
                 auto: false,
+                ..Default::default()
             },
             "https://b.es/?q={q}",
             true,
@@ -1457,7 +1466,7 @@ mod tests {
         replace_from(
             view,
             0,
-            &message_rtf(&Message { role: "user".into(), text: "uno\ndos".into(), auto: false }, "https://b.es/?q={q}", true),
+            &message_rtf(&Message { role: "user".into(), text: "uno\ndos".into(), auto: false, ..Default::default() }, "https://b.es/?q={q}", true),
             true,
         );
         let _ = send(view, EM_EXSETSEL, 0, &CHARRANGE { cpMin: 0, cpMax: -1 } as *const _ as isize);
@@ -1549,7 +1558,7 @@ mod tests {
         let template = "https://b.es/?q={q}";
         for term in ["Visual Studio", "C#", "AT&T", "C++", "100 %", "café"] {
             let body = message_rtf(
-                &Message { role: "assistant".into(), text: format!("**{term}**"), auto: false },
+                &Message { role: "assistant".into(), text: format!("**{term}**"), auto: false, ..Default::default() },
                 template, true,
             );
             replace_from(view, 0, &body, true);
@@ -1560,7 +1569,7 @@ mod tests {
         }
         // URL suelta con %20 ya codificado: destino idéntico, sin recodificar.
         let body = message_rtf(
-            &Message { role: "assistant".into(), text: "Mira https://ejemplo.es/a%20b".into(), auto: false },
+            &Message { role: "assistant".into(), text: "Mira https://ejemplo.es/a%20b".into(), auto: false, ..Default::default() },
             template, true,
         );
         replace_from(view, 0, &body, true);
@@ -1581,6 +1590,7 @@ mod tests {
                 role: "assistant".into(),
                 text: "El **coche** y `Rust`, https://ejemplo.es/x".into(),
                 auto: false,
+                ..Default::default()
             },
             "https://b.es/?q={q}",
             true,
@@ -1602,7 +1612,7 @@ mod tests {
         let view = hidden.view;
         let template = "https://b.es/?q={q}";
         let body = message_rtf(
-            &Message { role: "assistant".into(), text: "El **coche** y https://ejemplo.es/x".into(), auto: false },
+            &Message { role: "assistant".into(), text: "El **coche** y https://ejemplo.es/x".into(), auto: false, ..Default::default() },
             template,
             true,
         );
@@ -1638,11 +1648,11 @@ mod tests {
 
         // Streaming: la selección anterior al inicio de la respuesta queda
         // donde estaba al repintar la parcial.
-        replace_from(view, 0, &message_rtf(&Message { role: "user".into(), text: "pregunta".into(), auto: false }, template, true), true);
+        replace_from(view, 0, &message_rtf(&Message { role: "user".into(), text: "pregunta".into(), auto: false, ..Default::default() }, template, true), true);
         let start = text_end(view);
-        replace_from(view, start, &message_rtf(&Message { role: "assistant".into(), text: "El **coche**".into(), auto: false }, template, false), false);
+        replace_from(view, start, &message_rtf(&Message { role: "assistant".into(), text: "El **coche**".into(), auto: false, ..Default::default() }, template, false), false);
         let _ = send(view, EM_EXSETSEL, 0, &CHARRANGE { cpMin: 0, cpMax: 2 } as *const _ as isize);
-        replace_from(view, start, &message_rtf(&Message { role: "assistant".into(), text: "El **coche** y `Rust`".into(), auto: false }, template, false), false);
+        replace_from(view, start, &message_rtf(&Message { role: "assistant".into(), text: "El **coche** y `Rust`".into(), auto: false, ..Default::default() }, template, false), false);
         let mut sel = CHARRANGE::default();
         let _ = send(view, EM_EXGETSEL, 0, &mut sel as *mut _ as isize);
         assert_eq!((sel.cpMin, sel.cpMax), (0, 2), "replace_from no debe mover la selección previa");
@@ -1662,7 +1672,7 @@ mod tests {
                     let hidden = hidden_view();
                     let view = hidden.view;
                     let body = message_rtf(
-                        &Message { role: "assistant".into(), text: "El **coche** y https://ejemplo.es/x".into(), auto: false },
+                        &Message { role: "assistant".into(), text: "El **coche** y https://ejemplo.es/x".into(), auto: false, ..Default::default() },
                         "https://b.es/?q={q}",
                         true,
                     );

@@ -97,19 +97,19 @@ pub fn instruction(mode: Mode, search_available: bool, today: &str) -> String {
             label(mode)
         ),
         Mode::Fast if search_available => format!(
-            "Modo: {}. Responde en 2 o 3 frases. Máximo 1 búsqueda con buscar_web, y solo si el dato puede haber cambiado o no lo sabes con seguridad. Si solo pide acortar o reformular lo anterior, no busques. Cita las URLs de los resultados que uses. Hoy es {today}.",
+            "Modo: {}. Responde en 2 o 3 frases. Máximo 1 búsqueda con buscar_web, y solo si el dato puede haber cambiado o no lo sabes con seguridad. Si solo pide acortar o reformular lo anterior, no busques. Cita solo con [n], el número de la página en los resultados; nunca escribas URLs. Si no has buscado y el dato puede haber cambiado, termina con [?]. Hoy es {today}.",
             label(mode)
         ),
         Mode::Fast => format!(
-            "Modo: {}. Responde en 2 o 3 frases. No tienes búsqueda web disponible; no la menciones. Hoy es {today}.",
+            "Modo: {}. Responde en 2 o 3 frases. No tienes búsqueda web disponible; no la menciones. Si el dato puede haber cambiado y no has buscado, termina con [?]. Hoy es {today}.",
             label(mode)
         ),
         Mode::Contrastado if search_available => format!(
-            "Modo: {}. Hasta 3 búsquedas con buscar_web. Para los hechos usa al menos 2 fuentes independientes de dominios distintos y, si las fuentes se contradicen, dilo brevemente. Si el usuario pide «más corto» o «tradúcelo», contesta sin buscar. Cita las URLs de los resultados que uses. Hoy es {today}.",
+            "Modo: {}. Hasta 3 búsquedas con buscar_web. Para los hechos usa al menos 2 fuentes independientes de dominios distintos y, si las fuentes se contradicen, dilo brevemente. Si el usuario pide «más corto» o «tradúcelo», contesta sin buscar. Cita solo con [n], el número de la página en los resultados; nunca escribas URLs. Si no has buscado y el dato puede haber cambiado, termina con [?]. Hoy es {today}.",
             label(mode)
         ),
         Mode::Contrastado => format!(
-            "Modo: {}. Sin búsqueda web disponible: no la menciones y respóndete solo con lo que sabes, diciendo si no estás seguro. Hoy es {today}.",
+            "Modo: {}. Sin búsqueda web disponible: no la menciones y respóndete solo con lo que sabes, diciendo si no estás seguro. Si el dato puede haber cambiado y no has buscado, termina con [?]. Hoy es {today}.",
             label(mode)
         ),
     }
@@ -153,6 +153,8 @@ mod tests {
         let checked = instruction(Mode::Contrastado, true, "2026-12-29");
         assert!(checked.contains("Hasta 3 búsquedas") && checked.contains("dominios distintos") && checked.contains("contradicen"), "{checked}");
         assert!(checked.contains("«más corto»") && checked.contains("sin buscar"), "{checked}");
+        assert!(fast.contains("[n]") && fast.contains("nunca escribas URLs") && fast.contains("[?]"), "{fast}");
+        assert!(checked.contains("termina con [?]"), "{checked}");
         let direct = instruction(Mode::AccionDirecta, true, "2026-12-29");
         assert!(direct.contains("Solo devuelve la traducción") && direct.contains("sin números"), "{direct}");
         assert!(!direct.contains("buscar_web"), "{direct}");

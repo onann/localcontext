@@ -8,13 +8,26 @@ use std::{
 
 pub const RETENTION_SECS: u64 = 7 * 24 * 3600;
 
-#[derive(Clone, Serialize, Deserialize)]
+/// Fuente numerada de una respuesta: el número que el modelo cita con
+/// `[n]` en la copia enviada, con su título y su URL real.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Source {
+    pub number: usize,
+    pub title: String,
+    pub url: String,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Message {
     pub role: String,
     pub text: String,
     /// Pregunta lanzada sola al capturar: no se pinta en la conversación.
     #[serde(default)]
     pub auto: bool,
+    /// Fuentes citadas en esta respuesta. Las conversaciones guardadas
+    /// antes del arnés no traen el campo: se interpreta como vacío.
+    #[serde(default)]
+    pub sources: Vec<Source>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -138,6 +151,15 @@ mod tests {
         assert_eq!(fs::read_dir(&d).unwrap().count(), 0);
         fs::remove_dir(&d).unwrap();
     }
+    #[test]
+    fn old_message_without_sources_loads_empty() {
+        let old = r#"{"role":"assistant","text":"hola","auto":false}"#;
+        let m: Message = serde_json::from_str(old).unwrap();
+        assert_eq!(m.sources, Vec::<Source>::new());
+        let round: Message = serde_json::from_str(&serde_json::to_string(&m).unwrap()).unwrap();
+        assert_eq!(round.text, "hola");
+    }
+
     #[test]
     fn purge_keeps_future_updated() {
         let d = std::env::temp_dir().join(format!("lc-purge-future-{}", std::process::id()));

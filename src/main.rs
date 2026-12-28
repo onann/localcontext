@@ -5,6 +5,7 @@ mod config;
 mod history;
 mod hotkey;
 mod image;
+mod links;
 mod llm;
 mod markdown;
 mod ocr;

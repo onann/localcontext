@@ -16,6 +16,7 @@ Cualquier servidor compatible con OpenAI (`/v1/chat/completions` con streaming),
 
 - Con modelos **con visión** se envía la imagen. En `llama-server` hay que arrancar el modelo con `--mmproj <fichero>`.
 - Con modelos **de solo texto** se envía el texto extraído con el OCR de Windows, en local. Sirve para errores, documentos o código, pero no para identificar objetos.
+- En Ajustes se indica si el modelo tiene visión (lo declarado por el servidor o, con el botón «Comprobar», una prueba real con una imagen de dos colores). Lo comprobado se guarda por endpoint y modelo y manda sobre lo declarado.
 
 ## Búsqueda web
 

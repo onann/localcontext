@@ -38,7 +38,7 @@ static VISION: Mutex<Option<HashMap<String, bool>>> = Mutex::new(None);
 fn vision_known(key: &str) -> Option<bool> {
     VISION.lock().unwrap().as_ref()?.get(key).copied()
 }
-fn vision_set(key: &str, v: bool) {
+pub(crate) fn vision_set(key: &str, v: bool) {
     VISION.lock().unwrap().get_or_insert_with(HashMap::new).insert(key.into(), v);
 }
 
@@ -95,6 +95,10 @@ pub(crate) fn request_ext(
         let verb_w = HSTRING::from_wide(&verb).unwrap_or_default();
         let path_w = HSTRING::from(&path);
         let req = handle(WinHttpOpenRequest(conn.0, &verb_w, &path_w, PCWSTR::null(), PCWSTR::null(), std::ptr::null(), flags))?;
+        // Sin redirecciones automáticas: una clave no debe acabar en otro host.
+        let policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+        let policy_bytes = policy.to_ne_bytes();
+        WinHttpSetOption(Some(req.0 as *const c_void), WINHTTP_OPTION_REDIRECT_POLICY, Some(&policy_bytes[..])).map_err(e)?;
 
         let mut header_text = String::new();
         for (k, v) in headers {
@@ -115,6 +119,9 @@ pub(crate) fn request_ext(
             std::ptr::null_mut(),
         )
         .map_err(e)?;
+        if (300..400).contains(&status) {
+            return Err(format!("El servidor ha respondido {status} (redirección no seguida)"));
+        }
 
         let mut buf = vec![0u8; 16 * 1024];
         loop {
@@ -160,9 +167,25 @@ fn models_json(cfg: &Config) -> Result<Value, String> {
     serde_json::from_slice(&body).map_err(|_| "Respuesta no reconocida".into())
 }
 
-pub fn list_models(cfg: &Config) -> Result<Vec<String>, String> {
+pub struct ModelInfo {
+    pub id: String,
+    /// Visión declarada por el servidor (`architecture.input_modalities`);
+    /// `None` si el servidor no lo dice.
+    pub vision: Option<bool>,
+}
+
+pub fn list_models_with_vision(cfg: &Config) -> Result<Vec<ModelInfo>, String> {
     let v = models_json(cfg)?;
-    Ok(v["data"].as_array().into_iter().flatten().filter_map(|m| Some(m["id"].as_str()?.to_string())).collect())
+    let ids: Vec<String> = v["data"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|m| Some(m["id"].as_str()?.to_string()))
+        .collect();
+    Ok(ids
+        .into_iter()
+        .map(|id| ModelInfo { vision: declared_vision(&v, &id), id })
+        .collect())
 }
 
 /// `Some(false)` si el servidor declara que el modelo no admite imágenes; `None` si no lo dice.
@@ -191,6 +214,80 @@ fn rejects_images(status: u16, body: &[u8]) -> bool {
     status >= 400
         && !matches!(status, 401 | 403 | 404)
         && ["image", "multimodal", "mmproj", "vision"].iter().any(|k| t.contains(k))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VisionCheck {
+    Yes,
+    No,
+    /// Error (401, red, 3xx, respuesta rara…): no es un «no» y no cambia el estado.
+    Error(String),
+}
+
+/// Comprobación real de visión: envía una imagen 128x128, mitad izquierda
+/// roja y mitad derecha azul, y pide los dos colores. Es «sí» solo si los
+/// nombra en ese orden: hay servidores que ignoran la imagen sin dar error.
+/// Solo se llama al pulsar «Comprobar», nunca automáticamente.
+pub fn probe_vision(cfg: &Config) -> VisionCheck {
+    let mut px = Vec::with_capacity(128 * 128 * 4);
+    for _row in 0..128 {
+        for x in 0..128u32 {
+            // BGRA: rojo a la izquierda, azul a la derecha.
+            px.extend(if x < 64 { [0, 0, 255, 255] } else { [255, 0, 0, 255] });
+        }
+    }
+    let png = crate::image::Image { w: 128, h: 128, px }.to_png();
+    let url = format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(png));
+    let body = json!({
+        "model": cfg.model,
+        "stream": false,
+        "max_tokens": 24,
+        "messages": [{"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": url}},
+            {"type": "text", "text": "¿Qué dos colores ves en esta imagen, de izquierda a derecha? Responde solo los dos colores."}
+        ]}]
+    })
+    .to_string();
+    let mut data = Vec::new();
+    let status = match request(&join(&cfg.endpoint, "chat/completions"), &cfg.api_key(), Some(body.as_bytes()), &mut |_, d| {
+        data.extend(d);
+        data.len() < 4 << 20
+    }) {
+        Ok(s) => s,
+        Err(e) => return VisionCheck::Error(format!("No se ha podido comprobar la visión: {e}")),
+    };
+    if status != 200 {
+        return if rejects_images(status, &data) {
+            VisionCheck::No
+        } else {
+            VisionCheck::Error(http_error(status, &data))
+        };
+    }
+    let text = match serde_json::from_slice::<Value>(&data) {
+        Ok(v) => v["choices"][0]["message"]["content"]
+            .as_str()
+            .map(str::to_string)
+            .unwrap_or_default(),
+        Err(_) => String::new(),
+    };
+    if answer_is_red_then_blue(&text) {
+        VisionCheck::Yes
+    } else {
+        VisionCheck::No
+    }
+}
+
+/// Solo «sí» si el primer color nombrado es el rojo y el segundo el azul
+/// (español o inglés), por tokens completos y no por subcadenas.
+fn answer_is_red_then_blue(text: &str) -> bool {
+    let tokens: Vec<String> = text
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .map(str::to_string)
+        .collect();
+    let first = |set: &[&str]| tokens.iter().position(|t| set.contains(&t.as_str()));
+    matches!((first(&["rojo", "red"]), first(&["azul", "blue"])), (Some(r), Some(b)) if r < b)
 }
 
 /// Separa el flujo SSE en líneas `data:`, aunque lleguen partidas entre lecturas.
@@ -289,7 +386,25 @@ fn accumulate_tool_calls(delta: &Value, acc: &mut BTreeMap<usize, PendingCall>) 
 }
 
 fn finalize_tool_calls(acc: &BTreeMap<usize, PendingCall>) -> Vec<PendingCall> {
-    acc.values().filter(|c| !c.id.is_empty() && !c.name.is_empty()).cloned().collect()
+    acc.iter()
+        .filter(|(_, c)| !c.name.is_empty())
+        .map(|(index, c)| {
+            let mut call = c.clone();
+            if call.id.is_empty() {
+                // Algunos servidores no envían `id`: sin él no hay `tool_call_id`.
+                call.id = format!("call_{index}");
+            }
+            call
+        })
+        .collect()
+}
+
+/// Al reintentar sin `tools`, el mensaje system vuelve al prompt guardado:
+/// sin `SEARCH_INSTRUCTION` el modelo no creería tener una herramienta.
+fn strip_search_instruction(messages: &mut [Value], system_prompt: &str) {
+    if let Some(first) = messages.first_mut() {
+        first["content"] = json!(system_prompt);
+    }
 }
 
 fn rejects_tools(status: u16, body: &[u8]) -> bool {
@@ -307,14 +422,18 @@ pub fn answer(cfg: &Config, mut conv: Conversation, shot: &Shot, cancel: &Atomic
     }
 
     let vkey = format!("{}|{}", cfg.endpoint, cfg.model);
+    // Lo comprobado (en la caché de esta sesión o en la configuración) va
+    // antes que lo declarado: no se repite la petición a `/v1/models`.
     let mut vision = cfg.use_vision
-        && vision_known(&vkey).unwrap_or_else(|| {
-            let v = models_json(cfg).ok().and_then(|m| declared_vision(&m, &cfg.model));
-            if let Some(v) = v {
-                vision_set(&vkey, v);
-            }
-            v.unwrap_or(true)
-        });
+        && vision_known(&vkey)
+            .or_else(|| cfg.vision_checked.get(&vkey).copied())
+            .unwrap_or_else(|| {
+                let v = models_json(cfg).ok().and_then(|m| declared_vision(&m, &cfg.model));
+                if let Some(v) = v {
+                    vision_set(&vkey, v);
+                }
+                v.unwrap_or(true)
+            });
 
     loop {
         if !vision && conv.ocr.is_none() {
@@ -344,6 +463,9 @@ pub fn answer(cfg: &Config, mut conv: Conversation, shot: &Shot, cancel: &Atomic
         let mut messages = build_messages(cfg, &conv, url.as_deref());
         let mut tools_disabled = false;
         let mut round = 0usize;
+        // Si la ronda anterior emitió texto y luego buscó, el siguiente texto
+        // no debe quedar pegado al anterior.
+        let mut separator_pending = false;
         let mut vision_fallback = false;
         while round < MAX_TOOL_ROUNDS {
             if cancel.load(Ordering::Relaxed) {
@@ -366,6 +488,10 @@ pub fn answer(cfg: &Config, mut conv: Conversation, shot: &Shot, cancel: &Atomic
                     }
                     accumulate_tool_calls(&v["choices"][0]["delta"], &mut calls);
                     if let Some(t) = v["choices"][0]["delta"]["content"].as_str().filter(|t| !t.is_empty()) {
+                        if !got && separator_pending {
+                            emit(Event::Delta("\n\n".into()));
+                            separator_pending = false;
+                        }
                         got = true;
                         round_text.push_str(t);
                         emit(Event::Delta(t.into()));
@@ -422,6 +548,9 @@ pub fn answer(cfg: &Config, mut conv: Conversation, shot: &Shot, cancel: &Atomic
                         return;
                     }
                 }
+                if !round_text.is_empty() {
+                    separator_pending = true;
+                }
                 round += 1;
                 continue;
             }
@@ -433,6 +562,7 @@ pub fn answer(cfg: &Config, mut conv: Conversation, shot: &Shot, cancel: &Atomic
             }
             if with_tools && rejects_tools(status, &err) {
                 tools_disabled = true;
+                strip_search_instruction(&mut messages, &cfg.system_prompt);
                 continue;
             }
             return emit(Event::Error(http_error(status, &err)));
@@ -647,6 +777,129 @@ mod tests {
         let events = run_answer(cfg, &chat, None);
         assert!(events.iter().any(|e| e == "done"), "{events:?}");
         assert!(!chat.requests.lock().unwrap()[0].contains(r#""tools""#));
+    }
+
+    #[test]
+    fn finalize_generates_id_when_server_sends_none() {
+        let mut acc = BTreeMap::new();
+        accumulate_tool_calls(&json!({"tool_calls":[{"index":2,"function":{"name":"buscar_web","arguments":"{}"}}]}), &mut acc);
+        let calls = finalize_tool_calls(&acc);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].id, "call_2");
+        let mut acc = BTreeMap::new();
+        accumulate_tool_calls(&json!({"tool_calls":[{"index":0,"function":{"name":"","arguments":"{}"}}]}), &mut acc);
+        assert!(finalize_tool_calls(&acc).is_empty());
+    }
+
+    #[test]
+    fn redirect_is_a_clear_error() {
+        let fake = fake_server(vec![(302, "found".into())]);
+        let err = request(&format!("{}/x", fake.base), "", None, &mut |_, _| true).unwrap_err();
+        assert!(err.contains("302"), "{err}");
+    }
+
+    #[test]
+    fn tools_rejected_retry_drops_tools_and_search_instruction() {
+        let chat = fake_server(vec![
+            (400, r#"{"error":{"message":"tools are not supported"}}"#.into()),
+            (200, sse(vec![content_delta("ok")])),
+        ]);
+        let mut cfg = test_cfg(&format!("{}/v1", chat.base));
+        assert!(cfg.set_firecrawl_key("fc-test"));
+        let events = run_answer(cfg, &chat, None);
+        assert!(events.iter().any(|e| e == "done"), "{events:?}");
+        let reqs = chat.requests.lock().unwrap().clone();
+        assert_eq!(reqs.len(), 2);
+        assert!(reqs[0].contains(r#""tools""#));
+        assert!(!reqs[1].contains(r#""tools""#), "{}", reqs[1]);
+        assert!(!reqs[1].contains("Tienes acceso a internet mediante la herramienta buscar_web"), "{}", reqs[1]);
+    }
+
+    #[test]
+    fn text_after_a_tool_round_is_separated() {
+        let firecrawl = fake_server(vec![(200, r#"{"success":true,"data":{"web":[{"title":"A","url":"https://a","description":"d"}]}}"#.into())]);
+        let chat = fake_server(vec![
+            (200, sse(vec![
+                content_delta("Hola"),
+                tool_delta("c1", "buscar_web", r#"{"consulta":"uno"}"#),
+            ])),
+            (200, sse(vec![content_delta("Mundo")])),
+        ]);
+        let mut cfg = test_cfg(&format!("{}/v1", chat.base));
+        cfg.firecrawl_url = firecrawl.base.clone();
+        assert!(cfg.set_firecrawl_key("fc-test"));
+        let events = run_answer(cfg, &chat, None);
+        assert!(events.iter().any(|e| e == "done"), "{events:?}");
+        let sep = events.iter().position(|e| e == "delta:\n\n").expect("falta el separador");
+        let next = events.iter().position(|e| e == "delta:Mundo").expect("falta el segundo texto");
+        assert!(sep < next, "{events:?}");
+    }
+
+    fn probe_cfg(endpoint: &str) -> Config {
+        Config { endpoint: endpoint.into(), model: "probe".into(), ..Default::default() }
+    }
+
+    fn probe_reply(content: &str) -> String {
+        json!({"choices":[{"message":{"content":content}}]}).to_string()
+    }
+
+    #[test]
+    fn probe_vision_accepts_red_then_blue() {
+        for answer in ["rojo y azul", "Red, blue", "El primero es rojo y el segundo, azul"] {
+            let fake = fake_server(vec![(200, probe_reply(answer))]);
+            assert_eq!(probe_vision(&probe_cfg(&fake.base)), VisionCheck::Yes, "{answer}");
+            let req = fake.requests.lock().unwrap()[0].clone();
+            assert!(req.contains("image_url"));
+        }
+        let fake = fake_server(vec![(200, probe_reply("azul y rojo"))]);
+        assert_eq!(probe_vision(&probe_cfg(&fake.base)), VisionCheck::No);
+        let fake = fake_server(vec![(200, probe_reply("No puedo ver imágenes"))]);
+        assert_eq!(probe_vision(&probe_cfg(&fake.base)), VisionCheck::No);
+        assert!(matches!(probe_vision(&probe_cfg("http://127.0.0.1:9/v1")), VisionCheck::Error(_)));
+    }
+
+    #[test]
+    fn probe_vision_image_rejection_is_no_but_auth_is_not() {
+        let fake = fake_server(vec![(400, r#"{"error":{"message":"image input is not supported"}}"#.into())]);
+        assert_eq!(probe_vision(&probe_cfg(&fake.base)), VisionCheck::No);
+        let fake = fake_server(vec![(401, r#"{"error":{"message":"invalid key"}}"#.into())]);
+        assert!(matches!(probe_vision(&probe_cfg(&fake.base)), VisionCheck::Error(_)));
+    }
+
+    #[test]
+    fn declared_vision_from_models_list() {
+        let fake = fake_server(vec![(200, r#"{"data":[
+            {"id":"with","architecture":{"input_modalities":["text","image"]}},
+            {"id":"without","architecture":{"input_modalities":["text"]}},
+            {"id":"unknown"}]}"#.into())]);
+        let cfg = probe_cfg(&format!("{}/v1", fake.base));
+        let list = list_models_with_vision(&cfg).unwrap();
+        assert_eq!(list[0].vision, Some(true));
+        assert_eq!(list[1].vision, Some(false));
+        assert_eq!(list[2].vision, None);
+    }
+
+    #[test]
+    fn checked_vision_wins_in_answer() {
+        // Sin visión comprobada, `answer` pediría la lista de modelos; con
+        // `vision_checked` no hace falta y manda la imagen o el OCR.
+        let chat = fake_server(vec![(200, sse(vec![content_delta("hola")]))]);
+        let mut cfg = test_cfg(&format!("{}/v1", chat.base));
+        cfg.use_vision = true;
+        cfg.vision_checked.insert(cfg.endpoint.clone() + "|" + &cfg.model, true);
+        let events = run_answer(cfg, &chat, None);
+        assert!(events.iter().any(|e| e == "done"), "{events:?}");
+        assert!(chat.requests.lock().unwrap()[0].contains("image_url"));
+
+        let chat = fake_server(vec![(200, sse(vec![content_delta("hola")]))]);
+        let mut cfg = test_cfg(&format!("{}/v1", chat.base));
+        cfg.use_vision = true;
+        cfg.vision_checked.insert(cfg.endpoint.clone() + "|" + &cfg.model, false);
+        let events = run_answer(cfg, &chat, None);
+        assert!(events.iter().any(|e| e == "done"), "{events:?}");
+        let req = &chat.requests.lock().unwrap()[0];
+        assert!(req.contains("captura"), "{req}");
+        assert!(!req.contains("image_url"), "{req}");
     }
 
     /// Al parar, el servidor debe notar el corte enseguida; si no, seguiría generando.

@@ -8,6 +8,9 @@ use serde_json::{json, Value};
 
 pub const MAX_RESULTS: usize = 5;
 pub const MAX_SNIPPET: usize = 500;
+/// El snapshot de Google trae cabecera y menús; un recorte de 500 casi no
+/// dejaba resultados. Camofox usa un límite propio, mayor.
+pub const MAX_CAMOFOX_SNIPPET: usize = 4000;
 pub const MAX_QUERY: usize = 300;
 const TIMEOUTS: (u32, u32, u32, u32) = (4000, 4000, 20_000, 20_000);
 
@@ -160,6 +163,13 @@ fn close_tab(base: &str, key: &str, tab_id: &str, user_id: &str) {
     let _ = camofox_call(base, key, "DELETE", &format!("tabs/{tab_id}?userId={user_id}"), None);
 }
 
+fn is_blocked_snapshot(snapshot: &str) -> bool {
+    let lower = snapshot.to_lowercase();
+    ["unusual traffic", "tráfico inusual", "trafico inusual", "captcha", "before you continue", "antes de ir a google"]
+        .iter()
+        .any(|marker| lower.contains(marker))
+}
+
 pub fn camofox_search(base: &str, key: &str, query: &str) -> Result<Vec<SearchResult>, String> {
     let query = limit_query(query);
     if query.is_empty() || base.trim().is_empty() {
@@ -188,11 +198,14 @@ pub fn camofox_search(base: &str, key: &str, query: &str) -> Result<Vec<SearchRe
         if snapshot.is_empty() {
             return Err("Camofox no ha devuelto el contenido de la búsqueda".into());
         }
+        if is_blocked_snapshot(snapshot) {
+            return Err("Camofox ha devuelto una página de bloqueo o de consentimiento".into());
+        }
         let url = v["url"].as_str().unwrap_or_default().trim();
         Ok(vec![SearchResult {
             title: "Google".into(),
             url: if url.is_empty() { join(base, "tabs") } else { url.to_string() },
-            snippet: truncate_chars(snapshot, MAX_SNIPPET),
+            snippet: truncate_chars(snapshot, MAX_CAMOFOX_SNIPPET),
         }])
     })();
     close_tab(base, key, &tab_id, user_id);
@@ -360,6 +373,34 @@ mod tests {
         assert!(reqs[1].contains(r#""macro":"@google_search""#));
         assert!(reqs[2].starts_with("GET /tabs/tab1/snapshot?userId=localcompanion"));
         assert!(reqs[3].starts_with("DELETE /tabs/tab1?userId=localcompanion"));
+    }
+
+    #[test]
+    fn camofox_uses_its_own_longer_limit() {
+        let snapshot = "a".repeat(MAX_CAMOFOX_SNIPPET + 100);
+        let fake = fake_server(vec![
+            (200, r#"{"tabId":"tab1"}"#.into()),
+            (200, r#"{"ok":true,"tabId":"tab1"}"#.into()),
+            (200, format!(r#"{{"url":"https://example.test","snapshot":"{snapshot}"}}"#)),
+            (200, r#"{"ok":true}"#.into()),
+        ]);
+        let out = camofox_search(&fake.base, "", "hola").unwrap();
+        assert_eq!(out[0].snippet.chars().count(), MAX_CAMOFOX_SNIPPET);
+        assert!(out[0].snippet.ends_with('…'));
+    }
+
+    #[test]
+    fn camofox_blocked_snapshot_is_a_provider_failure() {
+        for snapshot in ["unusual traffic detected", "Tráfico inusual", "Please verify you are human. CAPTCHA", "Before you continue to Google", "Antes de ir a Google"] {
+            let fake = fake_server(vec![
+                (200, r#"{"tabId":"tab1"}"#.into()),
+                (200, r#"{"ok":true,"tabId":"tab1"}"#.into()),
+                (200, format!(r#"{{"url":"https://example.test","snapshot":"{snapshot}"}}"#)),
+                (200, r#"{"ok":true}"#.into()),
+            ]);
+            assert!(camofox_search(&fake.base, "", "hola").is_err(), "{snapshot}");
+            assert_eq!(fake.requests.lock().unwrap().len(), 4, "debe cerrar la pestaña");
+        }
     }
 
     #[test]

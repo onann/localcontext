@@ -262,11 +262,13 @@ fn open(owner: HWND, conv: Conversation, shot: Arc<Shot>, near: Option<RECT>) {
             let _ = KillTimer(h, TIMER_TRIM);
         }
     }
-    let template = Config::load().browser_search_url;
+    let cfg = Config::load();
+    let template = cfg.browser_search_url.clone();
     let mut body = String::new();
     for m in conv.messages.iter().filter(|m| !m.auto) {
         body += &message_rtf(m, &template, true);
     }
+    let conv_id = conv.id.clone();
     let Some((hwnd, view, input)) = with(|c| {
         c.conv = conv;
         c.shot = Some(shot.clone());
@@ -280,15 +282,17 @@ fn open(owner: HWND, conv: Conversation, shot: Arc<Shot>, near: Option<RECT>) {
         return;
     };
     // El botón «Traducir» no debe esperar al OCR ni retrasar la primera
-    // petición: se hace en otro hilo y solo decide la visibilidad.
+    // petición. Con un modelo sin visión el OCR lo hace la petición y
+    // llega por `Event::Ocr`: un solo OCR por captura. Con visión, se
+    // hace en otro hilo y sin retrasar la primera respuesta.
     if let Some(t) = with(|c| c.conv.ocr.clone()).flatten().filter(|t| !t.trim().is_empty()) {
         refresh_translate_button(&t);
-    } else {
+    } else if cfg.use_vision {
         let target = hwnd.0 as isize;
         std::thread::spawn(move || {
             if let Ok(t) = crate::ocr::recognize_shot(&shot) {
                 if !t.trim().is_empty() {
-                    let p = Box::into_raw(Box::new(t));
+                    let p = Box::into_raw(Box::new((conv_id, t)));
                     unsafe {
                         if PostMessageW(HWND(target as *mut _), WM_APP_OCR_DETECTED, WPARAM(0), LPARAM(p as isize)).is_err() {
                             drop(Box::from_raw(p));
@@ -565,11 +569,13 @@ fn append(view: HWND, body: &str, force_end: bool) {
 /// Muestra «Traducir» solo si el texto OCR es otro idioma con claridad
 /// y no se está respondiendo ya.
 fn refresh_translate_button(text: &str) {
+    // El texto se guarda siempre (aunque haya una respuesta en curso y
+    // no se pueda mostrar): `finish` lo reevalúa al terminar.
     let show = with(|c| {
+        c.translate_text = text.to_string();
         if c.cancel.is_some() || c.translate_used {
             false
         } else {
-            c.translate_text = text.to_string();
             crate::language::should_translate(text, crate::language::user_language())
         }
     }) == Some(true);
@@ -637,7 +643,10 @@ fn on_event(gen: usize, e: Event) {
     match e {
         Event::Status(s) => set_status(&s),
         Event::Ocr(t) => {
-            with(|c| c.conv.ocr = Some(t));
+            with(|c| c.conv.ocr = Some(t.clone()));
+            // El OCR de la petición (modelo sin visión) es el único: el
+            // botón «Traducir» se decide a partir de él, sin otro OCR.
+            refresh_translate_button(&t);
         }
         Event::Sources(s) => {
             with(|c| c.pending_sources = s);
@@ -1283,8 +1292,11 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 return LRESULT(0);
             }
             WM_APP_OCR_DETECTED => {
-                let text = *Box::from_raw(lp.0 as *mut String);
-                if !text.trim().is_empty() {
+                let (id, text) = *Box::from_raw(lp.0 as *mut (String, String));
+                // Solo vale para la captura que lo pidió: si el usuario ya
+                // hizo otra, el texto antiguo no contamina la nueva.
+                let current = with(|c| ocr_belongs(&id, &c.conv.id)).unwrap_or(false);
+                if current && !text.trim().is_empty() {
                     with(|c| {
                         if c.conv.ocr.is_none() {
                             c.conv.ocr = Some(text.clone());
@@ -1430,9 +1442,22 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
     }
 }
 
+/// El OCR de fondo solo vale si su `id` es el de la conversación actual:
+/// descarta el de una captura anterior si el usuario hizo otra mientras.
+fn ocr_belongs(ocr_id: &str, conv_id: &str) -> bool {
+    ocr_id == conv_id
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ocr_only_belongs_to_its_capture() {
+        assert!(ocr_belongs("cap-1", "cap-1"));
+        assert!(!ocr_belongs("cap-1", "cap-2"));
+        assert!(!ocr_belongs("", "cap-1"));
+    }
 
     fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
         RECT { left, top, right, bottom }

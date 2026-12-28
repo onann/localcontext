@@ -21,8 +21,8 @@ pub const BG: COLORREF = COLORREF(0x201c1b);
 pub const PANEL: COLORREF = COLORREF(0x302a29);
 pub const MUTED: COLORREF = COLORREF(0xa59b9a);
 pub const FG: COLORREF = COLORREF(0xece8e8);
-/// Naranja #ff7c4f en COLORREF (0x00BBGGRR).
-pub const ACCENT: COLORREF = COLORREF(0x4f7cff);
+/// Azul #4f7cff en COLORREF (0x00BBGGRR: BB=ff, GG=7c, RR=4f).
+pub const ACCENT: COLORREF = COLORREF(0xff7c4f);
 
 pub fn instance() -> HINSTANCE {
     unsafe { GetModuleHandleW(None).unwrap_or_default().into() }

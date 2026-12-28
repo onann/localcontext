@@ -25,23 +25,23 @@ pub const DISABLED: COLORREF = COLORREF(0x6e6665);
 pub const SUCCESS: COLORREF = COLORREF(0x4fc74f);
 /// Ámbar #f5b041 de «sin visión» y de «sin confirmar»: no es un error.
 pub const WARN: COLORREF = COLORREF(0x41b0f5);
-/// Rojo #e06c6c, solo para errores.
-pub const DANGER: COLORREF = COLORREF(0x6c6ce0);
 /// Rojo suave para avisos de error (texto sobre el fondo oscuro).
 pub const SOFT_RED: COLORREF = COLORREF(0x8a8ad9);
-/// Acento en hover: naranja #ff8a5c.
-pub const ACCENT_HOVER: COLORREF = COLORREF(0x5c8aff);
-/// Acento pulsado: naranja oscuro #d0603a.
-pub const ACCENT_PRESSED: COLORREF = COLORREF(0x3a60d0);
+/// Acento en hover: azul claro #6a91ff.
+pub const ACCENT_HOVER: COLORREF = COLORREF(0xff916a);
+/// Acento pulsado: azul oscuro #3a60d0.
+pub const ACCENT_PRESSED: COLORREF = COLORREF(0xd0603a);
 /// Fondo de la tarjeta de visión según estado.
-pub const VISION_YES_BG: COLORREF = COLORREF(0x2a3a2d);
-pub const VISION_NO_BG: COLORREF = COLORREF(0x242a2e);
+pub const VISION_YES_BG: COLORREF = COLORREF(0x26331f);
+pub const VISION_NO_BG: COLORREF = COLORREF(0x1a2933);
 pub const VISION_UNKNOWN_BG: COLORREF = COLORREF(0x33302f);
 
+/// `RoundRect` recibe el DIÁMETRO de la esquina: el `radius` de los
+/// helpers es el radio, así que se pasa `2 * radius`.
 pub unsafe fn round_rect_fill(dc: HDC, r: &RECT, color: COLORREF, radius: i32) {
     let (b, p) = (CreateSolidBrush(color), CreatePen(PS_SOLID, 1, color));
     let (ob, op) = (SelectObject(dc, b), SelectObject(dc, p));
-    let _ = RoundRect(dc, r.left, r.top, r.right, r.bottom, radius, radius);
+    let _ = RoundRect(dc, r.left, r.top, r.right, r.bottom, radius * 2, radius * 2);
     SelectObject(dc, ob);
     SelectObject(dc, op);
     let _ = DeleteObject(b);
@@ -52,10 +52,22 @@ pub unsafe fn round_rect_fill(dc: HDC, r: &RECT, color: COLORREF, radius: i32) {
 pub unsafe fn round_rect_bordered(dc: HDC, r: &RECT, fill: COLORREF, border: COLORREF, radius: i32) {
     let (b, p) = (CreateSolidBrush(fill), CreatePen(PS_SOLID, 1, border));
     let (ob, op) = (SelectObject(dc, b), SelectObject(dc, p));
-    let _ = RoundRect(dc, r.left, r.top, r.right, r.bottom, radius, radius);
+    let _ = RoundRect(dc, r.left, r.top, r.right, r.bottom, radius * 2, radius * 2);
     SelectObject(dc, ob);
     SelectObject(dc, op);
     let _ = DeleteObject(b);
+    let _ = DeleteObject(p);
+}
+
+/// Solo el borde redondeado de 1 px (sin relleno): para controles que ya
+/// han pintado su fondo, como el desplegable. `radius` es el radio.
+pub unsafe fn round_rect_outline(dc: HDC, r: &RECT, color: COLORREF, radius: i32) {
+    let p = CreatePen(PS_SOLID, 1, color);
+    let ob = SelectObject(dc, p);
+    let old_brush = SelectObject(dc, GetStockObject(NULL_BRUSH));
+    let _ = RoundRect(dc, r.left, r.top, r.right, r.bottom, radius * 2, radius * 2);
+    SelectObject(dc, old_brush);
+    SelectObject(dc, ob);
     let _ = DeleteObject(p);
 }
 
@@ -100,4 +112,24 @@ pub fn item_active(d: &DRAWITEMSTRUCT) -> bool {
 
 pub fn item_disabled(d: &DRAWITEMSTRUCT) -> bool {
     d.itemState.0 & ODS_DISABLED.0 != 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Componentes R, G y B de un COLORREF por desplazamientos
+    /// (0x00BBGGRR: el macro GetRValue no está expuesto en windows 0.58).
+    fn rgb(c: COLORREF) -> (u8, u8, u8) {
+        (c.0 as u8, (c.0 >> 8) as u8, (c.0 >> 16) as u8)
+    }
+
+    #[test]
+    fn acento_y_fondos_de_vision_tienen_los_componentes_esperados() {
+        assert_eq!(rgb(ACCENT), (0x4f, 0x7c, 0xff), "acento azul #4f7cff");
+        assert_eq!(rgb(ACCENT_HOVER), (0x6a, 0x91, 0xff), "hover azul #6a91ff");
+        assert_eq!(rgb(ACCENT_PRESSED), (0x3a, 0x60, 0xd0), "pulsado azul #3a60d0");
+        assert_eq!(rgb(VISION_YES_BG), (0x1f, 0x33, 0x26), "verde muy oscuro #1f3326");
+        assert_eq!(rgb(VISION_NO_BG), (0x33, 0x29, 0x1a), "ámbar muy oscuro #33291a");
+    }
 }

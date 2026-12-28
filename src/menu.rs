@@ -12,6 +12,9 @@
 
 use crate::{config::Config, history::Conversation, theme, util::*};
 use std::cell::RefCell;
+
+/// Fuentes de una apertura: ppp y (regular, negrita, icono).
+type MenuFonts = (u32, (HFONT, HFONT, HFONT));
 use windows::Win32::{
     Foundation::*,
     Graphics::Gdi::*,
@@ -86,7 +89,7 @@ thread_local! {
     static MENU_DPI: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     /// Fuentes de una apertura (ppp y fuentes): se crean una vez y se
     /// liberan al cerrar; solo valen para el ppp de la apertura.
-    static FONTS: RefCell<Option<(u32, (HFONT, HFONT, HFONT))>> = const { RefCell::new(None) };
+    static FONTS: RefCell<Option<MenuFonts>> = const { RefCell::new(None) };
     /// Submenú de historial y su primer índice dentro de `ROWS`.
     static SUB_MENU: std::cell::Cell<HMENU> = const { std::cell::Cell::new(HMENU(std::ptr::null_mut())) };
     static SUB_BASE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -422,7 +425,8 @@ fn icon_for(row: &Row) -> char {
         Row::Autostart { .. } => '\u{e895}',
         Row::Clear => '\u{e74d}',
         Row::Exit => '\u{e7e8}',
-        _ => '\u{e700}',
+        // Filas del historial: conversación, no las tres barras.
+        _ => '\u{e8bd}',
     }
 }
 
@@ -596,7 +600,8 @@ pub unsafe fn draw(dc: HDC, rc: &RECT, row: &Row, active: bool, dpi: u32, underl
     if let Row::Autostart { on } = row {
         if *on {
             let tr = RECT { left: rc.right - s(22), top: rc.top, right: rc.right - s(10), bottom: rc.bottom };
-            theme::glyph(dc, ifont, '\u{e73a}', &tr, theme::SUCCESS);
+            // CheckMark: las demás marcas (p. ej. E73A) traen rayas arriba y abajo.
+            theme::glyph(dc, ifont, '\u{e73e}', &tr, theme::SUCCESS);
         }
     }
 }

@@ -428,10 +428,22 @@ fn open_impl(owner: HWND, force_dpi: Option<u32>, offscreen: bool) {
             set_font(h, small);
             m.push(h);
         };
+        // Un EDIT de una línea no centra el texto: altura exacta de la
+        // fuente (tmHeight) y centrado dentro del marco de 32 px.
+        let (edit_h, edit_y_off) = {
+            let dc = CreateCompatibleDC(None);
+            let old = SelectObject(dc, font);
+            let mut tm = TEXTMETRICW::default();
+            let _ = GetTextMetricsW(dc, &mut tm);
+            SelectObject(dc, old);
+            let _ = DeleteDC(dc);
+            let h = (tm.tmHeight * 96 / dpi as i32).max(1);
+            (h, (32 - h) / 2)
+        };
         // EDIT sin borde dentro de un marco de 32 px (10 px de margen
         // interior, centrado en vertical): el padre dibuja el marco.
         let field = |m: &mut Vec<HWND>, text: &str, style: u32, ex: u32, x: i32, y: i32, w: i32| {
-            let h = child(w!("EDIT"), text, style, ex, 0, x + 10, y + 2, w - 20, 28);
+            let h = child(w!("EDIT"), text, style, ex, 0, x + 10, y + edit_y_off, w - 20, edit_h);
             FRAMES.with_borrow_mut(|v| v.push((h, RECT { left: s(x), top: s(y), right: s(x + w), bottom: s(y + 32) })));
             m.push(h);
             h
@@ -468,15 +480,28 @@ fn open_impl(owner: HWND, force_dpi: Option<u32>, offscreen: bool) {
         if SetWindowTheme(model, w!("DarkMode_CFD"), None).is_err() {
             let _ = SetWindowTheme(model, w!("DarkMode_Explorer"), None);
         }
+        // Índice -1: altura de la parte de edición y de todos los ítems.
+        // La ventana total es la de ítem más 6 px de borde (constante,
+        // no escalados): s(32) - 6 de ítem dan los 32 px de los demás.
+        let _ = send(model, CB_SETITEMHEIGHT, (-1i32) as usize, (s(32) - 6) as isize);
+        // Borde como el de los demás campos (BORDER, radio 6; ACCENT con
+        // foco), dibujado por la subclase tras el pintado por defecto.
+        let _ = SetWindowSubclass(model, Some(combo_proc), 1, 0);
         set_text(model, &cfg.model);
         let reload_b = child(w!("BUTTON"), "Actualizar lista", tab | BS_OWNERDRAW as u32, 0, ID_RELOAD, 200 + combo_w + 12, 230, reload_w_logical, 32);
         m.push(reload_b);
         // Tarjeta de visión (500×84) con «Comprobar» dentro, a la derecha.
+        // La tarjeta y el botón son hermanos solapados: WS_CLIPSIBLINGS
+        // evita que uno pinte sobre el otro; el botón se crea después y
+        // queda encima en el orden Z sin tocar el orden de tabulación.
         let t = wide("");
-        let card = CreateWindowExW(WINDOW_EX_STYLE(0), CARD_CLASS, PCWSTR(t.as_ptr()), WS_CHILD | WS_VISIBLE, s(200), s(286), s(500), s(84), hwnd, None, instance(), None).unwrap_or_default();
+        let card = CreateWindowExW(WINDOW_EX_STYLE(0), CARD_CLASS, PCWSTR(t.as_ptr()), WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS, s(200), s(286), s(500), s(84), hwnd, None, instance(), None).unwrap_or_default();
         m.push(card);
+        // card_layout devuelve píxeles físicos: se pasan a lógicos con el
+        // factor dpi/96 (sin restar nada) y `child` los vuelve a escalar.
         let card_lay = card_layout(&RECT { left: s(200), top: s(286), right: s(700), bottom: s(286) + s(84) }, dpi);
-        let check = child(w!("BUTTON"), "Comprobar", tab | BS_OWNERDRAW as u32, 0, ID_CHECK, (card_lay.check.left - s(200)) * 96 / dpi as i32, (card_lay.check.top - s(286)) * 96 / dpi as i32, 104, 32);
+        let to_logical = |v: i32| v * 96 / dpi as i32;
+        let check = child(w!("BUTTON"), "Comprobar", tab | BS_OWNERDRAW as u32 | WS_CLIPSIBLINGS.0, 0, ID_CHECK, to_logical(card_lay.check.left), to_logical(card_lay.check.top), to_logical(card_lay.check.right - card_lay.check.left), to_logical(card_lay.check.bottom - card_lay.check.top));
         m.push(check);
         // Sección Captura.
         let c = &mut secs[SECTION_CAPTURA];
@@ -491,26 +516,29 @@ fn open_impl(owner: HWND, force_dpi: Option<u32>, offscreen: bool) {
         // Sección Búsqueda web.
         let b = &mut secs[SECTION_BUSQUEDA];
         section_title(b, "Búsqueda web", 16);
-        help(b, "Permite que el modelo consulte internet cuando lo necesite. Solo se envía la consulta, nunca la captura.", 46, 500);
-        let web_on = child(w!("BUTTON"), "Búsqueda web (Tavily, Firecrawl o Camofox)", tab | BS_OWNERDRAW as u32, 0, ID_WEB_ON, 200, 76, 500, 32);
+        // La ayuda no cabe en una línea de 500 px: dos líneas y el resto
+        // de la sección baja 20 px.
+        help(b, "Permite que el modelo consulte internet cuando lo necesite.", 46, 500);
+        help(b, "Solo se envía la consulta, nunca la captura.", 66, 500);
+        let web_on = child(w!("BUTTON"), "Búsqueda web (Tavily, Firecrawl o Camofox)", tab | BS_OWNERDRAW as u32, 0, ID_WEB_ON, 200, 96, 500, 32);
         b.push(web_on);
-        help(b, "Se prueban en este orden: Tavily, Firecrawl y Camofox.", 120, 500);
-        label(b, "Tavily", 146, 500);
-        let tavily_key = field(b, &cfg.tavily_key(), tab | ES_AUTOHSCROLL as u32 | ES_PASSWORD as u32, 0, 200, 168, 500);
-        label(b, "Firecrawl", 212, 500);
-        let firecrawl_url = field(b, &cfg.firecrawl_url, tab | ES_AUTOHSCROLL as u32, 0, 200, 234, 240);
+        help(b, "Se prueban en este orden: Tavily, Firecrawl y Camofox.", 140, 500);
+        label(b, "Tavily", 166, 500);
+        let tavily_key = field(b, &cfg.tavily_key(), tab | ES_AUTOHSCROLL as u32 | ES_PASSWORD as u32, 0, 200, 188, 500);
+        label(b, "Firecrawl", 232, 500);
+        let firecrawl_url = field(b, &cfg.firecrawl_url, tab | ES_AUTOHSCROLL as u32, 0, 200, 254, 240);
         // El segundo campo de la fila va a x=452 (misma anchura 248 que antes).
         let firecrawl_key = {
-            let h = child(w!("EDIT"), &cfg.firecrawl_key(), tab | ES_AUTOHSCROLL as u32 | ES_PASSWORD as u32, 0, 0, 452 + 10, 234 + 2, 248 - 20, 28);
-            FRAMES.with_borrow_mut(|v| v.push((h, RECT { left: s(452), top: s(234), right: s(452 + 248), bottom: s(234 + 32) })));
+            let h = child(w!("EDIT"), &cfg.firecrawl_key(), tab | ES_AUTOHSCROLL as u32 | ES_PASSWORD as u32, 0, 0, 452 + 10, 254 + edit_y_off, 248 - 20, edit_h);
+            FRAMES.with_borrow_mut(|v| v.push((h, RECT { left: s(452), top: s(254), right: s(452 + 248), bottom: s(254 + 32) })));
             b.push(h);
             h
         };
-        label(b, "Camofox", 278, 500);
-        let camofox_url = field(b, &cfg.camofox_url, tab | ES_AUTOHSCROLL as u32, 0, 200, 294, 240);
+        label(b, "Camofox", 298, 500);
+        let camofox_url = field(b, &cfg.camofox_url, tab | ES_AUTOHSCROLL as u32, 0, 200, 314, 240);
         let camofox_key = {
-            let h = child(w!("EDIT"), &cfg.camofox_key(), tab | ES_AUTOHSCROLL as u32 | ES_PASSWORD as u32, 0, 0, 452 + 10, 294 + 2, 248 - 20, 28);
-            FRAMES.with_borrow_mut(|v| v.push((h, RECT { left: s(452), top: s(294), right: s(452 + 248), bottom: s(294 + 32) })));
+            let h = child(w!("EDIT"), &cfg.camofox_key(), tab | ES_AUTOHSCROLL as u32 | ES_PASSWORD as u32, 0, 0, 452 + 10, 314 + edit_y_off, 248 - 20, edit_h);
+            FRAMES.with_borrow_mut(|v| v.push((h, RECT { left: s(452), top: s(314), right: s(452 + 248), bottom: s(314 + 32) })));
             b.push(h);
             h
         };
@@ -562,6 +590,30 @@ extern "system" fn button_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, u_id: 
             }
             _ => DefSubclassProc(h, msg, wp, lp),
         }
+    }
+}
+
+/// Borde del desplegable igual que el de los demás campos: tras el
+/// pintado por defecto se dibuja el contorno redondeado (radio 6) con
+/// `BORDER`, o con `ACCENT` si tiene el foco.
+extern "system" fn combo_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, u_id: usize, _: usize) -> LRESULT {
+    unsafe {
+        if msg == WM_PAINT {
+            let r = DefSubclassProc(h, msg, wp, lp);
+            let mut rc = RECT::default();
+            let _ = GetClientRect(h, &mut rc);
+            let dpi = if let Some(u) = ui() { u.dpi } else { GetDpiForWindow(h) };
+            let color = if GetFocus().0 == h.0 { theme::ACCENT } else { theme::BORDER };
+            let dc = GetDC(h);
+            theme::round_rect_outline(dc, &rc, color, scale(6, dpi));
+            let _ = ReleaseDC(h, dc);
+            return r;
+        }
+        if msg == WM_NCDESTROY {
+            let _ = RemoveWindowSubclass(h, Some(combo_proc), u_id);
+            return DefSubclassProc(h, msg, wp, lp);
+        }
+        DefSubclassProc(h, msg, wp, lp)
     }
 }
 
@@ -987,6 +1039,7 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     for h in [u.nav[0], u.nav[1], u.nav[2], u.reload_b, u.check, u.vision_on, u.web_on, u.save_b, u.cancel_b] {
                         let _ = RemoveWindowSubclass(h, Some(button_proc), 1);
                     }
+                    let _ = RemoveWindowSubclass(u.model, Some(combo_proc), 1);
                     for f in [u.font, u.small, u.bold, u.title_font, u.origin_font, u.section_font] {
                         let _ = DeleteObject(f);
                     }
@@ -1047,6 +1100,17 @@ mod tests {
         UI.set(None);
     }
 
+    /// Vacía la cola de mensajes (pintados y notificaciones pendientes).
+    fn drain_queue() {
+        unsafe {
+            let mut m = MSG::default();
+            while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
+                let _ = TranslateMessage(&m);
+                let _ = DispatchMessageW(&m);
+            }
+        }
+    }
+
     fn capture_png(hwnd: HWND, path: &std::path::Path) {
         unsafe {
             let mut r = RECT::default();
@@ -1062,14 +1126,20 @@ mod tests {
             // PrintWindow pinta ventana e hijos en el DC destino (incluye
             // controles owner-draw). WM_PRINT por hijo solo pintaba dos
             // controles: el resto devolvía 1 sin dibujar nada.
-            // La primera captura del proceso salía uniforme (negro): se
-            // reintenta mientras el resultado sea un solo color.
+            // Repintado forzado de ventana e hijos, cola vacía y repetición
+            // hasta que dos capturas seguidas sean idénticas: sin esto se
+            // fotografiaba un fotograma anterior o a medio pintar tras
+            // cambiar de sección.
             let mut bits = Vec::new();
-            for _ in 0..3 {
-                let _ = InvalidateRect(hwnd, None, true);
-                // Forzar la repintura ahora: sin esto, PrintWindow puede
-                // fotografiar el fotograma anterior tras cambiar de sección.
-                let _ = UpdateWindow(hwnd);
+            let mut previous: Option<Vec<u8>> = None;
+            for _ in 0..5 {
+                let _ = RedrawWindow(
+                    hwnd,
+                    None,
+                    HRGN::default(),
+                    RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+                );
+                drain_queue();
                 let ok = windows::Win32::Storage::Xps::PrintWindow(
                     hwnd,
                     dc,
@@ -1077,9 +1147,10 @@ mod tests {
                 );
                 assert!(ok.as_bool(), "PrintWindow de Ajustes");
                 bits = std::slice::from_raw_parts(bits_ptr as *const u8, (w * h * 4) as usize).to_vec();
-                if !bits.as_chunks::<4>().0.iter().all(|px| *px == bits[..4]) {
+                if previous.as_ref() == Some(&bits) {
                     break;
                 }
+                previous = Some(bits.clone());
             }
             SelectObject(dc, old);
             let _ = DeleteObject(bmp);
@@ -1188,6 +1259,149 @@ mod tests {
                 let _ = DeleteObject(small_f);
                 let _ = DeleteObject(origin_f);
                 let _ = DeleteDC(dc);
+            }
+        }
+    }
+
+    #[test]
+    fn comprobar_queda_dentro_de_la_tarjeta_con_ventana_real() {
+        let _guard = DATA_LOCK.lock().unwrap();
+        for dpi in [96u32, 144] {
+            let s = |v| scale(v, dpi);
+            write_fictional_config(None);
+            open_impl(HWND::default(), Some(dpi), true);
+            let u = ui().unwrap();
+            let (mut card_r, mut check_r) = (RECT::default(), RECT::default());
+            unsafe {
+                assert!(GetWindowRect(u.card, &mut card_r).is_ok(), "rect de la tarjeta");
+                assert!(GetWindowRect(u.check, &mut check_r).is_ok(), "rect de Comprobar");
+            }
+            assert!(
+                check_r.left >= card_r.left && check_r.right <= card_r.right
+                    && check_r.top >= card_r.top && check_r.bottom <= card_r.bottom,
+                "dpi {dpi}: Comprobar {check_r:?} fuera de la tarjeta {card_r:?}"
+            );
+            assert_eq!(check_r.right - check_r.left, s(104), "dpi {dpi}: Comprobar de 104");
+            assert_eq!(check_r.bottom - check_r.top, s(32), "dpi {dpi}: Comprobar de 32");
+            unsafe {
+                let _ = DestroyWindow(u.hwnd);
+            }
+        }
+    }
+
+    type ChildInfo = (HWND, String, RECT);
+
+    /// Hijos visibles en coordenadas de cliente de la ventana.
+    fn visible_children(hwnd: HWND) -> Vec<ChildInfo> {
+        let mut out = Vec::new();
+        unsafe {
+            let mut after = HWND::default();
+            loop {
+                let Ok(child) = FindWindowExW(hwnd, after, None, None) else { break };
+                after = child;
+                if !IsWindowVisible(child).as_bool() {
+                    continue;
+                }
+                let mut r = RECT::default();
+                if GetWindowRect(child, &mut r).is_err() {
+                    continue;
+                }
+                let mut buf = vec![0u16; 256];
+                let n = GetClassNameW(child, &mut buf) as usize;
+                let class = String::from_utf16_lossy(&buf[..n]);
+                // De coordenadas de pantalla a coordenadas de cliente.
+                let mut pts = [POINT { x: r.left, y: r.top }, POINT { x: r.right, y: r.bottom }];
+                let _ = MapWindowPoints(HWND::default(), hwnd, &mut pts);
+                out.push((child, class, RECT { left: pts[0].x, top: pts[0].y, right: pts[1].x, bottom: pts[1].y }));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn geometria_controles_reales_sin_solapes_ni_fuera_del_cliente() {
+        let _guard = DATA_LOCK.lock().unwrap();
+        for dpi in [96u32, 144] {
+            let s = |v| scale(v, dpi);
+            write_fictional_config(None);
+            open_impl(HWND::default(), Some(dpi), true);
+            let hwnd = window();
+            let u = ui().unwrap();
+            for idx in [SECTION_MODELO, SECTION_CAPTURA, SECTION_BUSQUEDA] {
+                show_section(idx);
+                drain_queue();
+                // El cambio de sección oculta los controles ajenos.
+                match idx {
+                    SECTION_MODELO => {
+                        assert!(unsafe { IsWindowVisible(u.endpoint).as_bool() });
+                        assert!(unsafe { IsWindowVisible(u.card).as_bool() });
+                        assert!(!unsafe { IsWindowVisible(u.hotkey).as_bool() });
+                        assert!(!unsafe { IsWindowVisible(u.tavily_key).as_bool() });
+                        let mut mr = RECT::default();
+                        unsafe {
+                            assert!(GetWindowRect(u.model, &mut mr).is_ok());
+                        }
+                        assert_eq!(mr.bottom - mr.top, s(32), "dpi {dpi}: el desplegable mide 32");
+                    }
+                    SECTION_CAPTURA => {
+                        assert!(unsafe { IsWindowVisible(u.hotkey).as_bool() });
+                        assert!(!unsafe { IsWindowVisible(u.endpoint).as_bool() });
+                    }
+                    _ => {
+                        assert!(unsafe { IsWindowVisible(u.tavily_key).as_bool() });
+                        assert!(!unsafe { IsWindowVisible(u.endpoint).as_bool() });
+                    }
+                }
+                let mut client = RECT::default();
+                unsafe {
+                    assert!(GetClientRect(hwnd, &mut client).is_ok());
+                }
+                let kids = visible_children(hwnd);
+                assert!(!kids.is_empty(), "dpi {dpi}: sin hijos visibles");
+                for (h, _class, r) in &kids {
+                    assert!(
+                        r.left >= client.left && r.top >= client.top && r.right <= client.right && r.bottom <= client.bottom,
+                        "dpi {dpi}: el control {h:?} {r:?} sale del área cliente {client:?}"
+                    );
+                }
+                // Sin solapes entre visibles, salvo Comprobar dentro de la tarjeta.
+                for i in 0..kids.len() {
+                    for j in (i + 1)..kids.len() {
+                        let (a, b) = (kids[i].2, kids[j].2);
+                        let overlap = a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
+                        if overlap {
+                            let pair = (kids[i].0, kids[j].0);
+                            assert!(
+                                pair == (u.check, u.card) || pair == (u.card, u.check),
+                                "dpi {dpi} sección {idx}: solape entre {:?} y {:?}",
+                                kids[i], kids[j]
+                            );
+                        }
+                    }
+                }
+                // Todo texto STATIC cabe en el ancho de su control.
+                let dc = unsafe { CreateCompatibleDC(None) };
+                for (h, class, r) in &kids {
+                    if class != "STATIC" {
+                        continue;
+                    }
+                    let text = window_text(*h);
+                    if text.is_empty() {
+                        continue;
+                    }
+                    let font: HFONT = HFONT(send(*h, WM_GETFONT, 0, 0) as *mut _);
+                    if font.0.is_null() {
+                        continue;
+                    }
+                    let w = measure_text(dc, font, &text);
+                    assert!(w <= r.right - r.left, "dpi {dpi} sección {idx}: «{text}» {w} > ancho {}", r.right - r.left);
+                }
+                unsafe {
+                    let _ = DeleteDC(dc);
+                }
+            }
+            unsafe {
+                let _ = DestroyWindow(hwnd);
             }
         }
     }

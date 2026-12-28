@@ -414,7 +414,7 @@ fn build_messages_for(cfg: &Config, conv: &Conversation, image: Option<&str>, mo
             // Respuestas anteriores: sin citas ni lista de fuentes, que
             // pertenecen al turno en que se buscaron.
             _ => json!(if m.role == "assistant" {
-                crate::markdown::strip_citations(&m.text)
+                crate::markdown::strip_citations(&m.text, &m.sources, m.direct)
             } else {
                 m.text.clone()
             }),
@@ -509,7 +509,7 @@ fn write_turn_trace(
     if !cfg.harness_trace {
         return;
     }
-    let (citations_valid, citations_removed) = crate::markdown::count_citations(text, sources);
+    let (citations_valid, citations_removed) = crate::markdown::count_citations(text, sources, mode == harness::Mode::AccionDirecta);
     crate::trace::write(cfg, &crate::trace::Record {
         ts: crate::history::now(),
         mode: harness::label(mode),

@@ -28,6 +28,10 @@ pub struct Message {
     /// antes del arnés no traen el campo: se interpreta como vacío.
     #[serde(default)]
     pub sources: Vec<Source>,
+    /// Respuesta de acción directa (traducción): sus `[n]` son texto del
+    /// original, no citas, y se muestran y reenvían tal cual.
+    #[serde(default)]
+    pub direct: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]

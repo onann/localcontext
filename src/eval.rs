@@ -120,13 +120,14 @@ fn run_case(cfg: &Config, case: &Case, index: usize) -> (bool, bool, Vec<usize>,
     let mut messages: Vec<Message> = case
         .conversacion
         .iter()
-        .map(|m| Message { role: m.role.clone(), text: m.text.clone(), auto: false, sources: Vec::new() })
+        .map(|m| Message { role: m.role.clone(), text: m.text.clone(), auto: false, sources: Vec::new(), ..Default::default() })
         .collect();
     messages.push(Message {
         role: "user".into(),
         text: case.consulta_final.clone(),
         auto: false,
         sources: Vec::new(),
+        ..Default::default()
     });
     let conv = Conversation {
         id: format!("eval-{index}"),

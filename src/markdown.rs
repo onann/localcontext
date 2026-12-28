@@ -23,10 +23,6 @@ pub fn document(body: &str) -> String {
     )
 }
 
-/// Quita las citas `[n]`, `[n, m]` y `[?]` (fuera de código) y la lista
-/// final de «Fuentes:»/«Referencias:»: así es como se reenvían las
-/// respuestas anteriores al modelo, que no debe ver números de fuente
-/// de un turno pasado ni URLs escritas a mano.
 /// Cita `[n]`, `[n, m]` o `[n,m]` en `c` a partir de `start` (un `'['`).
 /// Devuelve los números y la posición tras el `']'`; `None` si no es una cita.
 fn parse_citation(c: &[char], start: usize) -> Option<(Vec<usize>, usize)> {
@@ -67,11 +63,123 @@ fn is_incomplete_citation(rest: &[char]) -> bool {
         && rest[1..].iter().all(|c| c.is_ascii_digit() || matches!(c, ' ' | ',' | '?'))
 }
 
-pub fn strip_citations(text: &str) -> String {
+fn is_sources_header(line: &str) -> bool {
+    let lower = line.trim_start().to_lowercase();
+    lower.starts_with("fuentes:") || lower.starts_with("referencias:")
+}
+
+/// Línea aceptada tras un encabezado «Fuentes:»/«Referencias:» para que
+/// la cola sea una lista de fuentes y pueda eliminarse: vacía, elemento
+/// de lista, URL sola o cita sola.
+fn is_sources_tail_line(line: &str) -> bool {
+    let t = line.trim();
+    if t.is_empty() {
+        return true;
+    }
+    if t.starts_with("- ") || t.starts_with("* ") || t.starts_with("• ") {
+        return true;
+    }
+    let digits = t.chars().take_while(char::is_ascii_digit).count();
+    if digits > 0 && t[digits..].starts_with(". ") {
+        return true;
+    }
+    if links::is_safe_http_url(t.trim_end_matches(['.', ',', ';', ')'])) {
+        return true;
+    }
+    let c: Vec<char> = t.chars().collect();
+    if let Some((_, next)) = parse_citation(&c, 0) {
+        return next == c.len();
+    }
+    is_unverified(&c, 0) && c.len() == 3
+}
+
+/// Índice de la línea «Fuentes:»/«Referencias:» inicial de la cola de
+/// fuentes, solo si el turno tiene fuentes y todo lo que sigue son
+/// líneas de cola. La usan por igual render, strip y count.
+fn sources_tail_start(lines: &[&str], has_sources: bool) -> Option<usize> {
+    if !has_sources {
+        return None;
+    }
+    let mut in_fence = false;
+    for (idx, line) in lines.iter().enumerate() {
+        if line.trim_start().starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        if is_sources_header(line) && lines[idx + 1..].iter().all(|l| is_sources_tail_line(l)) {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+/// Sin fuentes, una cita pegada a una palabra (`arr[1]`) o `[0]` es
+/// texto del original, no una referencia a eliminar.
+fn preserve_no_source(c: &[char], start: usize, nums: &[usize]) -> bool {
+    nums.iter().any(|&n| n == 0)
+        || c.get(start - 1).is_some_and(|ch| ch.is_alphanumeric() || *ch == '_')
+}
+
+/// ¿Hay alguna cita `[n]` válida (fuente con URL segura) en `text`?
+/// Fuera de código y fences, sin contar la cola de fuentes.
+fn has_valid_citation(text: &str, sources: &[Source]) -> bool {
+    let lines: Vec<&str> = text.lines().collect();
+    let cutoff = sources_tail_start(&lines, !sources.is_empty());
+    let mut in_fence = false;
+    let mut in_code = false;
+    for (idx, line) in lines.iter().enumerate() {
+        if cutoff.is_some_and(|k| idx >= k) {
+            break;
+        }
+        if line.trim_start().starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        let c: Vec<char> = line.chars().collect();
+        let mut i = 0;
+        while i < c.len() {
+            if c[i] == '`' {
+                in_code = !in_code;
+                i += 1;
+                continue;
+            }
+            if !in_code && c[i] == '[' {
+                if let Some((nums, next)) = parse_citation(&c, i) {
+                    if nums.iter().any(|&n| sources.iter().any(|s| s.number == n && links::is_safe_http_url(&s.url))) {
+                        return true;
+                    }
+                    i = next;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+    }
+    false
+}
+
+/// Quita las citas `[n]`, `[n, m]` y `[?]` (fuera de código) y la cola
+/// final de «Fuentes:»/«Referencias:» cuando es una lista de fuentes:
+/// así es como se reenvían las respuestas anteriores al modelo, que no
+/// debe ver números de fuente de un turno pasado ni URLs escritas a
+/// mano. En acción directa (`literal`) y sin fuentes con cita pegada
+/// a una palabra o `[0]`, el texto se reenvía tal cual.
+pub fn strip_citations(text: &str, sources: &[Source], literal: bool) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let cutoff = sources_tail_start(&lines, !sources.is_empty());
     let mut out = String::new();
     let mut in_code = false;
     let mut in_fence = false;
-    for line in text.lines() {
+    for (idx, line) in lines.iter().enumerate() {
+        if cutoff.is_some_and(|k| idx >= k) {
+            break;
+        }
         if line.trim_start().starts_with("```") {
             in_fence = !in_fence;
             out.push_str(line);
@@ -83,10 +191,6 @@ pub fn strip_citations(text: &str) -> String {
             out.push('\n');
             continue;
         }
-        let lower = line.trim_start().to_lowercase();
-        if lower.starts_with("fuentes:") || lower.starts_with("referencias:") {
-            break;
-        }
         let c: Vec<char> = line.chars().collect();
         let mut i = 0;
         while i < c.len() {
@@ -97,11 +201,12 @@ pub fn strip_citations(text: &str) -> String {
                 continue;
             }
             if !in_code && c[i] == '[' {
-                if let Some((_, next)) = parse_citation(&c, i) {
-                    i = next;
-                    continue;
-                }
-                if is_unverified(&c, i) {
+                if let Some((nums, next)) = parse_citation(&c, i) {
+                    if !literal && !(sources.is_empty() && preserve_no_source(&c, i, &nums)) {
+                        i = next;
+                        continue;
+                    }
+                } else if !literal && is_unverified(&c, i) {
                     i += 3;
                     continue;
                 }
@@ -121,15 +226,22 @@ pub fn strip_citations(text: &str) -> String {
 
 /// Cuenta las citas `[n]` válidas y las eliminadas al pintar, con las
 /// mismas reglas que `render_with`: fuera de código y fences, sin contar
-/// la lista final de «Fuentes:»/«Referencias:». Un `[?]` solo se elimina
-/// si hubo fuentes (con fuentes se borra; sin ellas se ve «Sin verificar»,
-/// así que no cuenta como eliminada). Para las trazas del arnés.
-pub fn count_citations(text: &str, sources: &[Source]) -> (usize, usize) {
+/// la cola de fuentes, con `in_code` conservado entre líneas. Un `[?]`
+/// solo se elimina si hay al menos una cita válida. En acción directa
+/// (`literal`) todo es texto del original: no se cuenta nada. Para las
+/// trazas del arnés.
+pub fn count_citations(text: &str, sources: &[Source], literal: bool) -> (usize, usize) {
+    if literal {
+        return (0, 0);
+    }
     let (mut valid, mut removed) = (0usize, 0usize);
+    let any_valid = has_valid_citation(text, sources);
+    let lines: Vec<&str> = text.lines().collect();
+    let cutoff = sources_tail_start(&lines, !sources.is_empty());
     let mut in_fence = false;
-    for line in text.lines() {
-        let lower = line.trim_start().to_lowercase();
-        if lower.starts_with("fuentes:") || lower.starts_with("referencias:") {
+    let mut in_code = false;
+    for (idx, line) in lines.iter().enumerate() {
+        if cutoff.is_some_and(|k| idx >= k) {
             break;
         }
         if line.trim_start().starts_with("```") {
@@ -141,7 +253,6 @@ pub fn count_citations(text: &str, sources: &[Source]) -> (usize, usize) {
         }
         let c: Vec<char> = line.chars().collect();
         let mut i = 0;
-        let mut in_code = false;
         while i < c.len() {
             if c[i] == '`' {
                 in_code = !in_code;
@@ -161,7 +272,7 @@ pub fn count_citations(text: &str, sources: &[Source]) -> (usize, usize) {
                     continue;
                 }
                 if is_unverified(&c, i) {
-                    if !sources.is_empty() {
+                    if any_valid {
                         removed += 1;
                     }
                     i += 3;
@@ -243,6 +354,11 @@ struct Ctx<'a> {
     enabled: bool,
     /// Fuentes del turno, numeradas por URL: solo un número pulsable.
     sources: &'a [Source],
+    /// Acción directa: el texto es literal, sin citas ni «Sin verificar».
+    literal: bool,
+    /// Si el texto tiene alguna cita válida: «Sin verificar» solo se
+    /// muestra cuando no la hay.
+    any_valid: bool,
 }
 
 fn citation(out: &mut String, nums: &[usize], sources: &[Source]) {
@@ -378,12 +494,16 @@ fn inline(out: &mut String, s: &str, ctx: &Ctx) {
             }
         } else if c[i] == '[' {
             if let Some((nums, next)) = parse_citation(&c, i) {
-                citation(out, &nums, ctx.sources);
+                if ctx.literal || (ctx.sources.is_empty() && preserve_no_source(&c, i, &nums)) {
+                    out.push_str(&escaped_chars(&c[i..next]));
+                } else {
+                    citation(out, &nums, ctx.sources);
+                }
                 i = next;
             } else if is_unverified(&c, i) {
-                // Sin verificar solo si no se consultó nada: con fuentes
-                // el `[?]` sobra y se elimina.
-                if ctx.sources.is_empty() {
+                if ctx.literal {
+                    out.push_str(&escaped_chars(&c[i..i + 3]));
+                } else if !ctx.any_valid {
                     out.push_str(&format!("{{\\fs16\\cf{MUTED} Sin verificar}}"));
                 }
                 i += 3;
@@ -483,20 +603,29 @@ fn markdown_link(c: &[char], start: usize) -> Option<(String, String, usize)> {
 }
 
 pub fn render_with(md: &str, template: &str, final_text: bool, sources: &[Source]) -> String {
+    render_inner(md, template, final_text, sources, false)
+}
+
+/// Como `render_with`, pero el texto es literal (acción directa): las
+/// citas del original se muestran tal cual, sin superíndices.
+pub fn render_with_literal(md: &str, template: &str, final_text: bool, sources: &[Source]) -> String {
+    render_inner(md, template, final_text, sources, true)
+}
+
+fn render_inner(md: &str, template: &str, final_text: bool, sources: &[Source], literal: bool) -> String {
+    let lines: Vec<&str> = md.lines().collect();
+    let cutoff = sources_tail_start(&lines, !sources.is_empty());
+    let any_valid = has_valid_citation(md, sources);
     let base = format!("\\pard\\plain\\f0\\fs20\\cf{TEXT}");
     let mut o = String::new();
     let mut code = false;
-    for line in md.lines() {
+    for (idx, line) in lines.iter().enumerate() {
+        if cutoff.is_some_and(|k| idx >= k) {
+            break;
+        }
+        let line = *line;
         let t = line.trim_start();
         let indent = (line.len() - t.len()).min(12) * 60;
-        if !code {
-            let lower = t.to_lowercase();
-            if lower.starts_with("fuentes:") || lower.starts_with("referencias:") {
-                // Lista final con URLs escritas por el modelo: fuera.
-                // Las citas válidas ya enlazan por número.
-                break;
-            }
-        }
         if t.starts_with("```") {
             code = !code;
             continue;
@@ -514,19 +643,19 @@ pub fn render_with(md: &str, template: &str, final_text: bool, sources: &[Source
         let digits = t.chars().take_while(char::is_ascii_digit).count();
         if (1..=6).contains(&hashes) && t[hashes..].starts_with(' ') {
             o.push_str(&format!("{base}\\fs22\\b\\sb100\\sa60 "));
-            inline(&mut o, &t[hashes..].trim().replace("**", ""), &Ctx { template, final_text, enabled: false, sources });
+            inline(&mut o, &t[hashes..].trim().replace("**", ""), &Ctx { template, final_text, enabled: false, sources, literal, any_valid });
             o.push_str("\\b0");
         } else if t.len() > 3 && t.chars().all(|c| c == '-') || t == "---" {
             continue;
         } else if let Some(r) = t.strip_prefix("- ").or(t.strip_prefix("* ")).or(t.strip_prefix("• ")) {
             o.push_str(&format!("{base}\\li{}\\fi-200\\tx{}\\sa40 \\u8226?\\tab ", 260 + indent, 260 + indent));
-            inline(&mut o, r, &Ctx { template, final_text, enabled: true, sources });
+            inline(&mut o, r, &Ctx { template, final_text, enabled: true, sources, literal, any_valid });
         } else if (1..=3).contains(&digits) && t[digits..].starts_with(". ") {
             o.push_str(&format!("{base}\\li{}\\fi-320\\tx{}\\sa40 {}.\\tab ", 380 + indent, 380 + indent, &t[..digits]));
-            inline(&mut o, &t[digits + 2..], &Ctx { template, final_text, enabled: true, sources });
+            inline(&mut o, &t[digits + 2..], &Ctx { template, final_text, enabled: true, sources, literal, any_valid });
         } else {
             o.push_str(&format!("{base}\\sa100 "));
-            inline(&mut o, t, &Ctx { template, final_text, enabled: true, sources });
+            inline(&mut o, t, &Ctx { template, final_text, enabled: true, sources, literal, any_valid });
         }
         o.push_str("\\par ");
     }
@@ -718,8 +847,10 @@ mod tests {
         let r = render_with("Probablemente sí[?].", T, true, &[]);
         assert!(r.contains("Sin verificar"), "{r}");
         assert!(r.contains(&format!("\\cf{MUTED}")), "{r}");
+        // Con fuentes pero sin ninguna cita válida, «Sin verificar» sigue
+        // viéndose: solo se oculta cuando hay al menos una cita válida.
         let r = render_with("Probablemente sí[?].", T, true, &fuentes());
-        assert!(!r.contains("Sin verificar") && !r.contains("[?]"), "{r}");
+        assert!(r.contains("Sin verificar") && !r.contains("[?]"), "{r}");
     }
 
     #[test]
@@ -757,18 +888,84 @@ mod tests {
             Source { number: 1, title: "Uno".into(), url: "https://uno.es".into() },
             Source { number: 2, title: "Dos".into(), url: "https://dos.es".into() },
         ];
-        assert_eq!(count_citations("Texto[1] y[2, 3].", &srcs), (2, 1));
-        assert_eq!(count_citations("Código `a[1]` y bloque\n```\na[9]\n```", &srcs), (0, 0));
-        assert_eq!(count_citations("Dudoso[?].", &srcs), (0, 1));
-        assert_eq!(count_citations("Dudoso[?].", &[]), (0, 0));
-        assert_eq!(count_citations("Fuentes:\n- https://x.es[1]", &srcs), (0, 0));
+        assert_eq!(count_citations("Texto[1] y[2, 3].", &srcs, false), (2, 1));
+        assert_eq!(count_citations("Código `a[1]` y bloque\n```\na[9]\n```", &srcs, false), (0, 0));
+        // `[?]` solo cuenta como eliminada con una cita válida: con
+        // fuentes pero sin citar ninguna, se ve «Sin verificar».
+        assert_eq!(count_citations("Dudoso[?].", &srcs, false), (0, 0));
+        assert_eq!(count_citations("Dudoso[1]?[?].", &srcs, false), (1, 1));
+        assert_eq!(count_citations("Dudoso[?].", &[], false), (0, 0));
+        assert_eq!(count_citations("Fuentes:\n- https://x.es[1]", &srcs, false), (0, 0));
+        assert_eq!(count_citations("Texto[1]", &srcs, true), (0, 0));
     }
 
     #[test]
     fn strip_citations_removes_all_but_keeps_code() {
-        let s = strip_citations("Texto[1] y[2, 3] y[?]. Código `a[1]`.\n\nFuentes:\n- https://x.es");
+        let srcs = fuentes();
+        let s = strip_citations("Texto[1] y[2, 3] y[?]. Código `a[1]`.\n\nFuentes:\n- https://x.es", &srcs, false);
         assert_eq!(s, "Texto y y. Código `a[1]`.");
-        assert_eq!(strip_citations("```\na[1]\n```"), "```\na[1]\n```");
+        assert_eq!(strip_citations("```\na[1]\n```", &[], false), "```\na[1]\n```");
+    }
+
+    #[test]
+    fn sources_header_only_dropped_when_tail_is_a_list_and_there_are_sources() {
+        // «Fuentes: Arial y Calibri» seguido de explicación: no es una
+        // lista de fuentes, se conserva.
+        let r = render_with("Fuentes: Arial y Calibri\n\nY más explicación.", T, true, &fuentes());
+        assert!(r.contains("Fuentes"), "{r}");
+        assert!(r.contains("explicaci"), "{r}");
+        // Cola de lista con fuentes: se elimina desde el encabezado.
+        let r = render_with("Texto[1].\n\nFuentes:\n- https://uno.es", T, true, &fuentes());
+        assert!(!r.contains("Fuentes"), "{r}");
+        // Sin fuentes no se toca el encabezado aunque la cola sea lista.
+        let r = render_with("Fuentes:\n- https://uno.es", T, true, &[]);
+        assert!(r.contains("Fuentes"), "{r}");
+        // strip y count aplican la misma regla.
+        assert_eq!(
+            strip_citations("Fuentes: Arial y Calibri\n\nY más explicación.", &fuentes(), false),
+            "Fuentes: Arial y Calibri\n\nY más explicación."
+        );
+        assert_eq!(count_citations("Fuentes: Arial\n\nMás[1].", &fuentes(), false), (1, 0));
+    }
+
+    #[test]
+    fn unverified_hidden_only_with_a_valid_citation() {
+        // Hay fuentes pero la respuesta no cita ninguna: se ve.
+        let r = render_with("Probablemente sí[?].", T, true, &fuentes());
+        assert!(r.contains("Sin verificar"), "{r}");
+        // Con una cita válida, el `[?]` sobra.
+        let r = render_with("París[1] probablemente sí[?].", T, true, &fuentes());
+        assert!(!r.contains("Sin verificar") && !r.contains("[?]"), "{r}");
+    }
+
+    #[test]
+    fn citations_preserved_without_sources_when_glued_or_zero() {
+        let r = render_with("El texto arr[1] y otro[0] y [1] suelto.", T, true, &[]);
+        assert!(r.contains("arr[1]") && r.contains("otro[0]"), "{r}");
+        assert!(!r.contains("[1] suelto"), "{r}");
+        assert_eq!(
+            strip_citations("El texto arr[1] y otro[0] y [1] suelto.", &[], false),
+            "El texto arr[1] y otro[0] y  suelto."
+        );
+    }
+
+    #[test]
+    fn direct_action_keeps_citations_literal() {
+        let r = render_with_literal("El Quijote[1] fue publicado[2].", T, true, &[]);
+        assert!(r.contains("El Quijote[1]") && r.contains("publicado[2]"), "{r}");
+        assert!(!r.contains("HYPERLINK"), "{r}");
+        assert_eq!(
+            strip_citations("El Quijote[1] fue publicado[2].", &[], true),
+            "El Quijote[1] fue publicado[2]."
+        );
+    }
+
+    #[test]
+    fn in_code_persists_across_lines_in_count() {
+        // La comilla sin cerrar de una línea protege la cita de la
+        // siguiente, igual que en strip y en render.
+        let srcs = fuentes();
+        assert_eq!(count_citations("Texto `abierto\nsigue[1] y `cierra", &srcs, false), (0, 0));
     }
 
     #[test]

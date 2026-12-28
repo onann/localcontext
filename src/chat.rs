@@ -66,6 +66,8 @@ struct Chat {
     partial: String,
     /// Fuentes acumuladas del turno en curso, para pintar citas.
     pending_sources: Vec<crate::history::Source>,
+    /// Turno forzado a acción directa: sus `[n]` son texto literal.
+    pending_direct: bool,
     start: i32,
     dirty: bool,
     /// Plantilla de búsqueda del navegador, de `Config::load()`.
@@ -328,7 +330,12 @@ fn message_rtf(m: &Message, template: &str, final_text: bool) -> String {
         // En los mensajes del usuario no hay enlaces de palabras clave.
         md::label("Tú") + &md::plain(&m.text, md::TEXT)
     } else {
-        md::label("Companion") + &md::render_with(&m.text, template, final_text, &m.sources)
+        let body = if m.direct {
+            md::render_with_literal(&m.text, template, final_text, &m.sources)
+        } else {
+            md::render_with(&m.text, template, final_text, &m.sources)
+        };
+        md::label("Companion") + &body
     }
 }
 
@@ -377,7 +384,7 @@ fn create(owner: HWND, conv: &Conversation) -> Option<()> {
             translate_visible: false, translate_used: false, translate_text: String::new(),
             font: HFONT::default(), small: HFONT::default(),
             conv: conv.clone(), shot: None, thumb: None, status: String::new(),
-            gen: next_gen(), cancel: None, partial: String::new(), pending_sources: Vec::new(), start: 0, dirty: false,
+            gen: next_gen(), cancel: None, partial: String::new(), pending_sources: Vec::new(), pending_direct: false, start: 0, dirty: false,
             search_template: Config::load().browser_search_url,
             sel_range: CHARRANGE::default(), sel_text: String::new(),
         }));
@@ -615,6 +622,7 @@ fn ask_mode(text: String, auto: bool, forced: Option<crate::harness::Mode>) {
         c.cancel = Some(cancel.clone());
         c.partial.clear();
         c.pending_sources.clear();
+        c.pending_direct = matches!(forced, Some(crate::harness::Mode::AccionDirecta));
         c.start = start;
         Some((c.conv.clone(), shot, c.gen, cancel))
     })
@@ -681,15 +689,15 @@ fn on_event(gen: usize, e: Event) {
 }
 
 fn flush(final_text: bool) {
-    if let Some((hwnd, view, start, text, template, sources)) = with(|c| {
+    if let Some((hwnd, view, start, text, template, sources, direct)) = with(|c| {
         c.dirty = false;
-        (c.hwnd, c.view, c.start, c.partial.clone(), c.search_template.clone(), c.pending_sources.clone())
+        (c.hwnd, c.view, c.start, c.partial.clone(), c.search_template.clone(), c.pending_sources.clone(), c.pending_direct)
     }) {
         unsafe {
             let _ = KillTimer(hwnd, TIMER_FLUSH);
         }
         if !text.is_empty() {
-            let msg = Message { role: "assistant".into(), text, auto: false, sources };
+            let msg = Message { role: "assistant".into(), text, auto: false, sources, direct, ..Default::default() };
             replace_from(view, start, &message_rtf(&msg, &template, final_text), false);
         }
     }
@@ -702,10 +710,11 @@ fn finish() {
         c.cancel = None;
         let text = std::mem::take(&mut c.partial);
         let sources = std::mem::take(&mut c.pending_sources);
+        let direct = std::mem::take(&mut c.pending_direct);
         if text.trim().is_empty() {
             c.conv.messages.pop();
         } else {
-            c.conv.messages.push(Message { role: "assistant".into(), text, auto: false, sources });
+            c.conv.messages.push(Message { role: "assistant".into(), text, auto: false, sources, direct, ..Default::default() });
             if let Err(e) = c.conv.save() {
                 eprintln!("No se pudo guardar el historial: {e}");
             }

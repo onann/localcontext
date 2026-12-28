@@ -3,7 +3,7 @@ use windows::{
     Win32::{
         Foundation::*,
         Graphics::Gdi::*,
-        System::LibraryLoader::GetModuleHandleW,
+        System::{LibraryLoader::GetModuleHandleW, Memory::*, Threading::*},
         UI::{HiDpi::GetDpiForSystem, WindowsAndMessaging::*},
     },
 };
@@ -75,6 +75,17 @@ pub fn set_text(h: HWND, s: &str) {
 
 pub fn send(h: HWND, msg: u32, w: usize, l: isize) -> isize {
     unsafe { SendMessageW(h, msg, WPARAM(w), LPARAM(l)).0 }
+}
+
+/// Devuelve al sistema las páginas que ya no se usan. Solo tras cerrar el
+/// selector o liberar la ventana: nunca en bucle ni con la ventana visible.
+pub fn trim_working_set() {
+    unsafe {
+        if let Ok(heap) = GetProcessHeap() {
+            let _ = HeapCompact(heap, HEAP_FLAGS(0));
+        }
+        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
 }
 
 pub fn icon(size: i32) -> HICON {

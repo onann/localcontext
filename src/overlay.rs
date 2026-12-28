@@ -48,11 +48,23 @@ impl Drop for Dib {
 
 struct State {
     bright: Dib,
-    dim: Dib,
-    back: Dib,
+    /// Búfer trasero reutilizable, del tamaño del último rectángulo pintado
+    /// (no del escritorio completo): se agranda solo si hace falta.
+    back: Option<Dib>,
+    font: HFONT,
     origin: POINT,
     start: Option<POINT>,
     sel: RECT,
+}
+
+impl Drop for State {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.font.0.is_null() {
+                let _ = DeleteObject(self.font);
+            }
+        }
+    }
 }
 
 thread_local! {
@@ -71,7 +83,7 @@ pub fn open(owner: HWND) {
         let _ = DwmFlush();
         let (x, y) = (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN));
         let (w, h) = (GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN));
-        let (Some(mut bright), Some(mut dim), Some(back)) = (Dib::new(w, h), Dib::new(w, h), Dib::new(w, h)) else {
+        let Some(bright) = Dib::new(w, h) else {
             let _ = PostMessageW(owner, WM_APP_SHOT, WPARAM(0), LPARAM(0));
             return;
         };
@@ -82,25 +94,11 @@ pub fn open(owner: HWND) {
             let _ = PostMessageW(owner, WM_APP_SHOT, WPARAM(0), LPARAM(0));
             return;
         }
-        for (d, s) in dim.bytes().iter_mut().zip(bright.bytes().iter()) {
-            *d = ((*s as u16 * 115) >> 8) as u8;
-        }
-        // Indicación centrada arriba en el monitor principal.
-        let dpi = system_dpi();
-        let font = make_font(15, dpi, true);
-        let old = SelectObject(dim.dc, font);
-        SetBkMode(dim.dc, TRANSPARENT);
-        SetTextColor(dim.dc, COLORREF(0xffffff));
-        let top = -y + scale(28, dpi);
-        let mut rc = RECT { left: -x, top, right: -x + GetSystemMetrics(SM_CXSCREEN), bottom: top + scale(40, dpi) };
-        let mut t = wide("Arrastra para seleccionar   ·   Esc para cancelar");
-        t.pop();
-        DrawTextW(dim.dc, &mut t, &mut rc, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
-        SelectObject(dim.dc, old);
-        let _ = DeleteObject(font);
-
+        // El oscurecimiento y el texto se pintan sobre el búfer trasero,
+        // solo en el rectángulo que cambia.
+        let font = make_font(15, system_dpi(), true);
         OWNER.set(owner);
-        STATE.set(Some(State { bright, dim, back, origin: POINT { x, y }, start: None, sel: RECT::default() }));
+        STATE.set(Some(State { bright, back: None, font, origin: POINT { x, y }, start: None, sel: RECT::default() }));
         match CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, CLASS, w!("Selecciona una zona"), WS_POPUP, x, y, w, h, None, None, instance(), None) {
             Ok(hwnd) => {
                 let _ = ShowWindow(hwnd, SW_SHOW);
@@ -120,6 +118,46 @@ fn finish(result: Option<Box<(Image, RECT)>>) {
             drop(Box::from_raw(p));
         }
     }
+    // El selector ya está cerrado: una sola vez se devuelven las páginas.
+    trim_working_set();
+}
+
+/// Franjas que cambian entre la selección anterior y la nueva, infladas
+/// por el borde. Es la diferencia simétrica partida en franjas: un
+/// desplazamiento solo invalida los dos extremos, no la unión entera.
+fn dirty_strips(old: RECT, new: RECT) -> Vec<RECT> {
+    let grow = |r: RECT| RECT { left: r.left - 3, top: r.top - 3, right: r.right + 3, bottom: r.bottom + 3 };
+    let (a, b) = (grow(old), grow(new));
+    let empty = |r: RECT| r.right <= r.left || r.bottom <= r.top;
+    if empty(a) {
+        return if empty(b) { Vec::new() } else { vec![b] };
+    }
+    if empty(b) {
+        return vec![a];
+    }
+    let inter = RECT {
+        left: a.left.max(b.left),
+        top: a.top.max(b.top),
+        right: a.right.min(b.right),
+        bottom: a.bottom.min(b.bottom),
+    };
+    if empty(inter) {
+        return vec![a, b];
+    }
+    let (mut out, min_l, max_r) = (Vec::new(), a.left.min(b.left), a.right.max(b.right));
+    if inter.top > a.top.min(b.top) {
+        out.push(RECT { left: min_l, top: a.top.min(b.top), right: max_r, bottom: inter.top });
+    }
+    if inter.bottom < a.bottom.max(b.bottom) {
+        out.push(RECT { left: min_l, top: inter.bottom, right: max_r, bottom: a.bottom.max(b.bottom) });
+    }
+    if inter.left > min_l {
+        out.push(RECT { left: min_l, top: inter.top, right: inter.left, bottom: inter.bottom });
+    }
+    if inter.right < max_r {
+        out.push(RECT { left: inter.right, top: inter.top, right: max_r, bottom: inter.bottom });
+    }
+    out
 }
 
 fn normalized(a: POINT, b: POINT) -> RECT {
@@ -162,21 +200,72 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             WM_PAINT => {
                 let mut ps = PAINTSTRUCT::default();
                 let dc = BeginPaint(hwnd, &mut ps);
-                STATE.with_borrow(|s| {
+                STATE.with_borrow_mut(|s| {
                     let Some(s) = s else { return };
                     let r = ps.rcPaint;
                     let (w, h) = (r.right - r.left, r.bottom - r.top);
-                    let _ = BitBlt(s.back.dc, r.left, r.top, w, h, s.dim.dc, r.left, r.top, SRCCOPY);
-                    let q = s.sel;
-                    if s.start.is_some() && q.right > q.left && q.bottom > q.top {
-                        let _ = BitBlt(s.back.dc, q.left, q.top, q.right - q.left, q.bottom - q.top, s.bright.dc, q.left, q.top, SRCCOPY);
+                    if w <= 0 || h <= 0 {
+                        return;
+                    }
+                    let (start, sel, origin) = (s.start.is_some(), s.sel, s.origin);
+                    let bw = s.bright.w;
+                    if s.back.as_ref().is_none_or(|b| b.w < w || b.h < h) {
+                        s.back = Dib::new(w, h);
+                    }
+                    let Some(back) = s.back.as_mut() else { return };
+                    {
+                        // Copia de la captura y oscurecimiento (*115>>8, el
+                        // mismo que antes) fuera de la selección, por filas.
+                        let src = s.bright.bytes();
+                        let dst = back.bytes();
+                        for y in 0..h {
+                            let a = ((r.top + y) * bw + r.left) * 4;
+                            dst[(y * w * 4) as usize..((y + 1) * w * 4) as usize].copy_from_slice(&src[a as usize..a as usize + (w * 4) as usize]);
+                        }
+                        for y in 0..h {
+                            for x in 0..w {
+                                let inside = start
+                                    && sel.right > sel.left
+                                    && sel.bottom > sel.top
+                                    && r.left + x >= sel.left
+                                    && r.left + x < sel.right
+                                    && r.top + y >= sel.top
+                                    && r.top + y < sel.bottom;
+                                if !inside {
+                                    let p = &mut dst[((y * w + x) * 4) as usize..((y * w + x) * 4 + 3) as usize];
+                                    for c in p.iter_mut() {
+                                        *c = ((*c as u16 * 115) >> 8) as u8;
+                                    }
+                                    dst[((y * w + x) * 4 + 3) as usize] = 255;
+                                }
+                            }
+                        }
+                    }
+                    if start && sel.right > sel.left && sel.bottom > sel.top {
                         let br = CreateSolidBrush(ACCENT);
                         for i in 1..=2 {
-                            FrameRect(s.back.dc, &RECT { left: q.left - i, top: q.top - i, right: q.right + i, bottom: q.bottom + i }, br);
+                            FrameRect(
+                                back.dc,
+                                &RECT { left: sel.left - i - r.left, top: sel.top - i - r.top, right: sel.right + i - r.left, bottom: sel.bottom + i - r.top },
+                                br,
+                            );
                         }
                         let _ = DeleteObject(br);
                     }
-                    let _ = BitBlt(dc, r.left, r.top, w, h, s.back.dc, r.left, r.top, SRCCOPY);
+                    // Texto de ayuda: misma posición que antes, relativa al búfer.
+                    let dpi = system_dpi();
+                    let top = -origin.y + scale(28, dpi);
+                    let mut rc = RECT { left: -origin.x - r.left, top: top - r.top, right: -origin.x + GetSystemMetrics(SM_CXSCREEN) - r.left, bottom: top + scale(40, dpi) - r.top };
+                    if rc.right > 0 && rc.bottom > 0 && rc.left < w && rc.top < h {
+                        let old = SelectObject(back.dc, s.font);
+                        SetBkMode(back.dc, TRANSPARENT);
+                        SetTextColor(back.dc, COLORREF(0xffffff));
+                        let mut t = wide("Arrastra para seleccionar   ·   Esc para cancelar");
+                        t.pop();
+                        DrawTextW(back.dc, &mut t, &mut rc, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+                        SelectObject(back.dc, old);
+                    }
+                    let _ = BitBlt(dc, r.left, r.top, w, h, back.dc, 0, 0, SRCCOPY);
                 });
                 let _ = EndPaint(hwnd, &ps);
                 return LRESULT(0);
@@ -196,15 +285,14 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 let dirty = STATE.with_borrow_mut(|s| {
                     let s = s.as_mut()?;
                     let old = s.sel;
-                    s.sel = normalized(s.start?, point(lp));
-                    let mut u = RECT::default();
-                    // UnionRect ignora rectángulos vacíos: se inflan antes por el borde.
-                    let grow = |r: RECT| RECT { left: r.left - 3, top: r.top - 3, right: r.right + 3, bottom: r.bottom + 3 };
-                    let _ = UnionRect(&mut u, &grow(old), &grow(s.sel));
-                    Some(u)
+                    let new = normalized(s.start?, point(lp));
+                    s.sel = new;
+                    Some(dirty_strips(old, new))
                 });
-                if let Some(u) = dirty {
-                    let _ = InvalidateRect(hwnd, Some(&u), false);
+                if let Some(v) = dirty {
+                    for u in &v {
+                        let _ = InvalidateRect(hwnd, Some(u), false);
+                    }
                 }
                 return LRESULT(0);
             }
@@ -239,5 +327,33 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             _ => {}
         }
         DefWindowProcW(hwnd, msg, wp, lp)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn r(l: i32, t: i32, rr: i32, b: i32) -> RECT {
+        RECT { left: l, top: t, right: rr, bottom: b }
+    }
+    #[test]
+    fn dirty_strips_identical_is_empty() {
+        assert!(dirty_strips(r(10, 10, 100, 100), r(10, 10, 100, 100)).is_empty());
+    }
+    #[test]
+    fn dirty_strips_shift_right_only_ends() {
+        let v = dirty_strips(r(10, 10, 100, 100), r(30, 10, 120, 100));
+        assert_eq!(v, vec![r(7, 7, 27, 103), r(103, 7, 123, 103)]);
+    }
+    #[test]
+    fn dirty_strips_disjoint_returns_both() {
+        assert_eq!(dirty_strips(r(0, 0, 10, 10), r(50, 50, 60, 60)), vec![r(-3, -3, 13, 13), r(47, 47, 63, 63)]);
+    }
+    #[test]
+    fn dirty_strips_contained_is_a_frame() {
+        let v = dirty_strips(r(10, 10, 100, 100), r(30, 30, 80, 80));
+        assert_eq!(v.len(), 4);
+        assert!(v.contains(&r(7, 7, 103, 27)));
+        assert!(v.contains(&r(7, 83, 103, 103)));
     }
 }

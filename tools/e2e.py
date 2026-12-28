@@ -70,7 +70,7 @@ tg=wait(lambda:u.FindWindowW(None,'LCTestTarget'));time.sleep(.5)
 vx,vy=u.GetSystemMetrics(76),u.GetSystemMetrics(77);r=W.RECT();u.GetWindowRect(tg,C.byref(r));R=(r.left+10-vx,r.top+35-vy,r.right-10-vx,r.bottom-10-vy)
 class MC(C.Structure):_fields_=[('cb',C.c_uint),('f',C.c_uint)]+[(f'x{i}',C.c_size_t) for i in range(8)]+[('priv',C.c_size_t)]
 def mem(tag):
-    m=MC();m.cb=C.sizeof(m);C.WinDLL('psapi').GetProcessMemoryInfo(C.c_void_p(int(app._handle)),C.byref(m),m.cb);print(f'memoria {tag}: WS {m.x1/1048576:.1f} MB, privada {m.priv/1048576:.1f} MB')
+    m=MC();m.cb=C.sizeof(m);C.WinDLL('psapi').GetProcessMemoryInfo(C.c_void_p(int(app._handle)),C.byref(m),m.cb);print(f'memoria {tag}: WS {m.x1/1048576:.1f} MB, privada {m.priv/1048576:.1f} MB, pico privada {m.x7/1048576:.1f} MB (PeakPagefileUsage)')
 mem('reposo')
 ov=lambda:u.FindWindowW('LocalCompanionOverlay',None);chat=lambda:u.FindWindowW('LocalCompanionChat',None);vis=lambda:chat() and u.IsWindowVisible(chat())
 L=lambda x,y:(y&0xffff)<<16|(x&0xffff)
@@ -102,7 +102,7 @@ try:
     conf('locked');capture();check('401 explica la API key',wait(lambda:'API key' in view() and idle()),view());check('la pregunta vuelve a la caja',txt(inp())!='');shot(chat(),'error.png')
     conf('slow');capture();check('streaming en curso',wait(lambda:len(view())>400) and not idle());u.PostMessageW(chat(),0x111,10,0);check('Parar',wait(idle));check('conexión cerrada',wait(lambda:reqs[-1]=='closed'));check('parcial guardado',len(convs()[-1]['messages'])==2)
     mem('con conversación')
-    u.PostMessageW(chat(),0x10,0,0);wait(lambda:not vis())
+    u.PostMessageW(chat(),0x10,0,0);wait(lambda:not vis());time.sleep(.6);mem('oculta')
     u.PostMessageW(main,0x8001,0,0x205);time.sleep(.6)
     for key in(0x28,0x28,0x27,0x28,0x0D):u.PostMessageW(main,0x100,key,0);time.sleep(.2)
     check('retomar desde historial',wait(vis) and 'Seat' in view());conf('vis');n=len(reqs);ask('sigue');check('continuar retomada',wait(lambda:len(reqs)>n and idle()) and isinstance(reqs[n]['messages'][1]['content'],list))

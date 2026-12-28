@@ -228,7 +228,7 @@ pub fn answer(cfg: &Config, mut conv: Conversation, shot: &Shot, cancel: &Atomic
     loop {
         if !vision && conv.ocr.is_none() {
             emit(Event::Status("Leyendo el texto de la captura…"));
-            match ocr::recognize(&shot.img) {
+            match ocr::recognize_shot(shot) {
                 Ok(t) => {
                     emit(Event::Ocr(t.clone()));
                     conv.ocr = Some(t);
@@ -242,6 +242,9 @@ pub fn answer(cfg: &Config, mut conv: Conversation, shot: &Shot, cancel: &Atomic
                 cfg.model
             )));
         }
+        // El PNG ya existe y el OCR, si hizo falta, se hizo a tamaño
+        // completo: la captura sin comprimir ya no se necesita.
+        shot.release_img();
         if cancel.load(Ordering::Relaxed) {
             return;
         }

@@ -8,9 +8,9 @@ use crate::{
     util::*,
 };
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
     },
 };
@@ -35,6 +35,7 @@ const ID_SEND: usize = 10;
 const ID_NEW: usize = 11;
 const ID_INPUT: usize = 12;
 const TIMER_FLUSH: usize = 1;
+const TIMER_HIDE: usize = 2;
 
 struct Chat {
     hwnd: HWND,
@@ -60,6 +61,16 @@ struct Chat {
 
 thread_local! {
     static CHAT: RefCell<Option<Chat>> = const { RefCell::new(None) };
+    static OWNER: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
+    /// Conversación guardada al destruir la ventana oculta, para recrearla.
+    static SAVED: RefCell<Option<(Conversation, Option<Arc<Shot>>)>> = const { RefCell::new(None) };
+}
+
+/// Secuencia global: ningún `gen` se repite, ni siquiera tras destruir y
+/// recrear la ventana.
+static GEN_SEQ: AtomicUsize = AtomicUsize::new(0);
+fn next_gen() -> usize {
+    GEN_SEQ.fetch_add(1, Ordering::Relaxed).saturating_add(1)
 }
 
 /// Acceso breve al estado. Dentro no se debe llamar a nada que envíe mensajes a esta ventana.
@@ -72,11 +83,92 @@ pub fn is_visible() -> bool {
 }
 
 pub fn show(visible: bool) {
+    if visible {
+        show_chat()
+    } else {
+        hide_chat()
+    }
+}
+
+fn show_chat() {
     if let Some(h) = with(|c| c.hwnd) {
         unsafe {
-            let _ = ShowWindow(h, if visible { SW_SHOW } else { SW_HIDE });
+            let _ = KillTimer(h, TIMER_HIDE);
+            let _ = ShowWindow(h, SW_SHOW);
+        }
+        make_thumb();
+        return;
+    }
+    // La ventana se destruyó tras 60 s oculta: se recrea desde lo guardado.
+    let Some((conv, shot)) = SAVED.with(|s| s.borrow_mut().take()) else { return };
+    let owner = OWNER.get();
+    if owner.0.is_null() {
+        return;
+    }
+    match shot {
+        Some(s) => open(owner, conv, s, None),
+        None => {
+            let blank = Image { w: 1, h: 1, px: vec![0, 0, 0, 255] };
+            open(owner, conv, Arc::new(Shot::new(blank)), None);
+            with(|c| {
+                c.shot = None;
+                c.thumb = None;
+            });
         }
     }
+}
+
+fn hide_chat() {
+    let Some((hwnd, input, shot, busy)) = with(|c| (c.hwnd, c.input, c.shot.clone(), c.cancel.is_some())) else { return };
+    let draft = window_text(input);
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_HIDE);
+    }
+    if busy {
+        return;
+    }
+    if let Some(s) = shot {
+        s.release_img();
+    }
+    with(|c| c.thumb = None);
+    if !draft.is_empty() {
+        return;
+    }
+    unsafe {
+        let _ = SetTimer(hwnd, TIMER_HIDE, 60_000, None);
+    }
+}
+
+/// Si la ventana está oculta y no hay respuesta ni texto sin enviar,
+/// programa su destrucción.
+fn schedule_destroy_if_idle() {
+    let Some((hwnd, busy, input)) = with(|c| (c.hwnd, c.cancel.is_some(), c.input)) else { return };
+    if unsafe { IsWindowVisible(hwnd).as_bool() } || busy || !window_text(input).is_empty() {
+        return;
+    }
+    unsafe {
+        let _ = SetTimer(hwnd, TIMER_HIDE, 60_000, None);
+    }
+}
+
+fn hide_still_idle() -> bool {
+    let Some((hwnd, busy, input)) = with(|c| (c.hwnd, c.cancel.is_some(), c.input)) else { return false };
+    !unsafe { IsWindowVisible(hwnd).as_bool() } && !busy && window_text(input).is_empty()
+}
+
+fn destroy_chat() {
+    let Some(chat) = CHAT.with(|c| c.try_borrow_mut().ok()?.take()) else { return };
+    SAVED.with(|s| *s.borrow_mut() = Some((chat.conv.clone(), chat.shot.clone())));
+    let (hwnd, fonts) = (chat.hwnd, [chat.font, chat.small]);
+    unsafe {
+        let _ = DestroyWindow(hwnd);
+        for f in fonts {
+            if !f.0.is_null() {
+                let _ = DeleteObject(f);
+            }
+        }
+    }
+    trim_working_set();
 }
 
 /// Conversación nueva a partir de una captura, colocada junto a la selección.
@@ -105,6 +197,7 @@ pub fn resume(owner: HWND, conv: Conversation) {
 }
 
 fn open(owner: HWND, conv: Conversation, shot: Arc<Shot>, near: Option<RECT>) {
+    OWNER.set(owner);
     stop();
     if with(|_| ()).is_none() && create(owner, &conv).is_none() {
         return;
@@ -183,7 +276,7 @@ fn create(owner: HWND, conv: &Conversation) -> Option<()> {
             hwnd, owner, view, input, send: send_b, again,
             font: HFONT::default(), small: HFONT::default(),
             conv: conv.clone(), shot: None, thumb: None, status: String::new(),
-            gen: 0, cancel: None, partial: String::new(), start: 0, dirty: false,
+            gen: next_gen(), cancel: None, partial: String::new(), start: 0, dirty: false,
         }));
         fonts();
         Some(())
@@ -278,7 +371,7 @@ fn layout() {
 fn make_thumb() {
     with(|c| {
         let r = areas(c.hwnd).thumb;
-        c.thumb = c.shot.as_ref().map(|s| s.img.fit((r.right - r.left).max(1) as u32, (r.bottom - r.top) as u32));
+        c.thumb = c.shot.as_ref().map(|s| s.fitted((r.right - r.left).max(1) as u32, (r.bottom - r.top) as u32));
     });
 }
 
@@ -341,7 +434,7 @@ fn ask(text: String, auto: bool) {
     let Some((conv, shot, gen, cancel)) = with(|c| {
         let shot = c.shot.clone()?;
         c.conv.messages.push(msg);
-        c.gen += 1;
+        c.gen = next_gen();
         let cancel = Arc::new(AtomicBool::new(false));
         c.cancel = Some(cancel.clone());
         c.partial.clear();
@@ -435,6 +528,7 @@ fn finish() {
     });
     set_status(&idle_status());
     refresh_send();
+    schedule_destroy_if_idle();
 }
 
 fn stop() {
@@ -628,6 +722,12 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             WM_TIMER if wp.0 == TIMER_FLUSH => {
                 flush();
+                return LRESULT(0);
+            }
+            WM_TIMER if wp.0 == TIMER_HIDE => {
+                if hide_still_idle() {
+                    destroy_chat();
+                }
                 return LRESULT(0);
             }
             WM_PAINT => {

@@ -3,6 +3,7 @@ use crate::{
     config::Config,
     history::{image_path, Conversation, Message},
     image::{Image, Shot},
+    links,
     llm::{self, Event},
     markdown as md,
     util::*,
@@ -34,6 +35,12 @@ pub const CLASS: PCWSTR = w!("LocalCompanionChat");
 const ID_SEND: usize = 10;
 const ID_NEW: usize = 11;
 const ID_INPUT: usize = 12;
+const ID_SEL: usize = 13;
+const ID_MENU_SEARCH: usize = 100;
+const ID_MENU_COPY: usize = 101;
+const ID_MENU_ASK: usize = 102;
+/// `EN_SCROLL` (1790) no está en el crate `windows` 0.58.
+const EN_SCROLL: u32 = 1790;
 const TIMER_FLUSH: usize = 1;
 const TIMER_HIDE: usize = 2;
 const TIMER_TRIM: usize = 3;
@@ -58,6 +65,17 @@ struct Chat {
     partial: String,
     start: i32,
     dirty: bool,
+    /// Plantilla de búsqueda del navegador, de `Config::load()`.
+    search_template: String,
+    /// Botón flotante junto a la selección, oculto salvo con selección.
+    sel_btn: HWND,
+    sel_range: CHARRANGE,
+    sel_text: String,
+}
+
+thread_local! {
+    /// RTF acumulado por el callback de `EM_STREAMOUT` (solo en este hilo).
+    static STREAM_OUT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
 thread_local! {
@@ -104,6 +122,7 @@ fn show_chat() {
 }
 
 fn hide_chat() {
+    hide_selection_button();
     let Some((hwnd, input, shot, busy)) = with(|c| (c.hwnd, c.input, c.shot.clone(), c.cancel.is_some())) else { return };
     let draft = window_text(input);
     unsafe {
@@ -207,14 +226,16 @@ fn open(owner: HWND, conv: Conversation, shot: Arc<Shot>, near: Option<RECT>) {
             let _ = KillTimer(h, TIMER_TRIM);
         }
     }
+    let template = Config::load().browser_search_url;
     let mut body = String::new();
     for m in conv.messages.iter().filter(|m| !m.auto) {
-        body += &message_rtf(m);
+        body += &message_rtf(m, &template, true);
     }
     let Some((hwnd, view, input)) = with(|c| {
         c.conv = conv;
         c.shot = Some(shot);
         c.status = idle_status();
+        c.search_template = template.clone();
         (c.hwnd, c.view, c.input)
     }) else {
         return;
@@ -240,11 +261,12 @@ fn idle_status() -> String {
     if m.is_empty() { "Sin modelo: elígelo en Ajustes".into() } else { m }
 }
 
-fn message_rtf(m: &Message) -> String {
+fn message_rtf(m: &Message, template: &str, final_text: bool) -> String {
     if m.role == "user" {
+        // En los mensajes del usuario no hay enlaces de palabras clave.
         md::label("Tú") + &md::plain(&m.text, md::TEXT)
     } else {
-        md::label("Companion") + &md::render(&m.text)
+        md::label("Companion") + &md::render_with(&m.text, template, final_text)
     }
 }
 
@@ -269,19 +291,28 @@ fn create(owner: HWND, conv: &Conversation) -> Option<()> {
         let input = child(w!("EDIT"), w!(""), WS_TABSTOP.0 | (ES_MULTILINE | ES_AUTOVSCROLL) as u32, ID_INPUT).ok()?;
         let send_b = child(w!("BUTTON"), w!("Enviar"), WS_TABSTOP.0 | BS_OWNERDRAW as u32, ID_SEND).ok()?;
         let again = child(w!("BUTTON"), w!("Nueva captura"), WS_TABSTOP.0 | BS_OWNERDRAW as u32, ID_NEW).ok()?;
+        // Botón flotante de selección: sin WS_VISIBLE ni tabulación, para no
+        // robar el foco; se muestra con SWP_NOACTIVATE.
+        let sel_btn = CreateWindowExW(
+            WINDOW_EX_STYLE(0), w!("BUTTON"), w!("Buscar en el navegador"),
+            WINDOW_STYLE(WS_CHILD.0 | BS_OWNERDRAW as u32), 0, 0, 10, 10, hwnd, HMENU(ID_SEL as *mut _), instance(), None,
+        ).ok()?;
         let _ = SetWindowTheme(view, w!("DarkMode_Explorer"), None);
         let _ = SetWindowSubclass(input, Some(input_proc), 1, 0);
         let _ = SetWindowSubclass(view, Some(view_proc), 1, 0);
         send(view, EM_SETBKGNDCOLOR, 0, BG.0 as isize);
         send(view, EM_EXLIMITTEXT, 0, 16 << 20);
-        send(view, EM_AUTOURLDETECT, 1, 0);
-        send(view, EM_SETEVENTMASK, 0, ENM_LINK as isize);
+        // Sin detección automática: los enlaces son solo los campos propios.
+        send(view, EM_AUTOURLDETECT, 0, 0);
+        send(view, EM_SETEVENTMASK, 0, (ENM_LINK | ENM_SELCHANGE | ENM_SCROLL) as isize);
 
         CHAT.set(Some(Chat {
-            hwnd, owner, view, input, send: send_b, again,
+            hwnd, owner, view, input, send: send_b, again, sel_btn,
             font: HFONT::default(), small: HFONT::default(),
             conv: conv.clone(), shot: None, thumb: None, status: String::new(),
             gen: next_gen(), cancel: None, partial: String::new(), start: 0, dirty: false,
+            search_template: Config::load().browser_search_url,
+            sel_range: CHARRANGE::default(), sel_text: String::new(),
         }));
         fonts();
         if let Some(r) = SAVED_RECT.with(|s| s.borrow_mut().take()) {
@@ -379,6 +410,7 @@ fn layout() {
             let _ = SetWindowPos(h, None, r.left, r.top, (r.right - r.left).max(1), (r.bottom - r.top).max(1), SWP_NOZORDER | SWP_NOACTIVATE);
         }
     }
+    hide_selection_button();
 }
 
 /// La miniatura se reescala una vez, no en cada repintado.
@@ -439,10 +471,10 @@ fn append(view: HWND, body: &str, force_end: bool) {
 // ---------- Conversación ----------
 
 fn ask(text: String, auto: bool) {
-    let Some((hwnd, view)) = with(|c| (c.hwnd, c.view)) else { return };
+    let Some((hwnd, view, template)) = with(|c| (c.hwnd, c.view, c.search_template.clone())) else { return };
     let msg = Message { role: "user".into(), text, auto };
     if !auto {
-        append(view, &message_rtf(&msg), true);
+        append(view, &message_rtf(&msg, &template, true), true);
     }
     let start = text_end(view);
     let Some((conv, shot, gen, cancel)) = with(|c| {
@@ -511,23 +543,23 @@ fn on_event(gen: usize, e: Event) {
     }
 }
 
-fn flush() {
-    if let Some((hwnd, view, start, text)) = with(|c| {
+fn flush(final_text: bool) {
+    if let Some((hwnd, view, start, text, template)) = with(|c| {
         c.dirty = false;
-        (c.hwnd, c.view, c.start, c.partial.clone())
+        (c.hwnd, c.view, c.start, c.partial.clone(), c.search_template.clone())
     }) {
         unsafe {
             let _ = KillTimer(hwnd, TIMER_FLUSH);
         }
         if !text.is_empty() {
-            replace_from(view, start, &message_rtf(&Message { role: "assistant".into(), text, auto: false }), false);
+            replace_from(view, start, &message_rtf(&Message { role: "assistant".into(), text, auto: false }, &template, final_text), false);
         }
     }
 }
 
 /// Cierra la respuesta en curso guardando lo recibido.
 fn finish() {
-    flush();
+    flush(true);
     with(|c| {
         c.cancel = None;
         let text = std::mem::take(&mut c.partial);
@@ -590,6 +622,7 @@ fn submit() {
 
 /// Recarga el estado visible tras cambiar los ajustes.
 pub fn config_changed() {
+    with(|c| c.search_template = Config::load().browser_search_url);
     if with(|c| c.cancel.is_none()) == Some(true) {
         set_status(&idle_status());
     }
@@ -640,11 +673,39 @@ extern "system" fn input_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _: usiz
 }
 
 extern "system" fn view_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _: usize, _: usize) -> LRESULT {
-    if msg == WM_KEYDOWN && wp.0 as u16 == VK_ESCAPE.0 {
-        show(false);
-        return LRESULT(0);
+    unsafe {
+        match msg {
+            WM_KEYDOWN if wp.0 as u16 == VK_ESCAPE.0 => {
+                show(false);
+                return LRESULT(0);
+            }
+            WM_KEYDOWN if wp.0 as u16 == VK_APPS.0
+                || (wp.0 as u16 == VK_F10.0 && GetKeyState(VK_SHIFT.0 as i32) < 0)
+            => {
+                let mut range = CHARRANGE::default();
+                let _ = send(h, EM_EXGETSEL, 0, &mut range as *mut _ as isize);
+                let mut pt = POINT::default();
+                let _ = send(h, EM_POSFROMCHAR, range.cpMax as usize, &mut pt as *mut _ as isize);
+                let _ = ClientToScreen(h, &mut pt);
+                show_view_menu(h, pt);
+                return LRESULT(0);
+            }
+            WM_CONTEXTMENU => {
+                let mut pt = POINT {
+                    x: (lp.0 as u32 & 0xffff) as i16 as i32,
+                    y: ((lp.0 >> 16) as u32 & 0xffff) as i16 as i32,
+                };
+                let _ = ClientToScreen(h, &mut pt);
+                show_view_menu(h, pt);
+                return LRESULT(0);
+            }
+            WM_VSCROLL | WM_MOUSEWHEEL => {
+                hide_selection_button();
+            }
+            _ => {}
+        }
+        DefSubclassProc(h, msg, wp, lp)
     }
-    unsafe { DefSubclassProc(h, msg, wp, lp) }
 }
 
 unsafe fn round_rect(dc: HDC, r: &RECT, color: COLORREF, radius: i32) {
@@ -709,21 +770,215 @@ unsafe fn draw_button(d: &DRAWITEMSTRUCT) {
     }
 }
 
+/// Solo se abre con `ShellExecuteW` tras un clic o una orden expresa, y
+/// solo si pasa [`links::is_safe_http_url`].
+fn open_url(dest: &str) {
+    if !links::is_safe_http_url(dest) {
+        return;
+    }
+    let w = wide(dest);
+    unsafe {
+        let _ = ShellExecuteW(None, w!("open"), PCWSTR(w.as_ptr()), None, None, SW_SHOWNORMAL);
+    }
+}
+
+extern "system" fn stream_out_callback(_cookie: usize, pbbuff: *mut u8, cb: i32, pcb: *mut i32) -> u32 {
+    unsafe {
+        if !pbbuff.is_null() && cb > 0 {
+            STREAM_OUT.with(|v| v.borrow_mut().extend_from_slice(std::slice::from_raw_parts(pbbuff, cb as usize)));
+        }
+        if !pcb.is_null() {
+            *pcb = cb;
+        }
+    }
+    0
+}
+
+/// Destino del campo `HYPERLINK` de la selección, con `EM_STREAMOUT`:
+/// el texto visible no basta, porque el destino va en el grupo oculto.
+fn field_destination(view: HWND, range: CHARRANGE) -> Option<String> {
+    STREAM_OUT.with(|v| v.borrow_mut().clear());
+    let mut es = EDITSTREAM { dwCookie: 0, dwError: 0, pfnCallback: Some(stream_out_callback) };
+    let _ = send(view, EM_EXSETSEL, 0, &range as *const _ as isize);
+    let _ = send(view, EM_STREAMOUT, SF_RTF as usize | SFF_SELECTION as usize, &mut es as *mut _ as isize);
+    let rtf = STREAM_OUT.with(|v| String::from_utf8_lossy(&v.borrow()).into_owned());
+    let start = rtf.find("HYPERLINK \"")? + "HYPERLINK \"".len();
+    let end = rtf[start..].find('"')? + start;
+    let dest = links::percent_decode(&rtf[start..end]);
+    (!dest.is_empty()).then_some(dest)
+}
+
+/// Texto visible del rango, sin el destino oculto de un campo.
+fn text_range(view: HWND, range: CHARRANGE) -> String {
+    if range.cpMax <= range.cpMin || range.cpMax - range.cpMin > 65536 {
+        return String::new();
+    }
+    let mut buf = vec![0u16; (range.cpMax - range.cpMin + 1) as usize];
+    let tr = TEXTRANGEW { chrg: range, lpstrText: windows::core::PWSTR(buf.as_mut_ptr()) };
+    send(view, EM_GETTEXTRANGE, 0, &tr as *const _ as isize);
+    let end = buf.iter().position(|&u| u == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..end])
+}
+
+fn selection_text(view: HWND) -> Option<(CHARRANGE, String)> {
+    let mut range = CHARRANGE::default();
+    send(view, EM_EXGETSEL, 0, &mut range as *mut _ as isize);
+    if range.cpMax <= range.cpMin {
+        return None;
+    }
+    let text = text_range(view, range);
+    (!text.trim().is_empty()).then_some((range, text))
+}
+
+fn hide_selection_button() {
+    let Some(btn) = with(|c| c.sel_btn) else { return };
+    unsafe {
+        let _ = ShowWindow(btn, SW_HIDE);
+    }
+    with(|c| {
+        c.sel_text.clear();
+        c.sel_range = CHARRANGE::default();
+    });
+}
+
+unsafe fn place_selection_button(hwnd: HWND, view: HWND, btn: HWND, range: CHARRANGE) {
+    let dpi = GetDpiForWindow(hwnd);
+    let (bw, bh) = (scale(200, dpi), scale(28, dpi));
+    let mut pt = POINT::default();
+    let cp = if range.cpMax > range.cpMin { range.cpMax - 1 } else { range.cpMin };
+    let _ = send(view, EM_POSFROMCHAR, cp as usize, &mut pt as *mut _ as isize);
+    let v = areas(hwnd).view;
+    let mut x = v.left + pt.x + bw + scale(6, dpi);
+    if x + bw > v.right {
+        x = v.left + pt.x - bw - scale(6, dpi);
+    }
+    let x = x.clamp(v.left, (v.right - bw).max(v.left));
+    let mut y = v.top + pt.y - bh - 2;
+    if y < v.top {
+        y = v.top + pt.y + scale(16, dpi);
+    }
+    let y = y.clamp(v.top, (v.bottom - bh).max(v.top));
+    let _ = SetWindowPos(btn, None, x, y, bw, bh, SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+}
+
+/// Muestra u oculta el botón según la selección actual, sin enviar
+/// mensajes dentro de los préstamos de `with`.
+fn update_selection_button() {
+    let Some((hwnd, view)) = with(|c| (c.hwnd, c.view)) else { return };
+    let Some((range, text)) = selection_text(view) else {
+        hide_selection_button();
+        return;
+    };
+    let Some(btn) = with(|c| {
+        c.sel_range = range;
+        c.sel_text = text;
+        c.sel_btn
+    }) else {
+        return;
+    };
+    unsafe {
+        place_selection_button(hwnd, view, btn, range);
+    }
+}
+
+fn on_selection_button_click() {
+    let Some((view, range, text, template)) =
+        with(|c| (c.view, c.sel_range, c.sel_text.clone(), c.search_template.clone()))
+    else {
+        return;
+    };
+    if text.trim().is_empty() {
+        return;
+    }
+    open_url(&links::selection_destination(&template, &text));
+    unsafe {
+        let _ = SetFocus(view);
+        let _ = send(view, EM_EXSETSEL, 0, &range as *const _ as isize);
+    }
+}
+
+fn ask_about(text: &str) {
+    let Some(input) = with(|c| c.input) else { return };
+    let quoted = text
+        .lines()
+        .map(|l| format!("> {l}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let draft = window_text(input);
+    let new = if draft.trim().is_empty() {
+        quoted
+    } else {
+        format!("{draft}\n\n{quoted}")
+    };
+    set_text(input, &new);
+    unsafe {
+        let end = new.encode_utf16().count();
+        let _ = send(input, EM_SETSEL, end, end as isize);
+        let _ = SetFocus(input);
+    }
+}
+
+fn append_menu(menu: HMENU, flags: MENU_ITEM_FLAGS, id: usize, text: &str) {
+    unsafe {
+        let t = wide(text);
+        let _ = AppendMenuW(menu, flags, id, PCWSTR(t.as_ptr()));
+    }
+}
+
+fn show_view_menu(view: HWND, screen_pt: POINT) {
+    let (sel, template) = (
+        selection_text(view),
+        with(|c| c.search_template.clone()).unwrap_or_default(),
+    );
+    let (range, text) = sel.unwrap_or((CHARRANGE::default(), String::new()));
+    let has = !text.trim().is_empty();
+    let _ = range;
+    let menu = unsafe { CreatePopupMenu() }.unwrap_or_default();
+    if menu.0.is_null() {
+        return;
+    }
+    let f = |enabled: bool| MENU_ITEM_FLAGS(if enabled { MF_STRING.0 } else { MF_DISABLED.0 | MF_STRING.0 });
+    append_menu(
+        menu,
+        f(has),
+        ID_MENU_SEARCH,
+        if links::is_single_url(&text) { "Abrir enlace" } else { "Buscar en el navegador" },
+    );
+    append_menu(menu, f(has), ID_MENU_COPY, "Copiar");
+    append_menu(menu, f(has), ID_MENU_ASK, "Preguntar sobre esto");
+    let id = unsafe { TrackPopupMenu(menu, TPM_RETURNCMD, screen_pt.x, screen_pt.y, 0, view, None).0 };
+    unsafe {
+        let _ = DestroyMenu(menu);
+    }
+    match id {
+        i32 if i32 == ID_MENU_SEARCH as i32 && has => open_url(&links::selection_destination(&template, &text)),
+        i32 if i32 == ID_MENU_COPY as i32 && has => {
+            let _ = send(view, WM_COPY, 0, 0);
+        }
+        i32 if i32 == ID_MENU_ASK as i32 && has => ask_about(&text),
+        _ => {}
+    }
+}
+
 unsafe fn open_link(view: HWND, l: &ENLINK) {
     if l.msg != WM_LBUTTONUP {
         return;
     }
-    let (min, max) = (l.chrg.cpMin, l.chrg.cpMax);
-    if max - min > 2048 {
+    let range = l.chrg;
+    if range.cpMax <= range.cpMin || range.cpMax - range.cpMin > 2048 {
         return;
     }
-    let mut buf = vec![0u16; (max - min) as usize + 1];
-    let tr = TEXTRANGEW { chrg: CHARRANGE { cpMin: min, cpMax: max }, lpstrText: windows::core::PWSTR(buf.as_mut_ptr()) };
-    send(view, EM_GETTEXTRANGE, 0, &tr as *const _ as isize);
-    let url = String::from_utf16_lossy(&buf);
-    // El texto lo escribe el modelo: solo se abren enlaces web, nunca file:, rutas ni otros protocolos.
-    if url.starts_with("http://") || url.starts_with("https://") {
-        ShellExecuteW(None, w!("open"), PCWSTR(buf.as_ptr()), None, None, SW_SHOWNORMAL);
+    // El destino va en el grupo oculto del campo: se lee con EM_STREAMOUT.
+    if let Some(dest) = field_destination(view, range) {
+        if links::is_safe_http_url(&dest) {
+            open_url(&dest);
+        }
+        return;
+    }
+    // Sin campo: solo se abre si el texto visible es una URL segura.
+    let text = text_range(view, range);
+    if links::is_safe_http_url(text.trim()) {
+        open_url(text.trim());
     }
 }
 
@@ -735,7 +990,7 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 return LRESULT(0);
             }
             WM_TIMER if wp.0 == TIMER_FLUSH => {
-                flush();
+                flush(false);
                 return LRESULT(0);
             }
             WM_TIMER if wp.0 == TIMER_HIDE => {
@@ -803,6 +1058,10 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 let h = &*(lp.0 as *const NMHDR);
                 if h.code == EN_LINK {
                     open_link(h.hwndFrom, &*(lp.0 as *const ENLINK));
+                } else if h.code == EN_SELCHANGE {
+                    update_selection_button();
+                } else if h.code == EN_SCROLL {
+                    hide_selection_button();
                 }
             }
             WM_COMMAND => {
@@ -823,7 +1082,11 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                             let _ = PostMessageW(o, WM_APP_CAPTURE, WPARAM(0), LPARAM(0));
                         }
                     }
+                    ID_SEL if code == BN_CLICKED => {
+                        on_selection_button_click();
+                    }
                     ID_INPUT if code == EN_CHANGE => {
+                        hide_selection_button();
                         let _ = InvalidateRect(HWND(lp.0 as *mut _), None, true);
                     }
                     _ => {}
@@ -874,5 +1137,100 @@ mod tests {
         assert_eq!(side_x(rect(-1800, -1000, -1700, -900), work, 480, 12), -1688);
         assert_eq!(side_x(rect(-120, -1000, -20, -900), work, 480, 12), -612);
         assert_eq!(side_x(rect(-1800, -1000, -1700, -900), work, 1920, 12), -1920);
+    }
+
+    /// RichEdit oculto (sin mostrar ni dar el foco) con el RTF real de una
+    /// respuesta: el texto visible no lleva el destino, `field_destination`
+    /// lo recupera, copiar no incluye la URL oculta y `replace_from` no
+    /// mueve una selección previa al inicio de la respuesta en curso.
+    #[test]
+    fn hidden_richedit_keeps_hyperlink_destinations_and_selection() {
+        use windows::Win32::System::{DataExchange::*, Memory::*};
+        // CF_TEXT (1) sin la feature Win32_System_Ole.
+        struct Hidden {
+            parent: HWND,
+            view: HWND,
+        }
+        impl Drop for Hidden {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = DestroyWindow(self.view);
+                    let _ = DestroyWindow(self.parent);
+                }
+            }
+        }
+        let hidden = unsafe {
+            let _ = LoadLibraryW(w!("msftedit.dll"));
+            let parent = CreateWindowExW(
+                WINDOW_EX_STYLE(0), w!("STATIC"), w!(""), WS_POPUP, 0, 0, 10, 10,
+                None, None, instance(), None,
+            )
+            .expect("ventana oculta");
+            let view = CreateWindowExW(
+                WINDOW_EX_STYLE(0), w!("RICHEDIT50W"), w!(""),
+                WINDOW_STYLE(WS_CHILD.0 | WS_VSCROLL.0 | (ES_MULTILINE | ES_READONLY) as u32),
+                0, 0, 400, 200, parent, None, instance(), None,
+            )
+            .expect("RichEdit oculto");
+            send(view, EM_AUTOURLDETECT, 0, 0);
+            Hidden { parent, view }
+        };
+        let view = hidden.view;
+        let template = "https://b.es/?q={q}";
+        let body = message_rtf(
+            &Message { role: "assistant".into(), text: "El **coche** y https://ejemplo.es/x".into(), auto: false },
+            template,
+            true,
+        );
+        replace_from(view, 0, &body, true);
+        let visible = {
+            let end = text_end(view);
+            let text = text_range(view, CHARRANGE { cpMin: 0, cpMax: end });
+            assert_eq!(end, text.encode_utf16().count() as i32, "text_end debe ser la longitud en UTF-16");
+            text
+        };
+        assert!(visible.contains("Companion"), "{visible:?}");
+        // El almacén de texto incluye la parte oculta de cada campo: el
+        // destino va como instrucción `HYPERLINK`, no como texto visible.
+        assert!(visible.contains(r#"HYPERLINK "https://b.es/?q=coche"coche"#), "{visible:?}");
+        assert!(visible.contains(r#"HYPERLINK "https://ejemplo.es/x"https://ejemplo.es/x"#), "{visible:?}");
+        assert!(!visible.contains(r#"HYPERLINK "https://b.es/?q=coche" y"#), "{visible:?}");
+
+        let utf16 = |s: &str, needle: &str| {
+            let at = s.find(needle).unwrap_or_else(|| panic!("{needle:?} no está en {s:?}"));
+            (s[..at].encode_utf16().count() as i32, s[..at + needle.len()].encode_utf16().count() as i32)
+        };
+        let (min, max) = utf16(&visible, "coche");
+        assert_eq!(field_destination(view, CHARRANGE { cpMin: min, cpMax: max }).as_deref(), Some("https://b.es/?q=coche"));
+        let (min, max) = utf16(&visible, "https://ejemplo.es/x");
+        assert_eq!(field_destination(view, CHARRANGE { cpMin: min, cpMax: max }).as_deref(), Some("https://ejemplo.es/x"));
+
+        // Copiar la palabra enlazada solo copia el texto visible.
+        let (min, max) = utf16(&visible, "coche");
+        let _ = send(view, EM_EXSETSEL, 0, &CHARRANGE { cpMin: min, cpMax: max } as *const _ as isize);
+        let _ = send(view, WM_COPY, 0, 0);
+        let clip = unsafe {
+            OpenClipboard(HWND::default()).expect("abrir portapapeles");
+            let handle = HGLOBAL(GetClipboardData(1).expect("CF_TEXT").0);
+            let ptr = GlobalLock(handle).cast::<u8>();
+            let len = (0..1024).position(|i| *ptr.add(i) == 0).unwrap_or(0);
+            let text = String::from_utf8_lossy(std::slice::from_raw_parts(ptr, len)).into_owned();
+            let _ = GlobalUnlock(handle);
+            let _ = CloseClipboard();
+            text
+        };
+        assert_eq!(clip, "coche", "copiar no debe incluir la URL oculta");
+
+        // Streaming: la selección anterior al inicio de la respuesta queda
+        // donde estaba al repintar la parcial.
+        replace_from(view, 0, &message_rtf(&Message { role: "user".into(), text: "pregunta".into(), auto: false }, template, true), true);
+        let start = text_end(view);
+        replace_from(view, start, &message_rtf(&Message { role: "assistant".into(), text: "El **coche**".into(), auto: false }, template, false), false);
+        let _ = send(view, EM_EXSETSEL, 0, &CHARRANGE { cpMin: 0, cpMax: 2 } as *const _ as isize);
+        replace_from(view, start, &message_rtf(&Message { role: "assistant".into(), text: "El **coche** y `Rust`".into(), auto: false }, template, false), false);
+        let mut sel = CHARRANGE::default();
+        let _ = send(view, EM_EXGETSEL, 0, &mut sel as *mut _ as isize);
+        assert_eq!((sel.cpMin, sel.cpMax), (0, 2), "replace_from no debe mover la selección previa");
+        assert!(text_end(view) > start);
     }
 }

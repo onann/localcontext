@@ -21,7 +21,8 @@ pub const BG: COLORREF = COLORREF(0x201c1b);
 pub const PANEL: COLORREF = COLORREF(0x302a29);
 pub const MUTED: COLORREF = COLORREF(0xa59b9a);
 pub const FG: COLORREF = COLORREF(0xece8e8);
-pub const ACCENT: COLORREF = COLORREF(0xff7c4f);
+/// Naranja #ff7c4f en COLORREF (0x00BBGGRR).
+pub const ACCENT: COLORREF = COLORREF(0x4f7cff);
 
 pub fn instance() -> HINSTANCE {
     unsafe { GetModuleHandleW(None).unwrap_or_default().into() }
@@ -92,20 +93,21 @@ pub fn trim_working_set() {
 }
 
 pub fn icon(size: i32) -> HICON {
-    // Una sola carga: LoadImageW crea objetos GDI y Windows no los libera
-    // al destruir la ventana que lleva el icono.
+    // Una carga por tamaño: LoadImageW crea objetos GDI y Windows no los
+    // libera al destruir la ventana que lleva el icono; reutilizar el
+    // tamaño equivocado además saldría borroso.
     thread_local! {
-        static CACHED: std::cell::Cell<HICON> = const { std::cell::Cell::new(HICON(std::ptr::null_mut())) };
+        static CACHED: std::cell::RefCell<std::collections::HashMap<i32, HICON>> =
+            std::cell::RefCell::new(std::collections::HashMap::new());
     }
-    let cached = CACHED.with(|c| c.get());
-    if !cached.0.is_null() {
-        return cached;
+    if let Some(h) = CACHED.with_borrow(|c| c.get(&size).copied()) {
+        return h;
     }
     let h = unsafe {
         LoadImageW(instance(), PCWSTR(1 as *const u16), IMAGE_ICON, size, size, LR_DEFAULTCOLOR)
             .map(|h| HICON(h.0))
             .unwrap_or_default()
     };
-    CACHED.with(|c| c.set(h));
+    CACHED.with_borrow_mut(|c| c.insert(size, h));
     h
 }

@@ -21,19 +21,21 @@ pub const FIELD: COLORREF = COLORREF(0x2a2524);
 pub const SELECTED: COLORREF = COLORREF(0x353130);
 /// Texto atenuado para controles deshabilitados.
 pub const DISABLED: COLORREF = COLORREF(0x6e6665);
-/// Verde de «tiene visión».
-pub const SUCCESS: COLORREF = COLORREF(0x7ac74f);
-/// Ámbar de «sin confirmar».
+/// Verde #4fc74f de «tiene visión».
+pub const SUCCESS: COLORREF = COLORREF(0x4fc74f);
+/// Ámbar #f5b041 de «sin visión» y de «sin confirmar»: no es un error.
 pub const WARN: COLORREF = COLORREF(0x41b0f5);
-/// Rojo de «sin visión».
+/// Rojo #e06c6c, solo para errores.
 pub const DANGER: COLORREF = COLORREF(0x6c6ce0);
-/// Acento en hover.
-pub const ACCENT_HOVER: COLORREF = COLORREF(0x5580ff);
-/// Acento pulsado.
-pub const ACCENT_PRESSED: COLORREF = COLORREF(0xd04a3a);
+/// Rojo suave para avisos de error (texto sobre el fondo oscuro).
+pub const SOFT_RED: COLORREF = COLORREF(0x8a8ad9);
+/// Acento en hover: naranja #ff8a5c.
+pub const ACCENT_HOVER: COLORREF = COLORREF(0x5c8aff);
+/// Acento pulsado: naranja oscuro #d0603a.
+pub const ACCENT_PRESSED: COLORREF = COLORREF(0x3a60d0);
 /// Fondo de la tarjeta de visión según estado.
 pub const VISION_YES_BG: COLORREF = COLORREF(0x2a3a2d);
-pub const VISION_NO_BG: COLORREF = COLORREF(0x3a3324);
+pub const VISION_NO_BG: COLORREF = COLORREF(0x242a2e);
 pub const VISION_UNKNOWN_BG: COLORREF = COLORREF(0x33302f);
 
 pub unsafe fn round_rect_fill(dc: HDC, r: &RECT, color: COLORREF, radius: i32) {

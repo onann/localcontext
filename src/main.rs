@@ -262,7 +262,8 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 return LRESULT(0);
             }
             WM_MEASUREITEM => {
-                menu::measure_item(&mut *(lp.0 as *mut MEASUREITEMSTRUCT), system_dpi());
+                // El ppp lo fija el menú al abrir (monitor del cursor).
+                menu::measure_item(&mut *(lp.0 as *mut MEASUREITEMSTRUCT));
                 return LRESULT(0);
             }
             WM_DRAWITEM => {

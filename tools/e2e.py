@@ -28,7 +28,9 @@ g.GetDIBits.argtypes=[C.c_void_p,C.c_void_p,C.c_uint,C.c_uint,C.c_void_p,C.c_voi
 # src/chat.rs); WM_APP+1/+2 coinciden con WM_APP_TRAY/WM_APP_CAPTURE.
 WM_APP=32768;WM_APP_TRAY=WM_APP+1;WM_APP_CAPTURE=WM_APP+2
 WM_CHAR=258;WM_CLOSE=16;WM_COMMAND=273;WM_DESTROY=2;WM_GETTEXT=13;WM_GETTEXTLENGTH=14
-WM_KEYDOWN=256;WM_LBUTTONDOWN=513;WM_LBUTTONUP=514;WM_MOUSEMOVE=512;WM_PAINT=15;WM_SETTEXT=12;WM_TIMER=275
+WM_KEYDOWN=256;WM_LBUTTONDOWN=513;WM_LBUTTONUP=514;WM_MENUCHAR=1144;WM_MOUSEMOVE=512;WM_PAINT=15;WM_SETTEXT=12;WM_TIMER=275
+MN_GETHMENU=481;MNC_EXECUTE=2
+MIIM_STATE=1;MIIM_ID=2;MIIM_SUBMENU=4;MFS_DISABLED=3
 CB_ADDSTRING=323;CB_FINDSTRINGEXACT=344;CB_GETCOUNT=326;CB_GETCURSEL=327;CB_GETLBTEXT=328;CB_GETLBTEXTLEN=329;CB_RESETCONTENT=331;CB_SETCURSEL=334;CB_SHOWDROPDOWN=335
 CBN_EDITCHANGE=5;CBN_SELCHANGE=1;BN_CLICKED=0
 BM_GETCHECK=240;BM_SETCHECK=241
@@ -187,6 +189,18 @@ def vision_card(st):
     # La tarjeta de visión (clase LocalCompanionVisionCard): su texto es el
     # título; el origen (comprobado/declarado) solo se dibuja, no es texto.
     return next((c for c in children(st,'LocalCompanionVisionCard')),None)
+class MENUITEMINFOW(C.Structure):
+    _fields_=[('cbSize',C.c_uint),('fMask',C.c_uint),('fType',C.c_uint),('fState',C.c_uint),('wID',C.c_uint),('hSubMenu',C.c_void_p),('hbmpChecked',C.c_void_p),('hbmpUnchecked',C.c_void_p),('dwItemData',C.c_size_t),('dwTypeData',C.c_wchar_p),('cch',C.c_uint),('hbmpItem',C.c_void_p)]
+u.GetMenuItemCount.argtypes=[C.c_void_p];u.GetMenuItemCount.restype=C.c_int
+u.GetMenuItemInfoW.argtypes=[C.c_void_p,C.c_uint,C.c_uint,C.POINTER(MENUITEMINFOW)];u.GetMenuItemInfoW.restype=C.c_bool
+def menu_info(hmenu,pos):
+    mi=MENUITEMINFOW();mi.cbSize=C.sizeof(mi)
+    return mi if u.GetMenuItemInfoW(hmenu,pos,True,C.byref(mi)) else None
+def selectable_positions(hmenu):
+    # Posiciones alcanzables con las flechas: las no deshabilitadas.
+    return [i for i in range(u.GetMenuItemCount(hmenu)) if (mi:=menu_info(hmenu,i)) and not (mi.fState & MFS_DISABLED)]
+def press_key(h,key,delay=.25):
+    u.PostMessageW(h,WM_KEYDOWN,key,0);time.sleep(delay)
 def card_title(st):
     c=vision_card(st);return txt(c) if c else ''
 def read_cfg():return json.load(open(os.path.join(data,'config.json'),encoding='utf8'))
@@ -211,9 +225,22 @@ try:
     mem('con conversación')
     u.PostMessageW(chat(),WM_CLOSE,0,0);wait(lambda:not vis());time.sleep(3.1);mem('oculta tras 3 s')
     u.PostMessageW(main,WM_APP_TRAY,0,0x205);time.sleep(.6)
-    # Menú owner-draw: la cabecera no es seleccionable (id 0), así que la
-    # primera flecha cae en «Seleccionar zona», la segunda en «Historial».
-    for key in(VK_DOWN,VK_DOWN,VK_RIGHT,VK_DOWN,VK_RETURN):u.PostMessageW(main,WM_KEYDOWN,key,0);time.sleep(.2)
+    # Menú owner-draw sin cuentas ciegas: la ventana del menú (clase
+    # #32768) responde a MN_GETHMENU y se enumeran sus ítems con
+    # GetMenuItemInfoW; WM_MENUCHAR devuelve MNC_EXECUTE | posición.
+    mwin=wait(lambda:u.FindWindowW('#32768',None))
+    check('menú de la bandeja abierto',bool(mwin))
+    hmain=u.SendMessageW(mwin,MN_GETHMENU,0,0)
+    check('MN_GETHMENU devuelve el menú',bool(hmain),str(hmain))
+    r=u.SendMessageW(main,WM_MENUCHAR,ord('h'),hmain)
+    check('WM_MENUCHAR H devuelve posición',r>>16==MNC_EXECUTE and r&0xffff>=0,hex(r))
+    popup=next((i for i in range(u.GetMenuItemCount(hmain)) if (mi:=menu_info(hmain,i)) and mi.hSubMenu),None)
+    check('submenú de historial localizado por MIIM_SUBMENU',popup is not None and popup==(r&0xffff),f'popup={popup} pos={r&0xffff}')
+    sel=selectable_positions(hmain)
+    check('cabecera no seleccionable',bool(sel) and sel[0]==1,f'selected={sel}')
+    for _ in range(sel.index(popup)+1):press_key(mwin,VK_DOWN)
+    press_key(mwin,VK_RIGHT);time.sleep(.4)
+    press_key(mwin,VK_DOWN);press_key(mwin,VK_RETURN)
     check('retomar desde historial',wait(vis) and 'Seat' in view());conf('vis');n=len(reqs);ask('sigue');check('continuar retomada',wait(lambda:len(reqs)>n and idle()) and isinstance(reqs[n]['messages'][1]['content'],list))
     subprocess.run([exe],env={**os.environ,'LOCALCOMPANION_DATA':data},timeout=5);check('segunda instancia captura',wait(ov));u.PostMessageW(ov(),WM_KEYDOWN,VK_ESCAPE,0);check('reaparece el chat al cancelar',wait(vis))
     check('sigue viva',app.poll() is None)

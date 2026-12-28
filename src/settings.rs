@@ -35,6 +35,9 @@ struct Ui {
     hotkey: HWND,
     vision_on: HWND,
     check: HWND,
+    reload_b: HWND,
+    save_b: HWND,
+    cancel_b: HWND,
     web_on: HWND,
     tavily_key: HWND,
     firecrawl_url: HWND,
@@ -43,9 +46,13 @@ struct Ui {
     camofox_key: HWND,
     note: HWND,
     card: HWND,
+    dpi: u32,
     font: HFONT,
     small: HFONT,
     bold: HFONT,
+    title_font: HFONT,
+    origin_font: HFONT,
+    section_font: HFONT,
     nav: [HWND; 3],
     vision_state: bool,
     web_state: bool,
@@ -60,6 +67,17 @@ thread_local! {
     static SECTIONS: RefCell<[Vec<HWND>; 3]> = const { RefCell::new([Vec::new(), Vec::new(), Vec::new()]) };
     static CURRENT: Cell<usize> = const { Cell::new(SECTION_MODELO) };
     static CHECKING: Cell<bool> = const { Cell::new(false) };
+    /// Generación de la comprobación en curso: al abrir una ventana nueva
+    /// sube, y los resultados de una ventana anterior se descartan.
+    static CHECK_GEN: Cell<u32> = const { Cell::new(0) };
+    /// Marcos de los EDIT (los dibuja el padre, no el EDIT).
+    static FRAMES: RefCell<Vec<(HWND, RECT)>> = const { RefCell::new(Vec::new()) };
+    /// Ayudas: se pintan en MUTED en WM_CTLCOLORSTATIC.
+    static HELP: RefCell<Vec<HWND>> = const { RefCell::new(Vec::new()) };
+    /// Hover de botones owner-draw (ODS_HOTLIGHT no llega a BS_OWNERDRAW).
+    static HOVER: RefCell<HashMap<isize, bool>> = RefCell::new(HashMap::new());
+    /// La nota inferior es un error (rojo suave) o información (gris).
+    static NOTE_ERROR: Cell<bool> = const { Cell::new(false) };
 }
 
 fn ui() -> Option<Ui> {
@@ -72,6 +90,10 @@ pub fn window() -> HWND {
 
 pub fn declared_vision(endpoint: &str, model: &str) -> Option<bool> {
     DECLARED.with_borrow(|d| d.get(&format!("{}|{}", endpoint.trim(), model.trim())).copied().flatten())
+}
+
+fn set_font(h: HWND, f: HFONT) {
+    send(h, WM_SETFONT, f.0 as usize, 1);
 }
 
 fn apply_dark(hwnd: HWND) {
@@ -124,30 +146,32 @@ fn register_card() {
     }
 }
 
-extern "system" fn field_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _: usize, _: usize) -> LRESULT {
-    unsafe {
-        if msg == WM_PAINT {
-            let r = DefSubclassProc(h, msg, wp, lp);
-            let mut rc = RECT::default();
-            let _ = GetClientRect(h, &mut rc);
-            let focused = GetFocus().0 == h.0;
-            let dc = GetDC(h);
-            let color = if focused { theme::ACCENT } else { theme::BORDER };
-            let (b, p) = (CreateSolidBrush(color), CreatePen(PS_SOLID, 1, color));
-            let (ob, op) = (SelectObject(dc, b), SelectObject(dc, p));
-            let _ = RoundRect(dc, rc.left, rc.top, rc.right, rc.bottom, 6, 6);
-            SelectObject(dc, ob);
-            SelectObject(dc, op);
-            let _ = DeleteObject(b);
-            let _ = DeleteObject(p);
-            let _ = ReleaseDC(h, dc);
-            return r;
-        }
-        DefSubclassProc(h, msg, wp, lp)
+fn set_note(u: &Ui, text: &str, error: bool) {
+    NOTE_ERROR.set(error);
+    set_text(u.note, text);
+}
+
+fn clear_note(u: &Ui) {
+    if !window_text(u.note).is_empty() {
+        NOTE_ERROR.set(false);
+        set_text(u.note, "");
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// Ancho del texto con su fuente seleccionada en el DC (se restaura).
+fn measure_text(dc: HDC, font: HFONT, s: &str) -> i32 {
+    let mut t = wide(s);
+    t.pop();
+    let mut sz = SIZE { cx: 0, cy: 0 };
+    unsafe {
+        let old = SelectObject(dc, font);
+        let _ = GetTextExtentPoint32W(dc, &t, &mut sz);
+        SelectObject(dc, old);
+    }
+    sz.cx
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum VisionUi {
     Yes,
     No,
@@ -172,11 +196,13 @@ impl VisionUi {
             Self::Checking => "Consultando al modelo…",
         }
     }
+    /// Verde = sí, ámbar = no (no es un error), gris = sin confirmar, acento = comprobando.
     fn color(self) -> COLORREF {
         match self {
             Self::Yes => theme::SUCCESS,
-            Self::No => theme::DANGER,
-            Self::Unknown | Self::Checking => theme::WARN,
+            Self::No => theme::WARN,
+            Self::Unknown => theme::MUTED,
+            Self::Checking => theme::ACCENT,
         }
     }
     fn bg(self) -> COLORREF {
@@ -196,11 +222,13 @@ impl VisionUi {
     }
 }
 
-fn vision_state(u: &Ui) -> (VisionUi, Option<&'static str>) {
+/// Estado de visión para un endpoint y un modelo explícitos: el llamante
+/// decide qué modelo mirar (en `CBN_SELCHANGE`, el seleccionado).
+fn vision_state_for(endpoint: &str, model: &str) -> (VisionUi, Option<&'static str>) {
     if CHECKING.get() {
         return (VisionUi::Checking, None);
     }
-    let key = format!("{}|{}", window_text(u.endpoint).trim(), window_text(u.model).trim());
+    let key = format!("{}|{}", endpoint.trim(), model.trim());
     if let Some(checked) = Config::load().vision_checked.get(&key) {
         return if *checked { (VisionUi::Yes, Some("Comprobado")) } else { (VisionUi::No, Some("Comprobado")) };
     }
@@ -208,6 +236,37 @@ fn vision_state(u: &Ui) -> (VisionUi, Option<&'static str>) {
         return if declared { (VisionUi::Yes, Some("Declarado por el servidor")) } else { (VisionUi::No, Some("Declarado por el servidor")) };
     }
     (VisionUi::Unknown, None)
+}
+
+fn vision_state(u: &Ui) -> (VisionUi, Option<&'static str>) {
+    vision_state_for(&window_text(u.endpoint), &window_text(u.model))
+}
+
+struct CardLayout {
+    icon: RECT,
+    title: RECT,
+    subtitle: RECT,
+    origin: RECT,
+    check: RECT,
+}
+
+/// Geometría de la tarjeta de visión (500×84 lógicos): icono de 32 px
+/// centrado en vertical, título a y=14, subtítulo a y=38, origen a y=58
+/// y «Comprobar» dentro, a la derecha y centrado, de 104×32.
+fn card_layout(rc: &RECT, dpi: u32) -> CardLayout {
+    let s = |v| scale(v, dpi);
+    let h = rc.bottom - rc.top;
+    let icon = RECT { left: rc.left + s(12), top: rc.top + (h - s(32)) / 2, right: rc.left + s(12) + s(32), bottom: rc.top + (h - s(32)) / 2 + s(32) };
+    let check = RECT { left: rc.right - s(104) - s(12), top: rc.top + (h - s(32)) / 2, right: rc.right - s(12), bottom: rc.top + (h - s(32)) / 2 + s(32) };
+    let text_right = check.left - s(12);
+    let x = rc.left + s(50);
+    CardLayout {
+        icon,
+        title: RECT { left: x, top: rc.top + s(14), right: text_right, bottom: rc.top + s(34) },
+        subtitle: RECT { left: x, top: rc.top + s(38), right: text_right, bottom: rc.top + s(56) },
+        origin: RECT { left: x, top: rc.top + s(58), right: text_right, bottom: rc.top + s(76) },
+        check,
+    }
 }
 
 extern "system" fn card_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -221,21 +280,16 @@ extern "system" fn card_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             let mut rc = RECT::default();
             let _ = GetClientRect(h, &mut rc);
             let (state, origin) = vision_state(&u);
-            let dpi = GetDpiForWindow(h);
-            let s = |v| scale(v, dpi);
-            theme::round_rect_bordered(dc, &rc, state.bg(), state.color(), s(10));
-            let circle = RECT { left: rc.left + s(12), top: rc.top + s(10), right: rc.left + s(38), bottom: rc.top + s(36) };
-            theme::round_rect_fill(dc, &circle, state.color(), s(13));
-            let ifont = theme::icon_font(dpi);
-            theme::glyph(dc, ifont, state.glyph(), &circle, COLORREF(0xffffff));
+            let lay = card_layout(&rc, u.dpi);
+            theme::round_rect_bordered(dc, &rc, state.bg(), state.color(), scale(6, u.dpi));
+            theme::round_rect_fill(dc, &lay.icon, state.color(), lay.icon.bottom - lay.icon.top);
+            let ifont = theme::icon_font(u.dpi);
+            theme::glyph(dc, ifont, state.glyph(), &lay.icon, COLORREF(0xffffff));
             let _ = DeleteObject(ifont);
-            let tr = RECT { left: rc.left + s(50), top: rc.top + s(8), right: rc.right - s(12), bottom: rc.top + s(28) };
-            theme::text(dc, u.bold, state.title(), &tr, theme::FG, DT_SINGLELINE | DT_LEFT | DT_VCENTER | DT_NOPREFIX);
-            let sr = RECT { left: rc.left + s(50), top: rc.top + s(30), right: rc.right - s(12), bottom: rc.bottom - s(8) };
-            theme::text(dc, u.small, state.subtitle(), &sr, theme::MUTED, DT_SINGLELINE | DT_LEFT | DT_VCENTER | DT_NOPREFIX);
+            theme::text(dc, u.title_font, state.title(), &lay.title, theme::FG, DT_SINGLELINE | DT_LEFT | DT_VCENTER | DT_NOPREFIX);
+            theme::text(dc, u.small, state.subtitle(), &lay.subtitle, theme::MUTED, DT_SINGLELINE | DT_LEFT | DT_VCENTER | DT_NOPREFIX);
             if let Some(o) = origin {
-                let or = RECT { left: rc.left + s(50), top: rc.top + s(48), right: rc.right - s(12), bottom: rc.bottom - s(4) };
-                theme::text(dc, u.small, o, &or, theme::MUTED, DT_SINGLELINE | DT_LEFT | DT_VCENTER | DT_NOPREFIX);
+                theme::text(dc, u.origin_font, o, &lay.origin, theme::MUTED, DT_SINGLELINE | DT_LEFT | DT_VCENTER | DT_NOPREFIX);
             }
             let _ = EndPaint(h, &ps);
             return LRESULT(1);
@@ -257,8 +311,20 @@ fn update_vision_status() {
     }
 }
 
+/// Actualiza la tarjeta con un endpoint y un modelo dados (sin releer los
+/// controles, para que el seleccionado mande sobre el texto anterior).
+fn update_vision_for(u: &Ui, endpoint: &str, model: &str) {
+    let (state, _) = vision_state_for(endpoint, model);
+    set_text(u.card, state.title());
+    unsafe {
+        let _ = InvalidateRect(u.card, None, true);
+    }
+}
+
 fn show_section(idx: usize) {
     CURRENT.set(idx);
+    let focus = unsafe { GetFocus() };
+    let mut focus_hidden = false;
     SECTIONS.with_borrow(|secs| {
         for (i, controls) in secs.iter().enumerate() {
             let show = i == idx;
@@ -268,16 +334,34 @@ fn show_section(idx: usize) {
                 }
                 unsafe {
                     let _ = ShowWindow(*h, if show { SW_SHOW } else { SW_HIDE });
-                    let _ = EnableWindow(*h, show);
+                    // Solo ocultar: los ocultos no reciben Tab y no se
+                    // reactiva nada (p. ej. «Comprobar» en mitad de una
+                    // comprobación).
+                }
+                if !show && focus.0 == h.0 {
+                    focus_hidden = true;
                 }
             }
         }
     });
     if let Some(u) = ui() {
         unsafe {
+            if focus_hidden {
+                // El foco estaba en un control que se oculta: moverlo al
+                // primer control visible de la sección nueva.
+                let mut moved = false;
+                if let Some(first) = SECTIONS.with_borrow(|secs| secs[idx].iter().copied().find(|h| IsWindowVisible(*h).as_bool() && IsWindowEnabled(*h).as_bool())) {
+                    let _ = SetFocus(first);
+                    moved = true;
+                }
+                if !moved {
+                    let _ = SetFocus(u.nav[idx]);
+                }
+            }
             for h in u.nav {
                 let _ = InvalidateRect(h, None, true);
             }
+            clear_note(&u);
         }
     }
 }
@@ -296,6 +380,8 @@ fn open_impl(owner: HWND, force_dpi: Option<u32>, offscreen: bool) {
         }
         register_settings();
         register_card();
+        CHECKING.set(false);
+        CHECK_GEN.set(CHECK_GEN.get().wrapping_add(1));
         let dpi = force_dpi.unwrap_or_else(system_dpi);
         let s = |v| scale(v, dpi);
         let style = WS_CAPTION | WS_SYSMENU;
@@ -313,14 +399,42 @@ fn open_impl(owner: HWND, force_dpi: Option<u32>, offscreen: bool) {
         };
         apply_dark(hwnd);
         send(hwnd, WM_SETICON, ICON_SMALL as usize, icon(s(16)).0 as isize);
-        let font = make_font(13, GetDpiForWindow(hwnd), false);
+        let font = make_font(13, dpi, false);
         let small = make_font(12, dpi, false);
         let bold = make_font(13, dpi, true);
+        let title_font = make_font(15, dpi, true);
+        let origin_font = make_font(11, dpi, false);
+        let section_font = make_font(20, dpi, true);
         let child = |class: PCWSTR, text: &str, style: u32, ex: u32, id: usize, x: i32, y: i32, w: i32, h: i32| {
             let t = wide(text);
             let c = CreateWindowExW(WINDOW_EX_STYLE(ex), class, PCWSTR(t.as_ptr()), WS_CHILD | WS_VISIBLE | WINDOW_STYLE(style), s(x), s(y), s(w), s(h), hwnd, HMENU(id as *mut _), instance(), None).unwrap_or_default();
-            send(c, WM_SETFONT, font.0 as usize, 1);
+            set_font(c, font);
             c
+        };
+        // Título de sección (20 semibold) y ayuda (12, MUTED).
+        let section_title = |m: &mut Vec<HWND>, text: &str, y: i32| {
+            let h = child(w!("STATIC"), text, 0, 0, 0, 200, y, 400, 28);
+            set_font(h, section_font);
+            m.push(h);
+        };
+        let help = |m: &mut Vec<HWND>, text: &str, y: i32, w: i32| {
+            let h = child(w!("STATIC"), text, 0, 0, 0, 200, y, w, 20);
+            set_font(h, small);
+            HELP.with_borrow_mut(|v| v.push(h));
+            m.push(h);
+        };
+        let label = |m: &mut Vec<HWND>, text: &str, y: i32, w: i32| {
+            let h = child(w!("STATIC"), text, 0, 0, 0, 200, y, w, 20);
+            set_font(h, small);
+            m.push(h);
+        };
+        // EDIT sin borde dentro de un marco de 32 px (10 px de margen
+        // interior, centrado en vertical): el padre dibuja el marco.
+        let field = |m: &mut Vec<HWND>, text: &str, style: u32, ex: u32, x: i32, y: i32, w: i32| {
+            let h = child(w!("EDIT"), text, style, ex, 0, x + 10, y + 2, w - 20, 28);
+            FRAMES.with_borrow_mut(|v| v.push((h, RECT { left: s(x), top: s(y), right: s(x + w), bottom: s(y + 32) })));
+            m.push(h);
+            h
         };
         let cfg = Config::load();
         let tab = WS_TABSTOP.0;
@@ -333,68 +447,83 @@ fn open_impl(owner: HWND, force_dpi: Option<u32>, offscreen: bool) {
         let mut secs: [Vec<HWND>; 3] = [Vec::new(), Vec::new(), Vec::new()];
         // Sección Modelo.
         let m = &mut secs[SECTION_MODELO];
-        m.push(child(w!("STATIC"), "Modelo", 0, 0, 0, 200, 16, 400, 24));
-        m.push(child(w!("STATIC"), "Endpoint y modelo de tu servidor compatible con OpenAI.", 0, 0, 0, 200, 42, 500, 20));
-        m.push(child(w!("STATIC"), "Endpoint (termina en /v1)", 0, 0, 0, 200, 76, 500, 20));
-        let endpoint = child(w!("EDIT"), &cfg.endpoint, tab | ES_AUTOHSCROLL as u32, 0, 0, 200, 98, 500, 28);
-        m.push(endpoint);
-        m.push(child(w!("STATIC"), "API key (se guarda cifrada; vacía si no hace falta)", 0, 0, 0, 200, 134, 500, 20));
-        let key = child(w!("EDIT"), &cfg.api_key(), tab | ES_AUTOHSCROLL as u32 | ES_PASSWORD as u32, 0, 0, 200, 156, 500, 28);
-        m.push(key);
-        m.push(child(w!("STATIC"), "Modelo", 0, 0, 0, 200, 192, 500, 20));
-        let model = child(w!("COMBOBOX"), "", tab | WS_VSCROLL.0 | (CBS_DROPDOWN | CBS_AUTOHSCROLL) as u32, 0, 0, 200, 214, 300, 240);
+        section_title(m, "Modelo", 16);
+        help(m, "Endpoint y modelo de tu servidor compatible con OpenAI.", 46, 500);
+        label(m, "Endpoint (termina en /v1)", 76, 500);
+        let endpoint = field(m, &cfg.endpoint, tab | ES_AUTOHSCROLL as u32, 0, 200, 98, 500);
+        label(m, "API key (se guarda cifrada; vacía si no hace falta)", 142, 500);
+        let key = field(m, &cfg.api_key(), tab | ES_AUTOHSCROLL as u32 | ES_PASSWORD as u32, 0, 200, 164, 500);
+        label(m, "Modelo", 208, 500);
+        // «Actualizar lista»: ancho según su texto (mínimo 132); el
+        // desplegable ocupa el resto de la línea, a 32 px de alto.
+        let reload_w_logical = {
+            let dc = CreateCompatibleDC(None);
+            let measured = measure_text(dc, font, "Actualizar lista");
+            let _ = DeleteDC(dc);
+            (measured * 96 / dpi as i32 + 48).max(132)
+        };
+        let combo_w = 500 - 12 - reload_w_logical;
+        let model = child(w!("COMBOBOX"), "", tab | WS_VSCROLL.0 | (CBS_DROPDOWN | CBS_AUTOHSCROLL) as u32, 0, 0, 200, 230, combo_w, 32);
         m.push(model);
-        let _ = SetWindowTheme(model, w!("DarkMode_Explorer"), None);
+        if SetWindowTheme(model, w!("DarkMode_CFD"), None).is_err() {
+            let _ = SetWindowTheme(model, w!("DarkMode_Explorer"), None);
+        }
         set_text(model, &cfg.model);
-        let reload_b = child(w!("BUTTON"), "Actualizar lista", tab | BS_OWNERDRAW as u32, 0, ID_RELOAD, 512, 214, 92, 28);
+        let reload_b = child(w!("BUTTON"), "Actualizar lista", tab | BS_OWNERDRAW as u32, 0, ID_RELOAD, 200 + combo_w + 12, 230, reload_w_logical, 32);
         m.push(reload_b);
-        let check = child(w!("BUTTON"), "Comprobar", tab | BS_OWNERDRAW as u32, 0, ID_CHECK, 612, 214, 88, 28);
-        m.push(check);
-        // Tarjeta de visión: dibujo propio, con el botón «Comprobar» encima.
+        // Tarjeta de visión (500×84) con «Comprobar» dentro, a la derecha.
         let t = wide("");
-        let card = CreateWindowExW(WINDOW_EX_STYLE(0), CARD_CLASS, PCWSTR(t.as_ptr()), WS_CHILD | WS_VISIBLE, s(200), s(254), s(500), s(92), hwnd, None, instance(), None).unwrap_or_default();
+        let card = CreateWindowExW(WINDOW_EX_STYLE(0), CARD_CLASS, PCWSTR(t.as_ptr()), WS_CHILD | WS_VISIBLE, s(200), s(286), s(500), s(84), hwnd, None, instance(), None).unwrap_or_default();
         m.push(card);
-        let vision_on = child(w!("BUTTON"), "Enviar la imagen si el modelo la admite (si no, usar OCR)", tab | BS_OWNERDRAW as u32, 0, ID_VISION_ON, 200, 358, 500, 28);
-        m.push(vision_on);
+        let card_lay = card_layout(&RECT { left: s(200), top: s(286), right: s(700), bottom: s(286) + s(84) }, dpi);
+        let check = child(w!("BUTTON"), "Comprobar", tab | BS_OWNERDRAW as u32, 0, ID_CHECK, (card_lay.check.left - s(200)) * 96 / dpi as i32, (card_lay.check.top - s(286)) * 96 / dpi as i32, 104, 32);
+        m.push(check);
         // Sección Captura.
         let c = &mut secs[SECTION_CAPTURA];
-        c.push(child(w!("STATIC"), "Captura", 0, 0, 0, 200, 16, 400, 24));
-        c.push(child(w!("STATIC"), "Atajo para seleccionar una zona de la pantalla.", 0, 0, 0, 200, 42, 500, 20));
-        c.push(child(w!("STATIC"), "Atajo de teclado", 0, 0, 0, 200, 76, 500, 20));
-        let hot = child(w!("EDIT"), &cfg.hotkey, tab | ES_AUTOHSCROLL as u32, 0, 0, 200, 98, 500, 28);
-        c.push(hot);
-        c.push(child(w!("STATIC"), "Ejemplo: Ctrl+Shift+Space. Deja el campo vacío para no usar atajo.", 0, 0, 0, 200, 136, 500, 20));
+        section_title(c, "Captura", 16);
+        help(c, "Atajo para seleccionar una zona de la pantalla.", 46, 500);
+        label(c, "Atajo de teclado", 76, 500);
+        let hot = field(c, &cfg.hotkey, tab | ES_AUTOHSCROLL as u32, 0, 200, 98, 500);
+        help(c, "Ejemplo: Ctrl+Shift+Space. Deja el campo vacío para no usar atajo.", 142, 500);
+        let vision_on = child(w!("BUTTON"), "Enviar la imagen si el modelo la admite", tab | BS_OWNERDRAW as u32, 0, ID_VISION_ON, 200, 172, 500, 32);
+        c.push(vision_on);
+        help(c, "Si no la admite, se leerá el texto con OCR.", 212, 500);
         // Sección Búsqueda web.
         let b = &mut secs[SECTION_BUSQUEDA];
-        b.push(child(w!("STATIC"), "Búsqueda web", 0, 0, 0, 200, 16, 400, 24));
-        b.push(child(w!("STATIC"), "Permite al modelo buscar en la web con la herramienta buscar_web.", 0, 0, 0, 200, 42, 500, 20));
-        let web_on = child(w!("BUTTON"), "Búsqueda web (Tavily, Firecrawl o Camofox)", tab | BS_OWNERDRAW as u32, 0, ID_WEB_ON, 200, 76, 500, 28);
+        section_title(b, "Búsqueda web", 16);
+        help(b, "Permite que el modelo consulte internet cuando lo necesite. Solo se envía la consulta, nunca la captura.", 46, 500);
+        let web_on = child(w!("BUTTON"), "Búsqueda web (Tavily, Firecrawl o Camofox)", tab | BS_OWNERDRAW as u32, 0, ID_WEB_ON, 200, 76, 500, 32);
         b.push(web_on);
-        b.push(child(w!("STATIC"), "Clave de Tavily (se guarda cifrada; vacía si no se usa)", 0, 0, 0, 200, 120, 500, 20));
-        let tavily_key = child(w!("EDIT"), &cfg.tavily_key(), tab | ES_AUTOHSCROLL as u32 | ES_PASSWORD as u32, 0, 0, 200, 142, 500, 28);
-        b.push(tavily_key);
-        b.push(child(w!("STATIC"), "URL de Firecrawl", 0, 0, 0, 200, 180, 240, 20));
-        b.push(child(w!("STATIC"), "Clave de Firecrawl", 0, 0, 0, 452, 180, 248, 20));
-        let firecrawl_url = child(w!("EDIT"), &cfg.firecrawl_url, tab | ES_AUTOHSCROLL as u32, 0, 0, 200, 202, 240, 28);
-        b.push(firecrawl_url);
-        let firecrawl_key = child(w!("EDIT"), &cfg.firecrawl_key(), tab | ES_AUTOHSCROLL as u32 | ES_PASSWORD as u32, 0, 0, 452, 202, 248, 28);
-        b.push(firecrawl_key);
-        b.push(child(w!("STATIC"), "URL de Camofox", 0, 0, 0, 200, 240, 240, 20));
-        b.push(child(w!("STATIC"), "Clave de Camofox", 0, 0, 0, 452, 240, 248, 20));
-        let camofox_url = child(w!("EDIT"), &cfg.camofox_url, tab | ES_AUTOHSCROLL as u32, 0, 0, 200, 262, 240, 28);
-        b.push(camofox_url);
-        let camofox_key = child(w!("EDIT"), &cfg.camofox_key(), tab | ES_AUTOHSCROLL as u32 | ES_PASSWORD as u32, 0, 0, 452, 262, 248, 28);
-        b.push(camofox_key);
-        let note = child(w!("STATIC"), "", 0, 0, 0, 200, 420, 500, 40);
-        let save_b = child(w!("BUTTON"), "Guardar", tab | (BS_OWNERDRAW as u32) | (BS_DEFPUSHBUTTON as u32), 0, IDOK.0 as usize, 522, 492, 84, 30);
-        let cancel_b = child(w!("BUTTON"), "Cancelar", tab | BS_OWNERDRAW as u32, 0, IDCANCEL.0 as usize, 612, 492, 88, 30);
-        for h in [endpoint, key, hot, tavily_key, firecrawl_url, firecrawl_key, camofox_url, camofox_key] {
-            let _ = SetWindowSubclass(h, Some(field_proc), 1, 0);
+        help(b, "Se prueban en este orden: Tavily, Firecrawl y Camofox.", 120, 500);
+        label(b, "Tavily", 146, 500);
+        let tavily_key = field(b, &cfg.tavily_key(), tab | ES_AUTOHSCROLL as u32 | ES_PASSWORD as u32, 0, 200, 168, 500);
+        label(b, "Firecrawl", 212, 500);
+        let firecrawl_url = field(b, &cfg.firecrawl_url, tab | ES_AUTOHSCROLL as u32, 0, 200, 234, 240);
+        // El segundo campo de la fila va a x=452 (misma anchura 248 que antes).
+        let firecrawl_key = {
+            let h = child(w!("EDIT"), &cfg.firecrawl_key(), tab | ES_AUTOHSCROLL as u32 | ES_PASSWORD as u32, 0, 0, 452 + 10, 234 + 2, 248 - 20, 28);
+            FRAMES.with_borrow_mut(|v| v.push((h, RECT { left: s(452), top: s(234), right: s(452 + 248), bottom: s(234 + 32) })));
+            b.push(h);
+            h
+        };
+        label(b, "Camofox", 278, 500);
+        let camofox_url = field(b, &cfg.camofox_url, tab | ES_AUTOHSCROLL as u32, 0, 200, 294, 240);
+        let camofox_key = {
+            let h = child(w!("EDIT"), &cfg.camofox_key(), tab | ES_AUTOHSCROLL as u32 | ES_PASSWORD as u32, 0, 0, 452 + 10, 294 + 2, 248 - 20, 28);
+            FRAMES.with_borrow_mut(|v| v.push((h, RECT { left: s(452), top: s(294), right: s(452 + 248), bottom: s(294 + 32) })));
+            b.push(h);
+            h
+        };
+        let note = child(w!("STATIC"), "", 0, 0, 0, 200, 430, 500, 40);
+        let save_b = child(w!("BUTTON"), "Guardar", tab | (BS_OWNERDRAW as u32) | (BS_DEFPUSHBUTTON as u32), 0, IDOK.0 as usize, 522, 492, 84, 32);
+        let cancel_b = child(w!("BUTTON"), "Cancelar", tab | BS_OWNERDRAW as u32, 0, IDCANCEL.0 as usize, 612, 492, 88, 32);
+        for h in [nav[0], nav[1], nav[2], reload_b, check, vision_on, web_on, save_b, cancel_b] {
+            let _ = SetWindowSubclass(h, Some(button_proc), 1, 0);
         }
         UI.set(Some(Ui {
-            hwnd, owner, endpoint, key, model, hotkey: hot, vision_on, check, web_on,
+            hwnd, owner, endpoint, key, model, hotkey: hot, vision_on, check, reload_b, save_b, cancel_b, web_on,
             tavily_key, firecrawl_url, firecrawl_key, camofox_url, camofox_key, note, card,
-            font, small, bold, nav, vision_state: cfg.use_vision, web_state: cfg.web_search,
+            dpi, font, small, bold, title_font, origin_font, section_font, nav, vision_state: cfg.use_vision, web_state: cfg.web_search,
         }));
         SECTIONS.set(secs);
         CURRENT.set(SECTION_MODELO);
@@ -407,11 +536,40 @@ fn open_impl(owner: HWND, force_dpi: Option<u32>, offscreen: bool) {
         if !offscreen {
             reload(false);
         }
-        let _ = (save_b, cancel_b);
     }
 }
 
-fn read(u: &Ui) -> Result<Config, (&'static str, usize)> {
+/// Subclase de botones owner-draw: el hover llega con WM_MOUSEMOVE
+/// (ODS_HOTLIGHT no se entrega a BS_OWNERDRAW).
+extern "system" fn button_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, u_id: usize, _: usize) -> LRESULT {
+    unsafe {
+        match msg {
+            WM_MOUSEMOVE => {
+                let mut tm = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE | TME_HOVER, hwndTrack: h, ..Default::default() };
+                let _ = TrackMouseEvent(&mut tm);
+                HOVER.with_borrow_mut(|m| m.insert(h.0 as isize, true));
+                let _ = InvalidateRect(h, None, true);
+                DefSubclassProc(h, msg, wp, lp)
+            }
+            WM_MOUSELEAVE => {
+                HOVER.with_borrow_mut(|m| m.insert(h.0 as isize, false));
+                let _ = InvalidateRect(h, None, true);
+                DefSubclassProc(h, msg, wp, lp)
+            }
+            WM_NCDESTROY => {
+                let _ = RemoveWindowSubclass(h, Some(button_proc), u_id);
+                DefSubclassProc(h, msg, wp, lp)
+            }
+            _ => DefSubclassProc(h, msg, wp, lp),
+        }
+    }
+}
+
+fn is_hot(h: HWND) -> bool {
+    HOVER.with_borrow(|m| m.get(&(h.0 as isize)).copied().unwrap_or(false))
+}
+
+fn read(u: &Ui) -> Result<Config, (&'static str, usize, HWND)> {
     let mut c = Config::load();
     c.endpoint = window_text(u.endpoint).trim().into();
     c.model = window_text(u.model).trim().into();
@@ -421,13 +579,13 @@ fn read(u: &Ui) -> Result<Config, (&'static str, usize)> {
     c.firecrawl_url = window_text(u.firecrawl_url).trim().into();
     c.camofox_url = window_text(u.camofox_url).trim().into();
     if !c.set_api_key(window_text(u.key).trim()) {
-        return Err(("Windows no ha podido cifrar la API key; no se ha guardado nada.", SECTION_MODELO));
+        return Err(("Windows no ha podido cifrar la API key; no se ha guardado nada.", SECTION_MODELO, u.key));
     }
     if !c.set_tavily_key(window_text(u.tavily_key).trim())
         || !c.set_firecrawl_key(window_text(u.firecrawl_key).trim())
         || !c.set_camofox_key(window_text(u.camofox_key).trim())
     {
-        return Err(("Windows no ha podido cifrar una clave de búsqueda; no se ha guardado nada.", SECTION_BUSQUEDA));
+        return Err(("Windows no ha podido cifrar una clave de búsqueda; no se ha guardado nada.", SECTION_BUSQUEDA, u.tavily_key));
     }
     Ok(c)
 }
@@ -435,24 +593,36 @@ fn read(u: &Ui) -> Result<Config, (&'static str, usize)> {
 fn save(u: Ui) {
     let cfg = match read(&u) {
         Ok(c) => c,
-        Err((msg, sec)) => {
-            set_text(u.note, msg);
+        Err((msg, sec, field)) => {
             show_section(sec);
+            set_note(&u, msg, true);
+            unsafe {
+                let _ = SetFocus(field);
+            }
             return;
         }
     };
     if cfg.web_search && !cfg.any_search_provider() {
-        set_text(u.note, "La búsqueda web está activada pero no hay ningún proveedor configurado: pon una clave de Tavily, una clave o URL propia de Firecrawl, o una URL de Camofox.");
         show_section(SECTION_BUSQUEDA);
+        set_note(&u, "La búsqueda web está activada pero no hay ningún proveedor configurado: pon una clave de Tavily, una clave o URL propia de Firecrawl, o una URL de Camofox.", true);
+        unsafe {
+            let _ = SetFocus(u.tavily_key);
+        }
         return;
     }
     if !cfg.hotkey.is_empty() && hotkey::parse(&cfg.hotkey).is_none() {
-        set_text(u.note, "Atajo no válido. Ejemplo: Ctrl+Shift+Space");
         show_section(SECTION_CAPTURA);
+        set_note(&u, "Atajo no válido. Ejemplo: Ctrl+Shift+Space", true);
+        unsafe {
+            let _ = SetFocus(u.hotkey);
+        }
         return;
     }
     if let Err(e) = cfg.save() {
-        set_text(u.note, &format!("No se ha podido guardar: {e}"));
+        set_note(&u, &format!("No se ha podido guardar: {e}"), true);
+        unsafe {
+            let _ = SetFocus(u.endpoint);
+        }
         return;
     }
     unsafe {
@@ -465,7 +635,7 @@ fn reload(announce: bool) {
     let Some(u) = ui() else { return };
     let Ok(cfg) = read(&u) else { return };
     if announce {
-        set_text(u.note, "Consultando modelos…");
+        set_note(&u, "Consultando modelos…", false);
     }
     let target = u.hwnd.0 as isize;
     std::thread::spawn(move || unsafe {
@@ -494,6 +664,7 @@ struct VisionProbe {
     endpoint: String,
     model: String,
     outcome: llm::VisionCheck,
+    gen: u32,
 }
 
 fn start_vision_check(u: Ui) {
@@ -504,10 +675,12 @@ fn start_vision_check(u: Ui) {
     }
     let Ok(cfg) = read(&u) else { return };
     if cfg.model.trim().is_empty() || cfg.endpoint.trim().is_empty() {
-        set_text(u.note, "Escribe el endpoint y el modelo antes de comprobar la visión.");
+        set_note(&u, "Escribe el endpoint y el modelo antes de comprobar la visión.", true);
         return;
     }
     CHECKING.set(true);
+    let gen = CHECK_GEN.get().wrapping_add(1);
+    CHECK_GEN.set(gen);
     update_vision_status();
     unsafe {
         let _ = EnableWindow(u.check, false);
@@ -515,7 +688,7 @@ fn start_vision_check(u: Ui) {
     let target = u.hwnd.0 as isize;
     let (endpoint, model) = (cfg.endpoint.clone(), cfg.model.clone());
     std::thread::spawn(move || unsafe {
-        let probe = VisionProbe { endpoint, model, outcome: llm::probe_vision(&cfg) };
+        let probe = VisionProbe { endpoint, model, outcome: llm::probe_vision(&cfg), gen };
         let p = Box::into_raw(Box::new(probe));
         if PostMessageW(HWND(target as *mut _), WM_APP_VISION, WPARAM(0), LPARAM(p as isize)).is_err() {
             drop(Box::from_raw(p));
@@ -525,7 +698,7 @@ fn start_vision_check(u: Ui) {
 
 fn draw_toggle(d: &DRAWITEMSTRUCT, on: bool) {
     unsafe {
-        let dpi = GetDpiForWindow(d.hwndItem);
+        let dpi = if let Some(u) = ui() { u.dpi } else { GetDpiForWindow(d.hwndItem) };
         let s = |v| scale(v, dpi);
         theme::fill_rect_color(d.hDC, &d.rcItem, theme::BG);
         let tw = s(42);
@@ -547,7 +720,7 @@ fn draw_toggle(d: &DRAWITEMSTRUCT, on: bool) {
 
 fn draw_button(d: &DRAWITEMSTRUCT) {
     unsafe {
-        let dpi = GetDpiForWindow(d.hwndItem);
+        let dpi = if let Some(u) = ui() { u.dpi } else { GetDpiForWindow(d.hwndItem) };
         let s = |v| scale(v, dpi);
         let id = d.CtlID as usize;
         if id == ID_VISION_ON || id == ID_WEB_ON {
@@ -556,7 +729,7 @@ fn draw_button(d: &DRAWITEMSTRUCT) {
             return;
         }
         let primary = id == IDOK.0 as usize;
-        let active = theme::item_active(d);
+        let active = theme::item_active(d) || is_hot(d.hwndItem);
         let disabled = theme::item_disabled(d);
         let (back, border) = if primary {
             (
@@ -564,7 +737,7 @@ fn draw_button(d: &DRAWITEMSTRUCT) {
                     theme::DISABLED
                 } else if d.itemState.0 & ODS_SELECTED.0 != 0 {
                     theme::ACCENT_PRESSED
-                } else if d.itemState.0 & ODS_HOTLIGHT.0 != 0 {
+                } else if active {
                     theme::ACCENT_HOVER
                 } else {
                     theme::ACCENT
@@ -572,18 +745,23 @@ fn draw_button(d: &DRAWITEMSTRUCT) {
                 theme::ACCENT,
             )
         } else if (ID_NAV_MODELO..=ID_NAV_BUSQUEDA).contains(&id) {
+            // Fondo fundido con el panel; activo u hover, SELECTED.
             (if CURRENT.get() == id - ID_NAV_MODELO || active { theme::SELECTED } else { theme::PANEL }, theme::PANEL)
         } else if active {
             (theme::SELECTED, theme::BORDER)
         } else {
             (theme::PANEL, theme::BORDER)
         };
-        theme::round_rect_bordered(d.hDC, &d.rcItem, back, border, s(8));
+        theme::round_rect_bordered(d.hDC, &d.rcItem, back, border, s(6));
+        if (ID_NAV_MODELO..=ID_NAV_BUSQUEDA).contains(&id) && CURRENT.get() == id - ID_NAV_MODELO {
+            let bar = RECT { left: d.rcItem.left, top: d.rcItem.top, right: d.rcItem.left + s(3), bottom: d.rcItem.bottom };
+            theme::fill_rect_color(d.hDC, &bar, theme::ACCENT);
+        }
         let ifont = theme::icon_font(dpi);
         let glyph = match id {
             x if x == ID_NAV_MODELO => '\u{e774}',
             x if x == ID_NAV_CAPTURA => '\u{e722}',
-            x if x == ID_NAV_BUSQUEDA => '\u{e72e}',
+            x if x == ID_NAV_BUSQUEDA => '\u{e721}',
             x if x == ID_RELOAD => '\u{e72c}',
             x if x == ID_CHECK => '\u{e8b4}',
             _ => '\u{e700}',
@@ -595,9 +773,9 @@ fn draw_button(d: &DRAWITEMSTRUCT) {
             let font = if let Some(u) = ui() { u.font } else { HFONT::default() };
             theme::text(d.hDC, font, &window_text(d.hwndItem), &tr, if disabled { theme::DISABLED } else { theme::FG }, DT_SINGLELINE | DT_LEFT | DT_VCENTER | DT_NOPREFIX);
         } else if id == ID_RELOAD || id == ID_CHECK {
-            let icon_r = RECT { left: d.rcItem.left + s(8), top: d.rcItem.top, right: d.rcItem.left + s(24), bottom: d.rcItem.bottom };
+            let icon_r = RECT { left: d.rcItem.left + s(8), top: d.rcItem.top, right: d.rcItem.left + s(28), bottom: d.rcItem.bottom };
             theme::glyph(d.hDC, ifont, glyph, &icon_r, if disabled { theme::DISABLED } else { theme::FG });
-            let tr = RECT { left: d.rcItem.left + s(24), top: d.rcItem.top, right: d.rcItem.right - s(8), bottom: d.rcItem.bottom };
+            let tr = RECT { left: d.rcItem.left + s(36), top: d.rcItem.top, right: d.rcItem.right - s(8), bottom: d.rcItem.bottom };
             let font = if let Some(u) = ui() { u.small } else { HFONT::default() };
             theme::text(d.hDC, font, &window_text(d.hwndItem), &tr, if disabled { theme::DISABLED } else { theme::FG }, DT_SINGLELINE | DT_LEFT | DT_VCENTER | DT_NOPREFIX);
         } else {
@@ -636,10 +814,10 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                             }
                         });
                         llm::cache_declared_vision(&endpoint, &Config::load().vision_checked, &list);
-                        set_text(u.note, &format!("Conectado: {} modelos disponibles.", list.len()));
+                        set_note(&u, &format!("Conectado: {} modelos disponibles.", list.len()), false);
                         update_vision_status();
                     }
-                    Err(e) => set_text(u.note, &format!("No se ha podido leer la lista de modelos: {e}")),
+                    Err(e) => set_note(&u, &format!("No se ha podido leer la lista de modelos: {e}"), true),
                 }
                 return LRESULT(0);
             }
@@ -648,13 +826,17 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 let Some(u) = ui() else { return LRESULT(0) };
                 CHECKING.set(false);
                 let _ = EnableWindow(u.check, true);
+                // Resultado de una ventana anterior: se descarta.
+                if probe.gen != CHECK_GEN.get() {
+                    return LRESULT(0);
+                }
                 if window_text(u.endpoint).trim() != probe.endpoint || window_text(u.model).trim() != probe.model {
                     update_vision_status();
                     return LRESULT(0);
                 }
                 match probe.outcome {
                     llm::VisionCheck::Error(e) => {
-                        set_text(u.note, &e);
+                        set_note(&u, &e, true);
                         update_vision_status();
                     }
                     llm::VisionCheck::Yes | llm::VisionCheck::No => {
@@ -664,7 +846,7 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                         if disk.save().is_ok() {
                             llm::vision_set(&format!("{}|{}", probe.endpoint, probe.model), yes);
                         } else {
-                            set_text(u.note, "La comprobación no se ha podido guardar; el estado queda sin confirmar.");
+                            set_note(&u, "La comprobación no se ha podido guardar; el estado queda sin confirmar.", true);
                         }
                         update_vision_status();
                     }
@@ -683,10 +865,18 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 return LRESULT(GetStockObject(DC_BRUSH).0 as isize);
             }
             WM_CTLCOLORSTATIC => {
-                // Fondo oscuro igual que el del padre: con COLOR_WINDOW las
-                // etiquetas salían con fondo claro sobre el tema oscuro.
                 let dc = HDC(wp.0 as *mut _);
-                SetTextColor(dc, theme::FG);
+                let is_help = HELP.with_borrow(|v| v.iter().any(|h| h.0 == lp.0 as *mut _));
+                let is_note = ui().map(|u| u.note.0 == lp.0 as *mut _).unwrap_or(false);
+                // Error: rojo suave; información: gris; ayuda: MUTED.
+                let color = if is_note && NOTE_ERROR.get() {
+                    theme::SOFT_RED
+                } else if is_help || is_note {
+                    theme::MUTED
+                } else {
+                    theme::FG
+                };
+                SetTextColor(dc, color);
                 SetBkColor(dc, theme::BG);
                 SetDCBrushColor(dc, theme::BG);
                 return LRESULT(GetStockObject(DC_BRUSH).0 as isize);
@@ -711,9 +901,19 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 let dc = BeginPaint(hwnd, &mut ps);
                 let mut r = RECT::default();
                 let _ = GetClientRect(hwnd, &mut r);
-                let dpi = GetDpiForWindow(hwnd);
-                let sidebar = RECT { left: 0, top: 0, right: scale(180, dpi), bottom: r.bottom };
+                let dpi = if let Some(u) = ui() { u.dpi } else { GetDpiForWindow(hwnd) };
+                let s = |v| scale(v, dpi);
+                // Barra lateral: fondo PANEL y marcos de los EDIT visibles.
+                let sidebar = RECT { left: 0, top: 0, right: s(180), bottom: r.bottom };
                 theme::fill_rect_color(dc, &sidebar, theme::PANEL);
+                let focus = GetFocus();
+                FRAMES.with_borrow(|frames| {
+                    for (h, frame) in frames {
+                        if IsWindowVisible(*h).as_bool() {
+                            theme::round_rect_bordered(dc, frame, theme::FIELD, if focus.0 == h.0 { theme::ACCENT } else { theme::BORDER }, s(6));
+                        }
+                    }
+                });
                 let _ = EndPaint(hwnd, &ps);
                 return LRESULT(0);
             }
@@ -733,7 +933,12 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             WM_COMMAND => {
                 let Some(u) = ui() else { return LRESULT(0) };
                 let (notify, id) = ((wp.0 >> 16) as u32, wp.0 & 0xffff);
-                if notify == BN_CLICKED {
+                // Foco en un EDIT: repintar los marcos (borde de acento).
+                if notify == EN_SETFOCUS || notify == EN_KILLFOCUS {
+                    let _ = InvalidateRect(hwnd, None, false);
+                    return LRESULT(0);
+                }
+                if notify == BN_CLICKED || notify == BN_DOUBLECLICKED {
                     match id {
                         x if x == ID_RELOAD => reload(true),
                         x if x == ID_CHECK => start_vision_check(u),
@@ -763,26 +968,32 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                         _ => {}
                     }
                 } else if notify == CBN_SELCHANGE && lp.0 == u.model.0 as isize {
+                    // El modelo seleccionado manda, no el texto anterior.
                     let model = selected_model_text(u.model);
-                    let _ = model;
-                    update_vision_status();
+                    let endpoint = window_text(u.endpoint);
+                    update_vision_for(&u, &endpoint, &model);
+                    clear_note(&u);
                 } else if (notify == CBN_EDITCHANGE && lp.0 == u.model.0 as isize)
                     || (notify == EN_CHANGE && lp.0 == u.endpoint.0 as isize)
                 {
                     update_vision_status();
+                    clear_note(&u);
                 }
                 return LRESULT(0);
             }
             WM_DESTROY => {
+                CHECKING.set(false);
                 if let Some(u) = ui() {
-                    for h in [u.endpoint, u.key, u.hotkey, u.tavily_key, u.firecrawl_url, u.firecrawl_key, u.camofox_url, u.camofox_key] {
-                        let _ = RemoveWindowSubclass(h, Some(field_proc), 1);
+                    for h in [u.nav[0], u.nav[1], u.nav[2], u.reload_b, u.check, u.vision_on, u.web_on, u.save_b, u.cancel_b] {
+                        let _ = RemoveWindowSubclass(h, Some(button_proc), 1);
                     }
-                    for f in [u.font, u.small, u.bold] {
+                    for f in [u.font, u.small, u.bold, u.title_font, u.origin_font, u.section_font] {
                         let _ = DeleteObject(f);
                     }
                     UI.set(None);
                 }
+                FRAMES.with_borrow_mut(|v| v.clear());
+                HELP.with_borrow_mut(|v| v.clear());
                 return LRESULT(0);
             }
             _ => {}
@@ -794,16 +1005,39 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    /// Cerrojo común: los tests que fijan `LOCALCOMPANION_DATA` no corren a la
+    /// vez entre sí. Todas las rutas son temporales (nunca la carpeta real).
+    static DATA_LOCK: Mutex<()> = Mutex::new(());
+
+    fn unique_data_dir() -> std::path::PathBuf {
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        std::env::temp_dir().join(format!(
+            "localcompanion-ui-test-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        ))
+    }
 
     fn write_fictional_config(vision: Option<bool>) {
-        let dir = std::env::temp_dir().join("localcompanion-ui-test");
+        let dir = unique_data_dir();
         let _ = std::fs::create_dir_all(&dir);
         std::env::set_var("LOCALCOMPANION_DATA", &dir);
         let mut cfg = Config {
             endpoint: "http://127.0.0.1:9931/v1".into(),
             model: "modelo-ficticio".into(),
+            hotkey: "Ctrl+Shift+Space".into(),
+            use_vision: true,
+            web_search: true,
+            firecrawl_url: "https://api.firecrawl.dev".into(),
+            camofox_url: "http://127.0.0.1:4444".into(),
             ..Default::default()
         };
+        let _ = cfg.set_api_key("clave-ficticia");
+        let _ = cfg.set_tavily_key("tv-ficticia");
+        let _ = cfg.set_firecrawl_key("fc-ficticia");
+        let _ = cfg.set_camofox_key("cx-ficticia");
         cfg.vision_checked.clear();
         if let Some(v) = vision {
             cfg.vision_checked.insert("http://127.0.0.1:9931/v1|modelo-ficticio".into(), v);
@@ -833,6 +1067,9 @@ mod tests {
             let mut bits = Vec::new();
             for _ in 0..3 {
                 let _ = InvalidateRect(hwnd, None, true);
+                // Forzar la repintura ahora: sin esto, PrintWindow puede
+                // fotografiar el fotograma anterior tras cambiar de sección.
+                let _ = UpdateWindow(hwnd);
                 let ok = windows::Win32::Storage::Xps::PrintWindow(
                     hwnd,
                     dc,
@@ -866,6 +1103,7 @@ mod tests {
     #[ignore = "genera PNG de las capturas de interfaz en target/ui"]
     #[test]
     fn settings_screenshots() {
+        let _guard = DATA_LOCK.lock().unwrap();
         let dir = std::path::Path::new("target/ui");
         for (name, dpi) in [("96", 96), ("144", 144)] {
             write_fictional_config(None);
@@ -896,7 +1134,109 @@ mod tests {
     }
 
     #[test]
+    fn vision_state_for_usa_el_modelo_dado_no_el_anterior() {
+        let _guard = DATA_LOCK.lock().unwrap();
+        write_fictional_config(None);
+        DECLARED.with_borrow_mut(|d| {
+            d.insert("http://127.0.0.1:9931/v1|vis".into(), Some(true));
+            d.insert("http://127.0.0.1:9931/v1|decl".into(), Some(false));
+        });
+        // Con el código antiguo `vision_state` releía el control (el modelo
+        // anterior); aquí cada modelo da su propio estado.
+        assert_eq!(vision_state_for("http://127.0.0.1:9931/v1", "vis").0, VisionUi::Yes);
+        assert_eq!(vision_state_for("http://127.0.0.1:9931/v1", "decl").0, VisionUi::No);
+        assert_eq!(vision_state_for("http://127.0.0.1:9931/v1", "desconocido").0, VisionUi::Unknown);
+    }
+
+    #[test]
+    fn geometria_tarjeta_vision_sin_solapes() {
+        for dpi in [96u32, 120, 144, 192] {
+            let s = |v| scale(v, dpi);
+            let rc = RECT { left: 0, top: 0, right: s(500), bottom: s(84) };
+            let lay = card_layout(&rc, dpi);
+            assert_eq!(lay.icon.bottom - lay.icon.top, s(32), "icono de 32 px");
+            assert_eq!((lay.icon.top + lay.icon.bottom) / 2, (rc.top + rc.bottom) / 2, "icono centrado en vertical");
+            assert_eq!(lay.title.top, rc.top + s(14), "título en y=14");
+            assert_eq!(lay.subtitle.top, rc.top + s(38), "subtítulo en y=38");
+            assert_eq!(lay.origin.top, rc.top + s(58), "origen en y=58");
+            assert!(lay.check.left >= rc.left && lay.check.right <= rc.right, "Comprobar dentro de la tarjeta");
+            assert_eq!(lay.check.right - lay.check.left, s(104), "Comprobar de 104");
+            assert_eq!(lay.check.bottom - lay.check.top, s(32), "Comprobar de 32");
+            assert_eq!((lay.check.top + lay.check.bottom) / 2, (rc.top + rc.bottom) / 2, "Comprobar centrado");
+            let dc = unsafe { CreateCompatibleDC(None) };
+            let title_f = make_font(15, dpi, true);
+            let small_f = make_font(12, dpi, false);
+            let origin_f = make_font(11, dpi, false);
+            let texts = [
+                (lay.title, "Tiene visión", title_f),
+                (lay.subtitle, "Se enviará la imagen de la captura.", small_f),
+                (lay.origin, "Declarado por el servidor", origin_f),
+            ];
+            for (r, text, f) in texts {
+                let w = measure_text(dc, f, text);
+                assert!(w <= r.right - r.left, "dpi {dpi}: «{text}» {w} > rect {}", r.right - r.left);
+            }
+            let rects = [lay.icon, lay.title, lay.subtitle, lay.origin, lay.check];
+            for (i, a) in rects.iter().enumerate() {
+                for b in &rects[i + 1..] {
+                    let overlap = a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
+                    assert!(!overlap, "dpi {dpi}: rects solapados {a:?} y {b:?}");
+                }
+            }
+            unsafe {
+                let _ = DeleteObject(title_f);
+                let _ = DeleteObject(small_f);
+                let _ = DeleteObject(origin_f);
+                let _ = DeleteDC(dc);
+            }
+        }
+    }
+
+    /// Bomba de mensajes igual que la de `main.rs`: `IsDialogMessageW`
+    /// decide si el mensaje es de diálogo.
+    fn pump_dialog(hwnd: HWND) {
+        unsafe {
+            let mut m = MSG::default();
+            while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
+                if !IsDialogMessageW(hwnd, &m).as_bool() {
+                    let _ = TranslateMessage(&m);
+                    DispatchMessageW(&m);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dialog_intro_guarda_y_esc_cancela_por_isdialogmessage() {
+        let _guard = DATA_LOCK.lock().unwrap();
+        // Intro con el foco en un EDIT: guarda y destruye.
+        write_fictional_config(None);
+        open_impl(HWND::default(), Some(96), true);
+        let hwnd = window();
+        assert!(!hwnd.0.is_null());
+        let u = ui().unwrap();
+        unsafe {
+            let _ = SetFocus(u.endpoint);
+            let _ = PostMessageW(u.endpoint, WM_KEYDOWN, WPARAM(VK_RETURN.0 as usize), LPARAM(0));
+        }
+        pump_dialog(hwnd);
+        assert!(!unsafe { IsWindow(hwnd) }.as_bool(), "Intro debe guardar y cerrar Ajustes");
+        // Esc con el foco en un EDIT: cancela y destruye.
+        write_fictional_config(None);
+        open_impl(HWND::default(), Some(96), true);
+        let hwnd = window();
+        let u = ui().unwrap();
+        unsafe {
+            let _ = SetFocus(u.endpoint);
+            let _ = PostMessageW(u.endpoint, WM_KEYDOWN, WPARAM(VK_ESCAPE.0 as usize), LPARAM(0));
+        }
+        pump_dialog(hwnd);
+        assert!(!unsafe { IsWindow(hwnd) }.as_bool(), "Esc debe cancelar y cerrar Ajustes");
+    }
+
+    #[test]
     fn ajustes_abrir_cerrar_sin_fugas_de_recursos() {
+        let _guard = DATA_LOCK.lock().unwrap();
         write_fictional_config(None);
         for _ in 0..2 {
             open_impl(HWND::default(), None, true);
@@ -924,3 +1264,4 @@ mod tests {
         assert!(u1 <= u0 + 2, "USER: {u0} -> {u1}");
     }
 }
+

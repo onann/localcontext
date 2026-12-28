@@ -379,13 +379,19 @@ fn search_tool() -> Value {
     }})
 }
 
-fn last_user_text(conv: &Conversation) -> &str {
-    conv.messages.iter().rev().find(|m| m.role == "user").map(|m| m.text.as_str()).unwrap_or("")
+fn last_user(conv: &Conversation) -> (&str, bool) {
+    conv.messages
+        .iter()
+        .rev()
+        .find(|m| m.role == "user")
+        .map(|m| (m.text.as_str(), m.auto))
+        .unwrap_or(("", false))
 }
 
 #[cfg(test)]
 fn build_messages(cfg: &Config, conv: &Conversation, image: Option<&str>) -> Vec<Value> {
-    build_messages_for(cfg, conv, image, harness::classify(last_user_text(conv)), &harness::today_local(), search_active(cfg))
+    let (text, auto) = last_user(conv);
+    build_messages_for(cfg, conv, image, harness::classify(text, auto), &harness::today_local(), search_active(cfg))
 }
 
 /// Sin tocar cfg.system_prompt: las instrucciones de modo y de negrita
@@ -552,7 +558,8 @@ pub(crate) fn answer_mode_search<'a>(
     // El modo se decide una vez, a partir del último mensaje del usuario
     // (o el forzado por el botón «Traducir»); la fecha también es la de
     // este turno, no de cada reintento de visión.
-    let mode = forced.unwrap_or_else(|| harness::classify(last_user_text(&conv)));
+    let (text, auto) = last_user(&conv);
+    let mode = forced.unwrap_or_else(|| harness::classify(text, auto));
     let spec = harness::spec(mode);
     let today = harness::today_local();
     let trace_started = Instant::now();

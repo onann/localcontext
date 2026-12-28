@@ -15,14 +15,11 @@ pub fn user_language() -> &'static str {
         if GetUserDefaultLocaleName(&mut buf) > 0 {
             let name: String = buf.iter().take_while(|&&c| c != 0).map(|&c| char::from_u32(c as u32).unwrap_or('?')).collect();
             return match name.split('-').next().unwrap_or("").to_ascii_lowercase().as_str() {
-                "en" | "fr" | "de" | "it" | "pt" | "es" => match name.split('-').next().unwrap_or("").to_ascii_lowercase().as_str() {
-                    "en" => "en",
-                    "fr" => "fr",
-                    "de" => "de",
-                    "it" => "it",
-                    "pt" => "pt",
-                    _ => "es",
-                },
+                "en" => "en",
+                "fr" => "fr",
+                "de" => "de",
+                "it" => "it",
+                "pt" => "pt",
                 _ => "es",
             };
         }

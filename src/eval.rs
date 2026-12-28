@@ -2,11 +2,14 @@
 //!
 //! Solo un test, `#[ignore]`: se ejecuta a mano con
 //! `cargo test -- --ignored --nocapture eval_` contra el endpoint y el
-//! modelo `muse-glimmer-qengine` de la configuración. Solo lee
-//! `endpoint` y `model`: no guarda la configuración ni cambia el modelo
-//! cargado. La búsqueda está siempre simulada con los `resultados` de
-//! cada caso: nada sale a internet. Los casos son ficticios y no se
-//! ajustan para que pasen; se afinan las instrucciones, no los casos.
+//! modelo de las variables `LC_EVAL_ENDPOINT` y `LC_EVAL_MODEL`
+//! (obligatorias; sin ellas el test termina con un mensaje claro).
+//! No lee ni guarda la configuración del usuario y no cambia el modelo
+//! cargado: antes de lanzar la tabla hay que comprobar en
+//! `<endpoint>/running` que el modelo figura como `ready`. La búsqueda
+//! está siempre simulada con los `resultados` de cada caso: nada sale
+//! a internet. Los casos son ficticios y no se ajustan para que pasen;
+//! se afinan las instrucciones, no los casos.
 
 use crate::{
     config::Config,
@@ -188,19 +191,25 @@ fn casos_json_es_valido_y_suficiente() {
 }
 
 #[test]
-#[ignore = "evalúa contra el endpoint configurado con muse-glimmer-qengine; búsqueda simulada"]
+#[ignore = "evalúa contra LC_EVAL_ENDPOINT/LC_EVAL_MODEL; comprobar antes que el modelo está ready; búsqueda simulada"]
 fn eval_casos_contra_endpoint_configurado() {
-    // Solo se leen endpoint y modelo; no se guarda nada.
-    let stored = Config::load();
-    assert!(!stored.endpoint.trim().is_empty(), "sin endpoint en la configuración");
-    assert_eq!(stored.model, "muse-glimmer-qengine", "la evaluación exige el modelo muse-glimmer-qengine; hay {}", stored.model);
+    // Endpoint y modelo de variables de entorno: no se lee ni se guarda
+    // la configuración del usuario.
+    let endpoint = std::env::var("LC_EVAL_ENDPOINT")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| panic!("LC_EVAL_ENDPOINT no está definida: la evaluación exige el endpoint en una variable de entorno"));
+    let model = std::env::var("LC_EVAL_MODEL")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| panic!("LC_EVAL_MODEL no está definida: la evaluación exige el modelo en una variable de entorno"));
     // El resto del turno escribe solo en una carpeta temporal.
     let data = std::env::temp_dir().join(format!("lc-eval-{}", std::process::id()));
     let _ = std::fs::create_dir_all(&data);
     std::env::set_var("LOCALCOMPANION_DATA", &data);
     let cfg = Config {
-        endpoint: stored.endpoint.clone(),
-        model: stored.model.clone(),
+        endpoint,
+        model,
         use_vision: false,
         web_search: true,
         ..Default::default()
@@ -210,7 +219,7 @@ fn eval_casos_contra_endpoint_configurado() {
     let mut passed = 0usize;
     let mut total_ms = 0u64;
     for (i, case) in cases.iter().enumerate() {
-        let (ok, searched, citations, _answer, ms) = run_case(&cfg, case, i);
+        let (ok, searched, citations, answer, ms) = run_case(&cfg, case, i);
         passed += usize::from(ok);
         total_ms += ms;
         println!(
@@ -221,6 +230,9 @@ fn eval_casos_contra_endpoint_configurado() {
             if ok { "OK" } else { "FALLO" },
             ms
         );
+        if !ok {
+            println!("    respuesta: {}", answer.replace('\n', " "));
+        }
     }
     println!("TOTAL: {passed}/{} en {total_ms} ms", cases.len());
     assert_eq!(passed, cases.len(), "fallan {} caso(s)", cases.len() - passed);

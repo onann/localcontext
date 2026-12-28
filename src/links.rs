@@ -102,7 +102,7 @@ pub fn url_for_field(url: &str) -> String {
     let mut out = String::new();
     for &b in url.as_bytes() {
         match b {
-            b'\\' | b'"' | 0x00..=0x20 | 0x7f..=0xff => out.push_str(&format!("%{b:02X}")),
+            b'\\' | b'"' | b'{' | b'}' | 0x00..=0x20 | 0x7f..=0xff => out.push_str(&format!("%{b:02X}")),
             _ => out.push(b as char),
         }
     }

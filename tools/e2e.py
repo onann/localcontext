@@ -24,10 +24,17 @@ g.CreateCompatibleBitmap.argtypes=[C.c_void_p,C.c_int,C.c_int];g.CreateCompatibl
 g.GetDIBits.argtypes=[C.c_void_p,C.c_void_p,C.c_uint,C.c_uint,C.c_void_p,C.c_void_p,C.c_uint]
 u.GetDC.argtypes=[C.c_void_p]
 u.FindWindowW.argtypes=[C.c_void_p,C.c_wchar_p]
-# Escritorio de entrada para detectar la sesión bloqueada: con el bloqueo,
-# OpenInputDesktop falla o devuelve el escritorio «Lock», no «Default».
+# Bloqueo de sesión: señal principal WTSQuerySessionInformationW
+# (WTSSessionInfoEx, SessionFlags: 0 bloqueada, 1 desbloqueada,
+# 0xFFFFFFFF desconocido). El nombre del escritorio de entrada NO basta
+# por sí solo: en Windows 11 la pantalla de bloqueo inicial se muestra
+# en el escritorio «Default». Se mantiene como segunda comprobación:
+# OpenInputDesktop falla o devuelve otro nombre.
 # OpenInputDesktop DEVUELVE el handle (no lo rellena): el tercer parámetro
 # es la máscara de acceso, DESKTOP_READOBJECTS (0x0001).
+wt=C.WinDLL('wtsapi32',use_last_error=True)
+wt.WTSQuerySessionInformationW.argtypes=[C.c_void_p,C.c_uint,C.c_uint,C.POINTER(C.c_void_p),C.POINTER(C.c_ulong)];wt.WTSQuerySessionInformationW.restype=C.c_bool
+wt.WTSFreeMemory.argtypes=[C.c_void_p];wt.WTSFreeMemory.restype=C.c_bool
 u.OpenInputDesktop.argtypes=[C.c_uint,C.c_int,C.c_uint];u.OpenInputDesktop.restype=C.c_void_p
 u.GetUserObjectInformationW.argtypes=[C.c_void_p,C.c_int,C.c_void_p,C.c_ulong,C.POINTER(C.c_ulong)];u.GetUserObjectInformationW.restype=C.c_bool
 u.CloseDesktop.argtypes=[C.c_void_p];u.CloseDesktop.restype=C.c_bool
@@ -39,7 +46,7 @@ u.GetThreadDesktop.argtypes=[C.c_void_p];u.GetThreadDesktop.restype=C.c_void_p
 # src/chat.rs); WM_APP+1/+2 coinciden con WM_APP_TRAY/WM_APP_CAPTURE.
 WM_APP=32768;WM_APP_TRAY=WM_APP+1;WM_APP_CAPTURE=WM_APP+2
 WM_CHAR=258;WM_CLOSE=16;WM_COMMAND=273;WM_DESTROY=2;WM_GETTEXT=13;WM_GETTEXTLENGTH=14
-WM_KEYDOWN=256;WM_LBUTTONDOWN=513;WM_LBUTTONUP=514;WM_MENUCHAR=1144;WM_MOUSEMOVE=512;WM_PAINT=15;WM_SETTEXT=12;WM_TIMER=275
+WM_KEYDOWN=256;WM_LBUTTONDOWN=513;WM_LBUTTONUP=514;WM_MENUCHAR=288;WM_MOUSEMOVE=512;WM_PAINT=15;WM_SETTEXT=12;WM_TIMER=275
 MN_GETHMENU=481;MNC_EXECUTE=2
 MIIM_STATE=1;MIIM_ID=2;MIIM_SUBMENU=4;MFS_DISABLED=3
 CB_ADDSTRING=323;CB_FINDSTRINGEXACT=344;CB_GETCOUNT=326;CB_GETCURSEL=327;CB_GETLBTEXT=328;CB_GETLBTEXTLEN=329;CB_RESETCONTENT=331;CB_SETCURSEL=334;CB_SHOWDROPDOWN=335
@@ -65,11 +72,29 @@ def desktop_name(desktop):
         return buf.raw[:needed.value].decode('utf-16-le').rstrip('\x00')
     except Exception:
         return None
+# Solo los primeros 16 bytes de WTSINFOEXW: Level, 4 bytes de relleno
+# en 64 bits y los tres primeros campos de WTSINFOEX_LEVEL1_W.
+class WTSINFOEX(C.Structure):
+    _fields_=[('Level',C.c_ulong),('pad',C.c_ulong),('SessionId',C.c_ulong),('SessionState',C.c_int),('SessionFlags',C.c_long)]
+def wts_locked():
+    # SessionFlags != 1 (0 bloqueada, 0xFFFFFFFF desconocido) es bloqueo.
+    # Cualquier fallo al consultar también se trata como bloqueo.
+    p=C.c_void_p();n=C.c_ulong(0)
+    try:
+        if not wt.WTSQuerySessionInformationW(None,0xFFFFFFFF,25,C.byref(p),C.byref(n)) or not p.value or n.value<16:
+            return True
+        return C.cast(p,C.POINTER(WTSINFOEX)).contents.SessionFlags!=1
+    except Exception:
+        return True
+    finally:
+        if p.value:wt.WTSFreeMemory(p)
 def session_locked():
-    # Sesión bloqueada: no se puede abrir el escritorio de entrada o su
-    # nombre no es «Default» («Lock» en el bloqueo). Cualquier fallo al
-    # consultar se trata como bloqueo: mejor no molestar que abrir ventanas
-    # sobre la pantalla de bloqueo.
+    # Bloqueada si WTS lo indica (señal fiable) O si no se puede abrir el
+    # escritorio de entrada o su nombre no es «Default». Cualquier fallo
+    # al consultar se trata como bloqueo: mejor no molestar que abrir
+    # ventanas sobre la pantalla de bloqueo.
+    if wts_locked():
+        return True
     desktop=u.OpenInputDesktop(0,False,0x0001) # DESKTOP_READOBJECTS
     if not desktop:
         return True
@@ -247,7 +272,7 @@ def vision_card(st):
 # procesos, y ya lo cubre el test de Rust
 # chat::tests::field_destination_preserves_encoded_search_destinations,
 # que usa RichEdit real en el mismo proceso.
-EM_SETSEL=676
+EM_SETSEL=177
 u.GetDlgCtrlID.argtypes=[C.c_void_p];u.GetDlgCtrlID.restype=C.c_uint
 def sel_btn_hwnd():
     return by_text(chat(),'Button','Buscar en el navegador')

@@ -1,8 +1,9 @@
 """Prueba de interfaz de LocalCompanion contra un servidor OpenAI falso local.
 
-Arranca la app con LOCALCOMPANION_DATA apuntando a target\\e2e, abre una
+Arranca la app con LOCALCOMPANION_DATA apuntando a target\\e2e\\data, abre una
 ventana de prueba y verifica captura, respuesta con vision, OCR, historial,
-ajustes y cierre limpio. Las capturas PNG quedan en target\\e2e.
+ajustes y cierre limpio. Las capturas PNG quedan en target\\e2e y se
+conservan: solo se borra target\\e2e\\data, al empezar y al terminar.
 
 Uso: python tools\\e2e.py target\\release\\localcompanion.exe
 
@@ -21,13 +22,13 @@ u.GetWindowRect.argtypes=[C.c_void_p,C.c_void_p];u.IsWindowVisible.argtypes=[C.c
 for f in('CreateCompatibleDC','CreateCompatibleBitmap','SelectObject'):getattr(g,f).restype=C.c_void_p
 g.CreateCompatibleBitmap.argtypes=[C.c_void_p,C.c_int,C.c_int];g.CreateCompatibleDC.argtypes=[C.c_void_p];g.SelectObject.argtypes=[C.c_void_p]*2
 g.GetDIBits.argtypes=[C.c_void_p,C.c_void_p,C.c_uint,C.c_uint,C.c_void_p,C.c_void_p,C.c_uint]
-here=os.path.dirname(os.path.abspath(__file__));exe=sys.argv[1];data=os.path.join(os.path.dirname(here),'target','e2e');shutil.rmtree(data,ignore_errors=True);os.makedirs(data)
+here=os.path.dirname(os.path.abspath(__file__));exe=sys.argv[1];out=os.path.join(os.path.dirname(here),'target','e2e');data=os.path.join(out,'data');os.makedirs(out,exist_ok=True);shutil.rmtree(data,ignore_errors=True);os.makedirs(data)
 def shot(h,name):
     r=W.RECT();u.GetWindowRect(h,C.byref(r));w,hh=r.right-r.left,r.bottom-r.top;s=u.GetDC(None);d=g.CreateCompatibleDC(s);b=g.CreateCompatibleBitmap(s,w,hh);g.SelectObject(d,b);u.PrintWindow(h,d,2)
     bi=struct.pack('<IiiHHIIiiII',40,w,-hh,1,32,0,0,0,0,0,0)+b'\0'*16;buf=C.create_string_buffer(w*hh*4);g.GetDIBits(d,b,0,hh,buf,bi,0);p=buf.raw
     rgb=bytearray(w*hh*3);rgb[0::3]=p[2::4];rgb[1::3]=p[1::4];rgb[2::3]=p[0::4]
     c=lambda t,x:struct.pack('>I',len(x))+t+x+struct.pack('>I',zlib.crc32(t+x))
-    open(os.path.join(data,name),'wb').write(b'\x89PNG\r\n\x1a\n'+c(b'IHDR',struct.pack('>IIBBBBB',w,hh,8,2,0,0,0))+c(b'IDAT',zlib.compress(b''.join(b'\0'+bytes(rgb[i*w*3:(i+1)*w*3]) for i in range(hh))))+c(b'IEND',b''))
+    open(os.path.join(out,name),'wb').write(b'\x89PNG\r\n\x1a\n'+c(b'IHDR',struct.pack('>IIBBBBB',w,hh,8,2,0,0,0))+c(b'IDAT',zlib.compress(b''.join(b'\0'+bytes(rgb[i*w*3:(i+1)*w*3]) for i in range(hh))))+c(b'IEND',b''))
 st=C.c_int();C.WinDLL('shell32').SHQueryUserNotificationState(C.byref(st));print('estado usuario',st.value)
 if st.value in(2,3,4):sys.exit('pantalla completa: no molesto')
 reqs=[];ANS="## Seat Ibiza (2021)\nEs un **Seat Ibiza** de quinta generación, acabado `FR`.\n\n- Motor probable: **1.0 TSI** de 110 CV\n- Precio de segunda mano: 14.000–17.000 €\n\n1. Mira la matrícula\n2. Consulta https://www.seat.es para más datos 🚗\n"

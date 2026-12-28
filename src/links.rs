@@ -109,25 +109,23 @@ pub fn url_for_field(url: &str) -> String {
     out
 }
 
-/// Inverso de [`percent_encode`]: `%XX` válido se vuelve al byte; un `%`
-/// suelto o con hex inválido se deja tal cual.
-pub fn percent_decode(s: &str) -> String {
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() {
-            let hex = std::str::from_utf8(&b[i + 1..i + 3]).unwrap_or("");
-            if let Ok(v) = u8::from_str_radix(hex, 16) {
-                out.push(v);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(b[i]);
-        i += 1;
+/// Si un texto visible tiene aspecto de dominio o de URL (sin distinguir
+/// mayúsculas): `google.com`, `HTTPS://…`, `www.ejemplo.es/x`… Se usa para
+/// no suplantar el destino real de un enlace Markdown.
+pub fn looks_like_domain_or_url(s: &str) -> bool {
+    let t = s.trim();
+    if t.is_empty() || t.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    let lower = t.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return true;
+    }
+    let host = lower.split('/').next().unwrap_or("");
+    host.contains('.')
+        && !host.starts_with(['.', '-'])
+        && !host.ends_with(['.', '-'])
+        && host.split('.').all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
 }
 
 #[cfg(test)]
@@ -219,15 +217,22 @@ mod tests {
     }
 
     #[test]
-    fn percent_decode_restores_encoded_destination() {
-        assert_eq!(percent_decode("https://ejemplo.es/caf%C3%A9?q=a%20b%26c"), "https://ejemplo.es/café?q=a b&c");
-        assert_eq!(percent_decode("100% y %zz"), "100% y %zz");
-    }
-
-    #[test]
     fn url_for_field_encodes_non_ascii_and_quotes() {
         assert_eq!(url_for_field("https://ejemplo.es/café"), "https://ejemplo.es/caf%C3%A9");
         assert_eq!(url_for_field("https://ejemplo.es/a\"b"), "https://ejemplo.es/a%22b");
         assert_eq!(url_for_field(r"https://ejemplo.es/a\b"), "https://ejemplo.es/a%5Cb");
+        // Los `%` ya codificados no se vuelven a codificar: `%20` queda `%20`.
+        assert_eq!(url_for_field("https://b.es/?q=Visual%20Studio"), "https://b.es/?q=Visual%20Studio");
+        assert_eq!(url_for_field("https://ejemplo.es/a%20b"), "https://ejemplo.es/a%20b");
+    }
+
+    #[test]
+    fn domain_or_url_look_is_case_insensitive() {
+        for ok in ["google.com", "HTTPS://google.com", "www.ejemplo.es/x", "http://a.es"] {
+            assert!(looks_like_domain_or_url(ok), "{ok}");
+        }
+        for bad in ["el sitio", "hola", ".ejemplo.es", "ejemplo.", "dos palabras.com"] {
+            assert!(!looks_like_domain_or_url(bad), "{bad}");
+        }
     }
 }

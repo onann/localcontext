@@ -14,7 +14,9 @@ Rust y Win32 nativo (crate `windows` 0.58).
 - `src/config.rs`: ajustes, carpeta de datos y clave cifrada con DPAPI.
 - `src/history.rs`: conversaciones guardadas y retención de 7 días.
 - `src/hotkey.rs`: interpretación de atajos como `Ctrl+Shift+Space`.
+- `src/harness.rs`: modos del arnés como tabla de datos (Rápido, Contrastado, Acción directa) e instrucciones con fecha local.
 - `src/image.rs`: captura, reescalado y guardado de imágenes PNG.
+- `src/language.rs`: idioma de Windows y detección heurística local para el botón «Traducir».
 - `src/links.rs`: cálculo de destinos de enlace (búsqueda o URL directa) y validación http/https, sin abrir nada.
 - `src/llm.rs`: cliente OpenAI sobre WinHTTP con streaming y tool calling (`buscar_web`, máx. 3 rondas) y comprobación real de visión (`probe_vision`).
 - `src/markdown.rs`: conversión de Markdown a RTF para RichEdit.
@@ -22,6 +24,9 @@ Rust y Win32 nativo (crate `windows` 0.58).
 - `src/ocr.rs`: OCR local de Windows para modelos sin visión.
 - `src/overlay.rs`: congela la pantalla para elegir un rectángulo.
 - `src/settings.rs`: ventana de ajustes (endpoint, modelo, clave, hotkey, búsqueda web y estado de visión con «Comprobar»).
+- `src/trace.rs`: trazas JSON por línea del arnés (opción `harness_trace`, retención de 7 días).
+- `src/eval.rs`: evaluación `#[ignore]` de `evals/casos.json` contra `LC_EVAL_ENDPOINT`/`LC_EVAL_MODEL`, con búsqueda siempre simulada.
+- `docs/ARNES.md`: qué es el arnés, cómo está hecho, cómo añadir modo/herramienta/caso, trazas y ciclo de mantenimiento.
 - `src/util.rs`: constantes, mensajes `WM_APP_*` y helpers de Win32.
 - `build.rs`: incrusta icono y manifiesto sin `rc.exe` ni `windres`.
 

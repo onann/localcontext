@@ -90,6 +90,47 @@ struct Ctx<'a> {
     enabled: bool,
 }
 
+/// Texto limpio de un término con marcado anidado: quita `**`, `*` y
+/// backticks, y sustituye `[visible](destino)` por su texto visible.
+fn clean_term(s: &str) -> String {
+    let c: Vec<char> = s.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < c.len() {
+        if c[i] == '[' {
+            if let Some(close) = (i + 1..c.len()).find(|&j| c[j] == ']') {
+                if c.get(close + 1) == Some(&'(') {
+                    if let Some(end) = (close + 2..c.len()).find(|&j| c[j] == ')') {
+                        let visible: String = c[i + 1..close].iter().collect();
+                        out.push_str(&clean_term(&visible));
+                        i = end + 1;
+                        continue;
+                    }
+                }
+            }
+            out.push(c[i]);
+            i += 1;
+        } else if c[i] == '`' {
+            match (i + 1..c.len()).find(|&j| c[j] == '`') {
+                Some(end) => {
+                    out.extend(&c[i + 1..end]);
+                    i = end + 1;
+                }
+                None => {
+                    i += 1;
+                }
+            }
+        } else if c[i] == '*' {
+            // Marcadores de negrita/cursiva: se descartan.
+            i += 1;
+        } else {
+            out.push(c[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
 fn inline(out: &mut String, s: &str, ctx: &Ctx) {
     let c: Vec<char> = s.chars().collect();
     let find = |from: usize, pat: &[char]| (from..c.len()).find(|&i| c[i..].starts_with(pat));
@@ -99,18 +140,42 @@ fn inline(out: &mut String, s: &str, ctx: &Ctx) {
             // Sin cierre (streaming) se deja literal, sin enlace a medias.
             match find(i + 2, &['*', '*']) {
                 Some(end) => {
-                    let term: String = c[i + 2..end].iter().collect();
-                    if links::is_keyword_linkable(&term) {
-                        let mut result = format!("\\cf{ACCENT}\\b\\ul ");
-                        result += &escaped(&term);
-                        result += "\\b0\\ul0";
-                        hyperlink(out, &links::search_destination(ctx.template, &term), &result);
+                    // `**un *término***`: la cursiva y la negrita se cierran
+                    // juntas con `***`; la primera `*` del cierre es de la cursiva.
+                    let (inner_end, next) = if c.get(end + 2) == Some(&'*')
+                        && c[i + 2..end].iter().filter(|&&ch| ch == '*').count() == 1
+                    {
+                        (end + 1, end + 3)
                     } else {
-                        out.push_str("\\b ");
-                        out.push_str(&escaped(&term));
-                        out.push_str("\\b0 ");
+                        (end, end + 2)
+                    };
+                    let inner: String = c[i + 2..inner_end].iter().collect();
+                    let trimmed = inner.trim();
+                    let whole_code = trimmed.starts_with('`') && trimmed.ends_with('`') && trimmed.len() >= 2;
+                    let whole_link = trimmed.starts_with('[')
+                        && markdown_link(&trimmed.chars().collect::<Vec<_>>(), 0).is_some_and(|(_, _, n)| n == trimmed.chars().count());
+                    if whole_code || whole_link || links::is_safe_http_url(trimmed) {
+                        // Marcado único dentro: se rinde tal cual, sin símbolos.
+                        inline(out, trimmed, ctx);
+                    } else {
+                        let clean = clean_term(&inner);
+                        if links::is_safe_http_url(&clean) {
+                            let mut result = format!("\\cf{ACCENT}\\b\\ul ");
+                            result += &escaped(&clean);
+                            result += "\\b0\\ul0";
+                            hyperlink(out, &clean, &result);
+                        } else if links::is_keyword_linkable(&clean) {
+                            let mut result = format!("\\cf{ACCENT}\\b\\ul ");
+                            result += &escaped(&clean);
+                            result += "\\b0\\ul0";
+                            hyperlink(out, &links::search_destination(ctx.template, &clean), &result);
+                        } else {
+                            out.push_str("\\b ");
+                            out.push_str(&escaped(&clean));
+                            out.push_str("\\b0 ");
+                        }
                     }
-                    i = end + 2;
+                    i = next;
                 }
                 None => {
                     out.push_str("**");
@@ -122,7 +187,7 @@ fn inline(out: &mut String, s: &str, ctx: &Ctx) {
                 Some(end) => {
                     let term: String = c[i + 1..end].iter().collect();
                     if ctx.enabled && links::is_safe_http_url(&term) {
-                        // `\u8203?` (ZWJ invisible): si el resultado es
+                        // `\u8203?` (U+200B invisible): si el resultado es
                         // idéntico al destino, RichEdit descarta el campo.
                         let mut result = format!("\\f1\\cf{ACCENT}\\ul ");
                         result += &escaped(&term);
@@ -149,14 +214,19 @@ fn inline(out: &mut String, s: &str, ctx: &Ctx) {
             match markdown_link(&c, i) {
                 Some((visible, dest, next)) => {
                     if links::is_safe_http_url(&dest) {
-                        let shown = if links::is_safe_http_url(&visible) && visible != dest {
+                        // Texto con aspecto de URL o dominio distinto del
+                        // destino (p. ej. `google.com` o `HTTPS://…`): se
+                        // muestra el destino real entre paréntesis.
+                        let shown = if visible != dest
+                            && (links::is_safe_http_url(&visible) || links::looks_like_domain_or_url(&visible))
+                        {
                             format!("{visible} ({dest})")
                         } else {
                             visible.to_string()
                         };
                         let mut result = format!("\\cf{ACCENT}\\ul ");
                         result += &escaped(&shown);
-                        result += if visible == dest { "\\u8203?\\ul0" } else { "\\ul0" };
+                        result += if shown == dest { "\\u8203?\\ul0" } else { "\\ul0" };
                         hyperlink(out, &dest, &result);
                     } else {
                         // Esquema no seguro: el texto visible, sin enlace.
@@ -322,7 +392,7 @@ mod tests {
     fn bare_url_and_markdown_link_open_directly() {
         let r = render_with("Mira https://ejemplo.es/a?x=1&y=2. Y [el sitio](https://ejemplo.es/b)", T, true);
         assert!(r.contains(r#"HYPERLINK "https://ejemplo.es/a?x=1&y=2""#), "{r}");
-        // Resultado idéntico al destino: ZWJ invisible para que el campo
+        // Resultado idéntico al destino: U+200B invisible para que el campo
         // no se descarte al importarlo.
         assert!(r.contains("https://ejemplo.es/a?x=1&y=2\\u8203?"), "{r}");
         assert!(r.contains(r#"HYPERLINK "https://ejemplo.es/b""#), "{r}");
@@ -363,6 +433,32 @@ mod tests {
         assert!(r.contains("a\\{"), "{r}");
         assert!(r.contains("\\}b"), "{r}");
         assert!(r.contains("q=a%7B%5C%5C%7Db"), "{r}");
+    }
+
+    #[test]
+    fn nested_bold_with_code_link_url_and_italic() {
+        let r = render_with("**`código`**", T, true);
+        assert!(r.contains(r#"HYPERLINK "https://b.es/?q=c%C3%B3digo""#), "{r}");
+        assert!(!r.contains("`"), "{r}");
+        let r = render_with("**[texto](https://ejemplo.es/x)**", T, true);
+        assert!(r.contains(r#"HYPERLINK "https://ejemplo.es/x""#), "{r}");
+        assert!(r.contains("texto"), "{r}");
+        assert!(!r.contains("**"), "{r}");
+        let r = render_with("**https://ejemplo.es/x**", T, true);
+        assert!(r.contains(r#"HYPERLINK "https://ejemplo.es/x""#), "{r}");
+        assert!(!r.contains("q=https"), "{r}");
+        let r = render_with("**un *término***", T, true);
+        assert!(r.contains(r#"HYPERLINK "https://b.es/?q=un%20t%C3%A9rmino""#), "{r}");
+        assert!(!r.contains("*t"), "{r}");
+        assert!(r.contains("un t"), "{r}");
+    }
+
+    #[test]
+    fn visible_domain_or_uppercase_url_shows_real_dest() {
+        let r = render_with("[google.com](https://otro.es)", T, true);
+        assert!(r.contains("google.com (https://otro.es)"), "{r}");
+        let r = render_with("[HTTPS://google.com](https://otro.es)", T, true);
+        assert!(r.contains("HTTPS://google.com (https://otro.es)"), "{r}");
     }
 
     #[test]

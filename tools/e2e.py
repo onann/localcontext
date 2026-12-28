@@ -26,9 +26,13 @@ u.GetDC.argtypes=[C.c_void_p]
 u.FindWindowW.argtypes=[C.c_void_p,C.c_wchar_p]
 # Escritorio de entrada para detectar la sesión bloqueada: con el bloqueo,
 # OpenInputDesktop falla o devuelve el escritorio «Lock», no «Default».
-u.OpenInputDesktop.argtypes=[C.c_uint,C.c_bool,C.POINTER(C.c_void_p)];u.OpenInputDesktop.restype=C.c_bool
+# OpenInputDesktop DEVUELVE el handle (no lo rellena): el tercer parámetro
+# es la máscara de acceso, DESKTOP_READOBJECTS (0x0001).
+u.OpenInputDesktop.argtypes=[C.c_uint,C.c_int,C.c_uint];u.OpenInputDesktop.restype=C.c_void_p
 u.GetUserObjectInformationW.argtypes=[C.c_void_p,C.c_int,C.c_void_p,C.c_ulong,C.POINTER(C.c_ulong)];u.GetUserObjectInformationW.restype=C.c_bool
 u.CloseDesktop.argtypes=[C.c_void_p];u.CloseDesktop.restype=C.c_bool
+k.GetCurrentThreadId.restype=C.c_uint
+u.GetThreadDesktop.argtypes=[C.c_void_p];u.GetThreadDesktop.restype=C.c_void_p
 # Constantes de mensajes, contrastadas con la crate windows 0.58
 # (Win32::UI::WindowsAndMessaging y Win32::UI::Input::KeyboardAndMouse).
 # La app usa además sus propios IDs y WM_APP_* (src/util.rs, src/settings.rs,
@@ -45,26 +49,36 @@ PW_RENDERFULLCONTENT=2
 VK_DOWN=40;VK_ESCAPE=27;VK_LEFT=37;VK_RETURN=13;VK_RIGHT=39;VK_SHIFT=16;VK_UP=38
 SM_CXSCREEN=0;SM_CYSCREEN=1;SM_CXVIRTUALSCREEN=78;SM_CYVIRTUALSCREEN=79;SM_XVIRTUALSCREEN=76;SM_YVIRTUALSCREEN=77
 ID_CHECK=21;ID_SEND=10
+def desktop_name(desktop):
+    # Nombre de un escritorio abierto (UOI_NAME = 2, no 4). No cierra el
+    # handle: lo hace quien lo abrió. Devuelve None si no se puede leer.
+    try:
+        needed=C.c_ulong(0)
+        # Con búfer nulo devuelve FALSE y ERROR_INSUFFICIENT_BUFFER (122),
+        # pero rellena el tamaño necesario: no se exige TRUE aquí.
+        u.GetUserObjectInformationW(desktop,2,None,0,C.byref(needed))
+        if not needed.value:
+            return None
+        buf=C.create_string_buffer(needed.value)
+        if not u.GetUserObjectInformationW(desktop,2,buf,needed.value,None):
+            return None
+        return buf.raw[:needed.value].decode('utf-16-le').rstrip('\x00')
+    except Exception:
+        return None
 def session_locked():
     # Sesión bloqueada: no se puede abrir el escritorio de entrada o su
     # nombre no es «Default» («Lock» en el bloqueo). Cualquier fallo al
     # consultar se trata como bloqueo: mejor no molestar que abrir ventanas
     # sobre la pantalla de bloqueo.
-    desktop=C.c_void_p()
+    desktop=u.OpenInputDesktop(0,False,0x0001) # DESKTOP_READOBJECTS
+    if not desktop:
+        return True
     try:
-        if not u.OpenInputDesktop(0,False,C.byref(desktop)) or not desktop.value:
-            return True
-        needed=C.c_ulong(0)
-        if not u.GetUserObjectInformationW(desktop,4,None,0,C.byref(needed)) or not needed.value:
-            return True
-        buf=C.create_string_buffer(needed.value)
-        if not u.GetUserObjectInformationW(desktop,4,buf,needed.value,None):
-            return True
-        return buf.raw[:needed.value].decode('utf-16-le').rstrip('\x00')!='Default'
+        return desktop_name(desktop)!='Default'
     except Exception:
         return True
     finally:
-        if desktop.value:u.CloseDesktop(desktop)
+        u.CloseDesktop(desktop)
 def check_fullscreen():
     st=C.c_int();C.WinDLL('shell32').SHQueryUserNotificationState(C.byref(st));print('estado usuario',st.value)
     if st.value in(2,3,4):sys.exit('pantalla completa: no molesto')
@@ -226,36 +240,19 @@ def vision_card(st):
     # La tarjeta de visión (clase LocalCompanionVisionCard): su texto es el
     # título; el origen (comprobado/declarado) solo se dibuja, no es texto.
     return next((c for c in children(st,'LocalCompanionVisionCard')),None)
-# RichEdit: selección y volcado RTF para leer los campos HYPERLINK sin
-# pulsar ningún enlace (constantes de windows 0.58, RichEdit/mod.rs).
-EM_EXSETSEL=1079;EM_EXGETSEL=1078;EM_STREAMOUT=1098;SF_RTF=2;SFF_SELECTION=32768
-class CHARRANGE(C.Structure):_fields_=[('cpMin',C.c_int),('cpMax',C.c_int)]
+# RichEdit: selección con EM_SETSEL (sin punteros; EM_EXSETSEL y
+# EM_STREAMOUT llevan punteros/callbacks que no se traducen entre
+# procesos con SendMessage). El destino del enlace HYPERLINK no se
+# comprueba aquí: no se puede pasar un callback EDITSTREAM entre
+# procesos, y ya lo cubre el test de Rust
+# chat::tests::field_destination_preserves_encoded_search_destinations,
+# que usa RichEdit real en el mismo proceso.
+EM_SETSEL=676
 u.GetDlgCtrlID.argtypes=[C.c_void_p];u.GetDlgCtrlID.restype=C.c_uint
 def sel_btn_hwnd():
     return by_text(chat(),'Button','Buscar en el navegador')
 def set_selection(cpmin,cpmax):
-    r=CHARRANGE(cpmin,cpmax);return u.SendMessageW(u.FindWindowExW(chat(),None,'RICHEDIT50W',None),EM_EXSETSEL,0,C.byref(r))
-def streamout_rtf():
-    # Volcado RTF de todo el documento con un callback que acumula bytes
-    # en memoria (nunca se escribe a disco).
-    store=[]
-    CB=C.WINFUNCTYPE(C.c_int,C.c_void_p,C.c_void_p,C.c_int,C.POINTER(C.c_int))
-    def cb(dw,buff,cb_,saved):
-        store.append(C.string_at(buff,cb_))
-        if saved:saved[0]=1
-        return cb_
-    class EDITSTREAM(C.Structure):_fields_=[('dwCookie',C.c_void_p),('dwError',C.c_uint),('pfnCallback',CB)]
-    es=EDITSTREAM();es.pfnCallback=CB(cb)
-    u.SendMessageW(u.FindWindowExW(chat(),None,'RICHEDIT50W',None),EM_STREAMOUT,SF_RTF,C.byref(es))
-    return b''.join(store).decode('utf-8',errors='replace')
-def hyperlink_dests(rtf):
-    out=[];i=0
-    while True:
-        j=rtf.find('HYPERLINK "',i)
-        if j<0:return out
-        j+=len('HYPERLINK "');k=rtf.find('"',j)
-        if k<0:return out
-        out.append(rtf[j:k]);i=k+1
+    return u.SendMessageW(u.FindWindowExW(chat(),None,'RICHEDIT50W',None),EM_SETSEL,cpmin,cpmax)
 class MENUITEMINFOW(C.Structure):
     _fields_=[('cbSize',C.c_uint),('fMask',C.c_uint),('fType',C.c_uint),('fState',C.c_uint),('wID',C.c_uint),('hSubMenu',C.c_void_p),('hbmpChecked',C.c_void_p),('hbmpUnchecked',C.c_void_p),('dwItemData',C.c_size_t),('dwTypeData',C.c_wchar_p),('cch',C.c_uint),('hbmpItem',C.c_void_p)]
 u.GetMenuItemCount.argtypes=[C.c_void_p];u.GetMenuItemCount.restype=C.c_int
@@ -290,7 +287,8 @@ try:
     check('búsqueda: resultado vuelve al modelo',len(reqs)>n+1 and any(m.get('role')=='tool' and 'ejemplo.test/paris' in str(m.get('content','')) for m in reqs[n+1].get('messages',[])),reqs[n+1:] if len(reqs)>n+1 else '')
     conf('vis',web_search=False);n2=len(reqs);capture();check('sin búsqueda no hay tools',wait(lambda:len(reqs)>n2 and idle()) and 'tools' not in reqs[-1] and 'buscar_web' not in reqs[-1]['messages'][0]['content'],reqs[-1:] if reqs else '')
     conf('vs');capture();check('respuesta con enlace de palabra clave',wait(lambda:'Visual Studio' in view() and idle()),view())
-    dests=hyperlink_dests(streamout_rtf());check('enlace de búsqueda con destino correcto',dests==['https://www.google.com/search?q=Visual%20Studio'],str(dests))
+    # El destino del enlace «Visual Studio» no se lee aquí (callback
+    # EDITSTREAM entre procesos); lo cubre el test de Rust citado arriba.
     set_selection(0,-1);check('selección muestra «Buscar en el navegador»',wait(lambda:(lambda h:bool(h) and u.IsWindowVisible(h))(sel_btn_hwnd())))
     conf('locked');capture();check('401 explica la API key',wait(lambda:'API key' in view() and idle()),view());check('la pregunta vuelve a la caja',txt(inp())!='');shot(chat(),'error.png')
     conf('slow');capture();check('streaming en curso',wait(lambda:len(view())>400) and not idle());u.PostMessageW(chat(),WM_COMMAND,ID_SEND,0);check('Parar',wait(idle));check('conexión cerrada',wait(lambda:reqs[-1]=='closed'));check('parcial guardado',len(convs()[-1]['messages'])==2)

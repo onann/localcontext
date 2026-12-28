@@ -2,4 +2,35 @@
 
 # LocalCompanion
 
-Created in [T3 Code](https://t3.codes).
+Companion para Windows que vive en la bandeja: seleccionas una zona de la pantalla y un modelo **local** te dice qué es y conversa sobre ella. Rust y Win32 nativo, sin webview ni runtime.
+
+## Uso
+
+- **Clic en el icono** (o `Ctrl+Shift+Space`): congela la pantalla para arrastrar un rectángulo. `Esc` cancela.
+- La captura se analiza sola; después puedes seguir preguntando (`Intro` envía, `Mayús+Intro` salto de línea, `Esc` oculta).
+- **Clic derecho**: historial, ajustes, iniciar con Windows y salir.
+
+## Modelo
+
+Cualquier servidor compatible con OpenAI (`/v1/chat/completions` con streaming), como llama-swap, llama-server o vLLM. Se elige en Ajustes.
+
+- Con modelos **con visión** se envía la imagen. En `llama-server` hay que arrancar el modelo con `--mmproj <fichero>`.
+- Con modelos **de solo texto** se envía el texto extraído con el OCR de Windows, en local. Sirve para errores, documentos o código, pero no para identificar objetos.
+
+## Datos
+
+En `%LOCALAPPDATA%\LocalCompanion`:
+
+- `config.json`: ajustes, incluidos `auto_prompt` y `system_prompt`. La API key va cifrada con DPAPI.
+- `history\`: conversaciones y capturas, sin cifrar. Se borran a los 7 días de la última actividad.
+
+`LOCALCOMPANION_DATA` cambia esa carpeta (útil para pruebas).
+
+## Compilar
+
+Con `rustup` y el target `x86_64-pc-windows-gnu`; no hace falta el SDK de Windows.
+
+```
+cargo test
+cargo build --release
+```

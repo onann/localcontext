@@ -1,0 +1,152 @@
+use crate::config::{data_dir, write_atomic};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+pub const RETENTION_SECS: u64 = 7 * 24 * 3600;
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Message {
+    pub role: String,
+    pub text: String,
+    /// Pregunta lanzada sola al capturar: no se pinta en la conversación.
+    #[serde(default)]
+    pub auto: bool,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Conversation {
+    pub id: String,
+    pub updated: u64,
+    /// Texto OCR de la captura, si se ha calculado.
+    #[serde(default)]
+    pub ocr: Option<String>,
+    pub messages: Vec<Message>,
+}
+
+pub fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
+}
+
+fn dir() -> PathBuf {
+    data_dir().join("history")
+}
+
+pub fn image_path(id: &str) -> PathBuf {
+    dir().join(format!("{id}.png"))
+}
+
+impl Conversation {
+    pub fn new() -> Self {
+        let ms = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis();
+        Self { id: ms.to_string(), updated: now(), ocr: None, messages: Vec::new() }
+    }
+
+    pub fn save(&mut self) -> io::Result<()> {
+        self.updated = now();
+        write_atomic(&dir().join(format!("{}.json", self.id)), &serde_json::to_vec(self)?)
+    }
+
+    pub fn title(&self) -> String {
+        let text = self
+            .messages
+            .iter()
+            .find(|m| m.role == "assistant")
+            .or_else(|| self.messages.first())
+            .map(|m| m.text.as_str())
+            .unwrap_or("");
+        let clean: String = text.chars().filter(|c| !"*#`".contains(*c)).collect();
+        let line = clean.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("(sin texto)");
+        let mut t: String = line.chars().take(56).collect();
+        if line.chars().count() > 56 {
+            t.push('…');
+        }
+        t
+    }
+}
+
+fn load_file(p: &Path) -> Option<Conversation> {
+    serde_json::from_slice(&fs::read(p).ok()?).ok()
+}
+
+/// Conversaciones vigentes, de más reciente a más antigua.
+pub fn list() -> Vec<Conversation> {
+    let mut v: Vec<_> = fs::read_dir(dir())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
+        .filter_map(|e| load_file(&e.path()))
+        .collect();
+    v.sort_by_key(|c| std::cmp::Reverse(c.updated));
+    v
+}
+
+pub fn purge() {
+    purge_dir(&dir(), now());
+}
+
+/// Borra lo que lleva más de 7 días sin actividad, incluidas capturas huérfanas.
+fn purge_dir(dir: &Path, now: u64) {
+    for e in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let p = e.path();
+        let json = p.with_extension("json");
+        // La fecha manda la conversación; sin una legible, la del propio fichero.
+        let stamp = load_file(&json).map(|c| c.updated).or_else(|| {
+            let m = e.metadata().ok()?.modified().ok()?;
+            Some(m.duration_since(UNIX_EPOCH).unwrap_or(Duration::ZERO).as_secs())
+        });
+        if stamp.is_some_and(|s| s.saturating_add(RETENTION_SECS) < now) {
+            // La imagen primero: si se borrase antes el JSON, parecería huérfana reciente.
+            let _ = fs::remove_file(p.with_extension("png"));
+            let _ = fs::remove_file(&p);
+        }
+    }
+}
+
+pub fn clear() {
+    for e in fs::read_dir(dir()).into_iter().flatten().flatten() {
+        if e.path().extension().is_some_and(|x| x == "json" || x == "png" || x == "tmp") {
+            let _ = fs::remove_file(e.path());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn purge_removes_only_expired() {
+        let d = std::env::temp_dir().join(format!("lc-purge-{}", std::process::id()));
+        fs::create_dir_all(&d).unwrap();
+        let t = now();
+        for (id, age) in [("old", RETENTION_SECS + 60), ("new", RETENTION_SECS - 60)] {
+            let c = Conversation { id: id.into(), updated: t - age, ocr: None, messages: vec![] };
+            fs::write(d.join(format!("{id}.json")), serde_json::to_vec(&c).unwrap()).unwrap();
+            fs::write(d.join(format!("{id}.png")), b"x").unwrap();
+        }
+        fs::write(d.join("orphan.png"), b"x").unwrap();
+        purge_dir(&d, t);
+        let mut left: Vec<_> =
+            fs::read_dir(&d).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        left.sort();
+        assert_eq!(left, ["new.json", "new.png", "orphan.png"]);
+        purge_dir(&d, t + RETENTION_SECS + 60);
+        assert_eq!(fs::read_dir(&d).unwrap().count(), 0);
+        fs::remove_dir(&d).unwrap();
+    }
+    #[test]
+    fn purge_keeps_future_updated() {
+        let d = std::env::temp_dir().join(format!("lc-purge-future-{}", std::process::id()));
+        fs::create_dir_all(&d).unwrap();
+        let c = Conversation { id: "future".into(), updated: u64::MAX, ocr: None, messages: vec![] };
+        fs::write(d.join("future.json"), serde_json::to_vec(&c).unwrap()).unwrap();
+        fs::write(d.join("future.png"), b"x").unwrap();
+        purge_dir(&d, now());
+        assert_eq!(fs::read_dir(&d).unwrap().count(), 2);
+        fs::remove_dir_all(&d).unwrap();
+    }
+}

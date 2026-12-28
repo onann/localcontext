@@ -1,0 +1,48 @@
+# AGENTS.md
+
+## Propósito
+
+Companion para Windows que vive en la bandeja: se selecciona una zona de la
+pantalla y un modelo local compatible con OpenAI responde y conversa sobre
+ella. Prioridad: rápida y liviana, sin webview ni runtime asíncrono.
+Rust y Win32 nativo (crate `windows` 0.58).
+
+## Módulos
+
+- `src/main.rs`: ventana oculta, bandeja, mensajes, hotkey, temporizadores e inicio con Windows.
+- `src/chat.rs`: ventana de conversación y envío de peticiones al modelo.
+- `src/config.rs`: ajustes, carpeta de datos y clave cifrada con DPAPI.
+- `src/history.rs`: conversaciones guardadas y retención de 7 días.
+- `src/hotkey.rs`: interpretación de atajos como `Ctrl+Shift+Space`.
+- `src/image.rs`: captura, reescalado y guardado de imágenes PNG.
+- `src/llm.rs`: cliente OpenAI sobre WinHTTP con streaming.
+- `src/markdown.rs`: conversión de Markdown a RTF para RichEdit.
+- `src/ocr.rs`: OCR local de Windows para modelos sin visión.
+- `src/overlay.rs`: congela la pantalla para elegir un rectángulo.
+- `src/settings.rs`: ventana de ajustes (endpoint, modelo, clave, hotkey).
+- `src/util.rs`: constantes, mensajes `WM_APP_*` y helpers de Win32.
+- `build.rs`: incrusta icono y manifiesto sin `rc.exe` ni `windres`.
+
+## Compilar y probar
+
+Con `rustup` y el target `x86_64-pc-windows-gnu`; no hace falta el SDK de
+Windows. `Cargo.lock` se versiona.
+
+```powershell
+cargo test
+cargo clippy
+cargo build --release
+```
+
+La prueba de interfaz, `python tools\e2e.py target\release\localcompanion.exe`,
+solo con permiso explícito del usuario: abre ventanas y toma el foco.
+
+## Reglas
+
+- Mantener `windows` 0.58: trae las import libs y las versiones posteriores necesitan `dlltool`.
+- No hacer llamadas que envíen mensajes a la ventana dentro de los préstamos del `RefCell` (`with` en `chat.rs`).
+- Liberar los `Box` enviados por `PostMessage` si falla el envío.
+- No guardar claves en claro: cifrar con DPAPI.
+- Para pruebas usar `LOCALCOMPANION_DATA`, sin tocar `%LOCALAPPDATA%\LocalCompanion`.
+- No añadir dependencias sin justificarlo.
+- Textos y comentarios en español.

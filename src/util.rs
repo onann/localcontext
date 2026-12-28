@@ -1,0 +1,86 @@
+use windows::{
+    core::{w, PCWSTR},
+    Win32::{
+        Foundation::*,
+        Graphics::Gdi::*,
+        System::LibraryLoader::GetModuleHandleW,
+        UI::{HiDpi::GetDpiForSystem, WindowsAndMessaging::*},
+    },
+};
+
+pub const WM_APP_TRAY: u32 = WM_APP + 1;
+pub const WM_APP_CAPTURE: u32 = WM_APP + 2;
+pub const WM_APP_SHOT: u32 = WM_APP + 3;
+pub const WM_APP_EVENT: u32 = WM_APP + 4;
+pub const WM_APP_CONFIG: u32 = WM_APP + 5;
+pub const WM_APP_MODELS: u32 = WM_APP + 6;
+
+// COLORREF es 0x00BBGGRR.
+pub const BG: COLORREF = COLORREF(0x201c1b);
+pub const PANEL: COLORREF = COLORREF(0x302a29);
+pub const MUTED: COLORREF = COLORREF(0xa59b9a);
+pub const FG: COLORREF = COLORREF(0xece8e8);
+pub const ACCENT: COLORREF = COLORREF(0xff7c4f);
+
+pub fn instance() -> HINSTANCE {
+    unsafe { GetModuleHandleW(None).unwrap_or_default().into() }
+}
+
+/// UTF-16 terminado en nulo.
+pub fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain([0]).collect()
+}
+
+pub fn scale(v: i32, dpi: u32) -> i32 {
+    v * dpi as i32 / 96
+}
+
+pub fn system_dpi() -> u32 {
+    unsafe { GetDpiForSystem() }
+}
+
+pub fn make_font(px: i32, dpi: u32, semibold: bool) -> HFONT {
+    unsafe {
+        CreateFontW(-scale(px, dpi), 0, 0, 0, if semibold { 600 } else { 400 }, 0, 0, 0, 1, 0, 0, 5, 0, w!("Segoe UI"))
+    }
+}
+
+pub fn bitmap_info(w: i32, h: i32) -> BITMAPINFO {
+    BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w,
+            biHeight: -h,
+            biPlanes: 1,
+            biBitCount: 32,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+pub fn window_text(h: HWND) -> String {
+    unsafe {
+        let mut b = vec![0u16; GetWindowTextLengthW(h) as usize + 1];
+        let n = GetWindowTextW(h, &mut b) as usize;
+        String::from_utf16_lossy(&b[..n])
+    }
+}
+
+pub fn set_text(h: HWND, s: &str) {
+    unsafe {
+        let _ = SetWindowTextW(h, PCWSTR(wide(s).as_ptr()));
+    }
+}
+
+pub fn send(h: HWND, msg: u32, w: usize, l: isize) -> isize {
+    unsafe { SendMessageW(h, msg, WPARAM(w), LPARAM(l)).0 }
+}
+
+pub fn icon(size: i32) -> HICON {
+    unsafe {
+        LoadImageW(instance(), PCWSTR(1 as *const u16), IMAGE_ICON, size, size, LR_DEFAULTCOLOR)
+            .map(|h| HICON(h.0))
+            .unwrap_or_default()
+    }
+}

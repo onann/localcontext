@@ -492,10 +492,6 @@ fn rejects_tools(status: u16, body: &[u8]) -> bool {
 }
 
 /// Responde al último mensaje de `conv`. Se ejecuta en un hilo propio.
-pub fn answer(cfg: &Config, conv: Conversation, shot: &Shot, cancel: &AtomicBool, emit: &dyn Fn(Event)) {
-    answer_mode(cfg, conv, shot, cancel, emit, None)
-}
-
 pub fn answer_mode(
     cfg: &Config,
     mut conv: Conversation,

@@ -36,6 +36,9 @@ const ID_SEND: usize = 10;
 const ID_NEW: usize = 11;
 const ID_INPUT: usize = 12;
 const ID_SEL: usize = 13;
+const ID_TRANSLATE: usize = 14;
+/// OCR de fondo para el botón «Traducir» (LPARAM: `Box<String>`).
+const WM_APP_OCR_DETECTED: u32 = WM_APP + 8;
 const ID_MENU_SEARCH: usize = 100;
 const ID_MENU_COPY: usize = 101;
 const ID_MENU_ASK: usize = 102;
@@ -69,6 +72,13 @@ struct Chat {
     search_template: String,
     /// Botón flotante junto a la selección, oculto salvo con selección.
     sel_btn: HWND,
+    translate_btn: HWND,
+    /// «Traducir» visible solo si el OCR de la captura es otro idioma.
+    translate_visible: bool,
+    /// Ya pulsado: no vuelve a ofrecerse en esta captura.
+    translate_used: bool,
+    /// Texto OCR de la captura, para decidir el botón al abrir o al terminar.
+    translate_text: String,
     sel_range: CHARRANGE,
     sel_text: String,
 }
@@ -259,13 +269,35 @@ fn open(owner: HWND, conv: Conversation, shot: Arc<Shot>, near: Option<RECT>) {
     }
     let Some((hwnd, view, input)) = with(|c| {
         c.conv = conv;
-        c.shot = Some(shot);
+        c.shot = Some(shot.clone());
         c.status = idle_status();
         c.search_template = template.clone();
+        c.translate_visible = false;
+        c.translate_used = false;
+        c.translate_text.clear();
         (c.hwnd, c.view, c.input)
     }) else {
         return;
     };
+    // El botón «Traducir» no debe esperar al OCR ni retrasar la primera
+    // petición: se hace en otro hilo y solo decide la visibilidad.
+    if let Some(t) = with(|c| c.conv.ocr.clone()).flatten().filter(|t| !t.trim().is_empty()) {
+        refresh_translate_button(&t);
+    } else {
+        let target = hwnd.0 as isize;
+        std::thread::spawn(move || {
+            if let Ok(t) = crate::ocr::recognize_shot(&shot) {
+                if !t.trim().is_empty() {
+                    let p = Box::into_raw(Box::new(t));
+                    unsafe {
+                        if PostMessageW(HWND(target as *mut _), WM_APP_OCR_DETECTED, WPARAM(0), LPARAM(p as isize)).is_err() {
+                            drop(Box::from_raw(p));
+                        }
+                    }
+                }
+            }
+        });
+    }
     make_thumb();
     set_text(input, "");
     set_text(view, "");
@@ -317,6 +349,10 @@ fn create(owner: HWND, conv: &Conversation) -> Option<()> {
         let input = child(w!("EDIT"), w!(""), WS_TABSTOP.0 | (ES_MULTILINE | ES_AUTOVSCROLL) as u32, ID_INPUT).ok()?;
         let send_b = child(w!("BUTTON"), w!("Enviar"), WS_TABSTOP.0 | BS_OWNERDRAW as u32, ID_SEND).ok()?;
         let again = child(w!("BUTTON"), w!("Nueva captura"), WS_TABSTOP.0 | BS_OWNERDRAW as u32, ID_NEW).ok()?;
+        let translate_btn = CreateWindowExW(
+            WINDOW_EX_STYLE(0), w!("BUTTON"), w!("Traducir"),
+            WINDOW_STYLE(WS_CHILD.0 | BS_OWNERDRAW as u32), 0, 0, 10, 10, hwnd, HMENU(ID_TRANSLATE as *mut _), instance(), None,
+        ).ok()?;
         // Botón flotante de selección: sin WS_VISIBLE ni tabulación, para no
         // robar el foco; se muestra con SWP_NOACTIVATE.
         let sel_btn = CreateWindowExW(
@@ -333,7 +369,8 @@ fn create(owner: HWND, conv: &Conversation) -> Option<()> {
         send(view, EM_SETEVENTMASK, 0, (ENM_LINK | ENM_SELCHANGE | ENM_SCROLL) as isize);
 
         CHAT.set(Some(Chat {
-            hwnd, owner, view, input, send: send_b, again, sel_btn,
+            hwnd, owner, view, input, send: send_b, again, sel_btn, translate_btn,
+            translate_visible: false, translate_used: false, translate_text: String::new(),
             font: HFONT::default(), small: HFONT::default(),
             conv: conv.clone(), shot: None, thumb: None, status: String::new(),
             gen: next_gen(), cancel: None, partial: String::new(), pending_sources: Vec::new(), start: 0, dirty: false,
@@ -402,6 +439,7 @@ struct Areas {
     view: RECT,
     status: RECT,
     again: RECT,
+    translate: RECT,
     panel: RECT,
     input: RECT,
     send: RECT,
@@ -422,6 +460,8 @@ fn areas(hwnd: HWND) -> Areas {
         view: RECT { left: l, top: s(140), right: r, bottom: (row.top - s(6)).max(s(141)) },
         status: RECT { right: r - s(120), ..row },
         again: RECT { left: r - s(112), ..row },
+        // A la izquierda de «Nueva captura», sin solaparse a ningún DPI.
+        translate: RECT { left: r - s(236), right: r - s(124), ..row },
         input: RECT { left: panel.left + s(12), top: panel.top + s(10), right: panel.right - s(96), bottom: panel.bottom - s(8) },
         send: RECT { left: panel.right - s(84), top: panel.bottom - s(42), right: panel.right - s(10), bottom: panel.bottom - s(10) },
         panel,
@@ -429,12 +469,15 @@ fn areas(hwnd: HWND) -> Areas {
 }
 
 fn layout() {
-    let Some((hwnd, kids)) = with(|c| (c.hwnd, [c.view, c.input, c.send, c.again])) else { return };
+    let Some((hwnd, kids, visible)) = with(|c| (c.hwnd, [c.view, c.input, c.send, c.again, c.translate_btn], c.translate_visible)) else { return };
     let a = areas(hwnd);
-    for (h, r) in kids.into_iter().zip([a.view, a.input, a.send, a.again]) {
+    for (h, r) in kids.into_iter().zip([a.view, a.input, a.send, a.again, a.translate]) {
         unsafe {
             let _ = SetWindowPos(h, None, r.left, r.top, (r.right - r.left).max(1), (r.bottom - r.top).max(1), SWP_NOZORDER | SWP_NOACTIVATE);
         }
+    }
+    unsafe {
+        let _ = ShowWindow(kids[4], if visible { SW_SHOWNORMAL } else { SW_HIDE });
     }
     hide_selection_button();
 }
@@ -519,9 +562,39 @@ fn append(view: HWND, body: &str, force_end: bool) {
     replace_from(view, end, body, force_end);
 }
 
+/// Muestra «Traducir» solo si el texto OCR es otro idioma con claridad
+/// y no se está respondiendo ya.
+fn refresh_translate_button(text: &str) {
+    let show = with(|c| {
+        if c.cancel.is_some() || c.translate_used {
+            false
+        } else {
+            c.translate_text = text.to_string();
+            crate::language::should_translate(text, crate::language::user_language())
+        }
+    }) == Some(true);
+    with(|c| c.translate_visible = show);
+    layout();
+}
+
+fn hide_translate_button() {
+    with(|c| c.translate_visible = false);
+    if let Some(h) = with(|c| c.translate_btn) {
+        unsafe {
+            let _ = ShowWindow(h, SW_HIDE);
+        }
+    }
+}
+
 // ---------- Conversación ----------
 
 fn ask(text: String, auto: bool) {
+    ask_mode(text, auto, None);
+}
+
+fn ask_mode(text: String, auto: bool, forced: Option<crate::harness::Mode>) {
+    // Mientras se responde no se ofrece «Traducir»: `finish` lo reevalúa.
+    hide_translate_button();
     let Some((hwnd, view, template)) = with(|c| (c.hwnd, c.view, c.search_template.clone())) else { return };
     let msg = Message { role: "user".into(), text, auto, ..Default::default() };
     if !auto {
@@ -552,7 +625,7 @@ fn ask(text: String, auto: bool) {
                 drop(Box::from_raw(p));
             }
         };
-        llm::answer(&Config::load(), conv, &shot, &cancel, &emit);
+        llm::answer_mode(&Config::load(), conv, &shot, &cancel, &emit, forced);
     });
 }
 
@@ -629,6 +702,18 @@ fn finish() {
             }
         }
     });
+    // La petición terminó: si «Traducir» no se usó y ya se conoce el
+    // texto de la captura, se vuelve a evaluar (por si llegó con otra
+    // respuesta en curso y `refresh_translate_button` no lo mostró).
+    if let Some(text) = with(|c| {
+        if c.translate_used || c.translate_text.trim().is_empty() {
+            None
+        } else {
+            Some(c.translate_text.clone())
+        }
+    }).flatten() {
+        refresh_translate_button(&text);
+    }
     set_status(&idle_status());
     refresh_send();
     schedule_destroy_if_idle();
@@ -811,7 +896,11 @@ unsafe fn paint(hwnd: HWND) {
         let old = SelectObject(dc, c.small);
         SetBkMode(dc, TRANSPARENT);
         SetTextColor(dc, MUTED);
-        let (mut t, mut r) = (wide(&c.status), a.status);
+        let mut r = a.status;
+        if c.translate_visible {
+            r.right = (a.translate.left - scale(12, dpi)).min(r.right);
+        }
+        let mut t = wide(&c.status);
         t.pop();
         DrawTextW(dc, &mut t, &mut r, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
         SelectObject(dc, old);
@@ -1193,6 +1282,18 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 on_event(wp.0, *Box::from_raw(lp.0 as *mut Event));
                 return LRESULT(0);
             }
+            WM_APP_OCR_DETECTED => {
+                let text = *Box::from_raw(lp.0 as *mut String);
+                if !text.trim().is_empty() {
+                    with(|c| {
+                        if c.conv.ocr.is_none() {
+                            c.conv.ocr = Some(text.clone());
+                        }
+                    });
+                    refresh_translate_button(&text);
+                }
+                return LRESULT(0);
+            }
             WM_TIMER if wp.0 == TIMER_FLUSH => {
                 flush(false);
                 return LRESULT(0);
@@ -1293,6 +1394,16 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     }
                     ID_SEL if code == BN_CLICKED => {
                         on_selection_button_click();
+                    }
+                    ID_TRANSLATE if code == BN_CLICKED => {
+                        // Solo si no hay respuesta en curso: un clic lanza
+                        // la acción directa y el botón no vuelve en esta captura.
+                        if with(|c| c.cancel.is_none()) == Some(true) {
+                            with(|c| c.translate_used = true);
+                            hide_translate_button();
+                            let target = crate::language::language_name(crate::language::user_language());
+                            ask_mode(format!("Tradúcelo al {target}"), false, Some(crate::harness::Mode::AccionDirecta));
+                        }
                     }
                     ID_INPUT if code == EN_CHANGE => {
                         hide_selection_button();

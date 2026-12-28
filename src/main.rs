@@ -6,6 +6,7 @@ mod harness;
 mod history;
 mod hotkey;
 mod image;
+mod language;
 mod links;
 mod llm;
 mod markdown;

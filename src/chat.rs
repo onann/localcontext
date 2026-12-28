@@ -89,6 +89,32 @@ fn next_gen() -> usize {
     GEN_SEQ.fetch_add(1, Ordering::Relaxed).saturating_add(1)
 }
 
+/// La primera creación de `RICHEDIT50W` carga `msftedit.dll` y registra
+/// la clase: si varios hilos la crean a la vez, algunas ventanas quedan
+/// con el contenido insertado pero ilegible (`EM_GETTEXTRANGE` y
+/// `EM_STREAMOUT` devuelven vacío). Una única creación sonda, en
+/// exclusiva, antes de la primera ventana de verdad.
+fn ensure_richedit() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| unsafe {
+        let _ = LoadLibraryW(w!("msftedit.dll"));
+        let Ok(parent) = CreateWindowExW(
+            WINDOW_EX_STYLE(0), w!("STATIC"), w!(""), WS_POPUP, 0, 0, 10, 10,
+            None, None, instance(), None,
+        ) else {
+            return;
+        };
+        if let Ok(view) = CreateWindowExW(
+            WINDOW_EX_STYLE(0), w!("RICHEDIT50W"), w!(""),
+            WINDOW_STYLE(WS_CHILD.0 | WS_VSCROLL.0 | (ES_MULTILINE | ES_READONLY) as u32),
+            0, 0, 10, 10, parent, None, instance(), None,
+        ) {
+            let _ = DestroyWindow(view);
+        }
+        let _ = DestroyWindow(parent);
+    });
+}
+
 /// Acceso breve al estado. Dentro no se debe llamar a nada que envíe mensajes a esta ventana.
 fn with<R>(f: impl FnOnce(&mut Chat) -> R) -> Option<R> {
     CHAT.with(|c| c.try_borrow_mut().ok()?.as_mut().map(f))
@@ -270,7 +296,7 @@ fn message_rtf(m: &Message, template: &str, final_text: bool) -> String {
 
 fn create(owner: HWND, conv: &Conversation) -> Option<()> {
     unsafe {
-        LoadLibraryW(w!("msftedit.dll")).ok()?;
+        ensure_richedit();
         let dpi = system_dpi();
         let hwnd = CreateWindowExW(
             WS_EX_APPWINDOW, CLASS, w!("LocalCompanion"), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
@@ -421,12 +447,13 @@ fn make_thumb() {
 
 // ---------- Vista ----------
 
+/// Longitud del texto en unidades UTF-16, sin tocar la selección: la
+/// consulta `EM_EXSETSEL(-1, -1)` que se usaba antes dependía de lo que
+/// RichEdit hiciera con ese rango no documentado y podía devolver 0 con
+/// el contenido ya insertado.
 fn text_end_raw(view: HWND) -> i32 {
-    let mut cr = CHARRANGE::default();
-    let all = CHARRANGE { cpMin: -1, cpMax: -1 };
-    send(view, EM_EXSETSEL, 0, &all as *const _ as isize);
-    send(view, EM_EXGETSEL, 0, &mut cr as *mut _ as isize);
-    cr.cpMax
+    let gle = GETTEXTLENGTHEX { flags: GTL_DEFAULT, codepage: 1200 };
+    send(view, EM_GETTEXTLENGTHEX, &gle as *const _ as usize, 0) as i32
 }
 
 /// Sin `EN_SELCHANGE` mientras se mueve la selección por programa:
@@ -458,17 +485,25 @@ fn replace_from(view: HWND, start: i32, body: &str, force_end: bool) {
         send(view, EM_EXSETSEL, 0, &range as *const _ as isize);
         let rtf = std::ffi::CString::new(md::document(body)).unwrap_or_default();
         let st = SETTEXTEX { flags: ST_SELECTION, codepage: 0 };
-        send(view, EM_SETTEXTEX, &st as *const _ as usize, rtf.as_ptr() as isize);
+        // Con `ST_SELECTION` devuelve los caracteres copiados; 0 es fallo:
+        // no se finge que el texto entró y se restaura lo anterior.
+        let inserted = send(view, EM_SETTEXTEX, &st as *const _ as usize, rtf.as_ptr() as isize) != 0;
 
-        if sel.cpMax > start || sel.cpMin == sel.cpMax {
-            text_end_raw(view);
-        } else {
+        if !inserted {
             send(view, EM_EXSETSEL, 0, &sel as *const _ as isize);
-        }
-        if bottom {
-            send(view, WM_VSCROLL, SB_BOTTOM.0 as usize, 0);
-        } else {
             send(view, EM_SETSCROLLPOS, 0, &pos as *const _ as isize);
+        } else {
+            if sel.cpMax > start || sel.cpMin == sel.cpMax {
+                let end = text_end_raw(view);
+                send(view, EM_EXSETSEL, 0, &CHARRANGE { cpMin: end, cpMax: end } as *const _ as isize);
+            } else {
+                send(view, EM_EXSETSEL, 0, &sel as *const _ as isize);
+            }
+            if bottom {
+                send(view, WM_VSCROLL, SB_BOTTOM.0 as usize, 0);
+            } else {
+                send(view, EM_SETSCROLLPOS, 0, &pos as *const _ as isize);
+            }
         }
         send(view, WM_SETREDRAW, 1, 0);
         send(view, EM_SETEVENTMASK, 0, mask);
@@ -1465,9 +1500,15 @@ mod tests {
     }
 
     /// RichEdit oculto (sin mostrar ni dar el foco), listo para `replace_from`.
+    /// La creación se serializa entre hilos: los `WM_CREATE` de varios
+    /// `RICHEDIT50W` a la vez dejan controles con el texto insertado pero
+    /// ilegible para `EM_STREAMOUT`/`EM_GETTEXTEX` (solo se ha visto al
+    /// arrancar los seis tests de RichEdit a la vez).
     fn hidden_view() -> Hidden {
+        static CREATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = CREATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        ensure_richedit();
         unsafe {
-            let _ = LoadLibraryW(w!("msftedit.dll"));
             let parent = CreateWindowExW(
                 WINDOW_EX_STYLE(0), w!("STATIC"), w!(""), WS_POPUP, 0, 0, 10, 10,
                 None, None, instance(), None,
@@ -1606,5 +1647,56 @@ mod tests {
         let _ = send(view, EM_EXGETSEL, 0, &mut sel as *mut _ as isize);
         assert_eq!((sel.cpMin, sel.cpMax), (0, 2), "replace_from no debe mover la selección previa");
         assert!(text_end(view) > start);
+    }
+
+    /// Estrés en paralelo: la secuencia completa de los tests reales
+    /// (`replace_from` + `text_range` + `field_destination` +
+    /// `selection_text`) sobre ocho RichEdit distintos a la vez.
+    #[test]
+    fn parallel_richedit_full_sequence() {
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            handles.push(std::thread::spawn(|| {
+                let mut fails: Vec<String> = Vec::new();
+                for i in 0..10 {
+                    let hidden = hidden_view();
+                    let view = hidden.view;
+                    let body = message_rtf(
+                        &Message { role: "assistant".into(), text: "El **coche** y https://ejemplo.es/x".into(), auto: false },
+                        "https://b.es/?q={q}",
+                        true,
+                    );
+                    replace_from(view, 0, &body, true);
+                    let end = text_end(view);
+                    if end <= 0 {
+                        fails.push(format!("iter {i}: text_end={end}"));
+                        continue;
+                    }
+                    let text = text_range(view, CHARRANGE { cpMin: 0, cpMax: end });
+                    if !text.contains("coche") {
+                        fails.push(format!("iter {i}: text_range sin coche (len {end}, text {text:?})"));
+                        continue;
+                    }
+                    let at = text.find("coche").unwrap();
+                    let range = CHARRANGE {
+                        cpMin: text[..at].encode_utf16().count() as i32,
+                        cpMax: text[..at + 5].encode_utf16().count() as i32,
+                    };
+                    if field_destination(view, range).as_deref() != Some("https://b.es/?q=coche") {
+                        fails.push(format!("iter {i}: field_destination no da el destino"));
+                    }
+                    let _ = send(view, EM_EXSETSEL, 0, &CHARRANGE { cpMin: 0, cpMax: -1 } as *const _ as isize);
+                    if selection_text(view).is_none() {
+                        fails.push(format!("iter {i}: selection_text None tras EXSETSEL(0,-1)"));
+                    }
+                }
+                fails
+            }));
+        }
+        let mut all = Vec::new();
+        for h in handles {
+            all.extend(h.join().unwrap());
+        }
+        assert!(all.is_empty(), "fallos: {all:?}");
     }
 }

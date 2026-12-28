@@ -7,15 +7,16 @@
 use crate::{config::Config, links::is_safe_http_url, llm::request_ext};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
 
 pub const MAX_RESULTS: usize = 5;
 pub const MAX_SNIPPET: usize = 500;
 pub const MAX_QUERY: usize = 300;
 const TIMEOUTS: (u32, u32, u32, u32) = (4000, 4000, 20_000, 20_000);
-/// Camofox: conectar en ≤2 s para no retrasar el paso al siguiente
-/// proveedor si el servidor está apagado; la recepción admite 60 s
-/// porque el navegador puede tardar en arrancar o navegar.
-const CAMOFOX_TIMEOUTS: (u32, u32, u32, u32) = (2000, 2000, 10_000, 60_000);
+/// Plazo global de una búsqueda en Camofox: las cuatro llamadas
+/// (`tabs`, `navigate`, `links` y `snapshot`) comparten estos 45 s, no
+/// 60 s cada una.
+const CAMOFOX_DEADLINE_SECS: u64 = 45;
 /// Cerrar la pestaña no debe retrasar apreciablemente: si no responde,
 /// se abandona sin esperar.
 const CAMOFOX_CLOSE_TIMEOUTS: (u32, u32, u32, u32) = (2000, 2000, 2000, 5000);
@@ -183,10 +184,30 @@ fn camofox_call(
     collect_with_timeouts(method, &join(base, path), body, &refs(&headers), timeouts)
 }
 
+/// Timeouts de una llamada Camofox repartiendo el tiempo restante del
+/// plazo global: cada fase se limita a lo que queda, con el tope
+/// histórico de 60 s en recepción.
+fn camofox_timeouts(remaining: Duration) -> (u32, u32, u32, u32) {
+    let ms = remaining.as_millis().min(60_000) as u32;
+    (ms.min(2000), ms.min(2000), ms.min(10_000), ms)
+}
+
 /// Como `camofox_call`, pero un 401/403 se explica como falta de clave
 /// de acceso (`CAMOFOX_ACCESS_KEY`): el servidor la exige en `Bearer`.
-fn camofox_json(base: &str, key: &str, method: &str, path: &str, body: Option<&[u8]>) -> Result<Value, String> {
-    let (status, data) = camofox_call(base, key, method, path, body, CAMOFOX_TIMEOUTS)?;
+/// Si el plazo global se ha agotado, no se intenta la llamada.
+fn camofox_json(
+    base: &str,
+    key: &str,
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+    deadline: Instant,
+) -> Result<Value, String> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(format!("Camofox: plazo de búsqueda de {CAMOFOX_DEADLINE_SECS} s agotado"));
+    }
+    let (status, data) = camofox_call(base, key, method, path, body, camofox_timeouts(remaining))?;
     if matches!(status, 401 | 403) {
         return Err("Camofox pide una clave de acceso (CAMOFOX_ACCESS_KEY): ponla en Ajustes".into());
     }
@@ -195,16 +216,20 @@ fn camofox_json(base: &str, key: &str, method: &str, path: &str, body: Option<&[
 
 fn close_tab(base: &str, key: &str, tab_id: &str, user_id: &str) {
     // `userId` en query y en cuerpo: un fork exige uno y otro el otro.
-    // El cierre se ignora si falla y no debe retrasar la respuesta.
-    let body = serde_json::to_vec(&json!({"userId": user_id})).unwrap_or_default();
-    let _ = camofox_call(
-        base,
-        key,
-        "DELETE",
-        &format!("tabs/{tab_id}?userId={user_id}"),
-        Some(&body),
-        CAMOFOX_CLOSE_TIMEOUTS,
-    );
+    // El cierre va en un hilo aparte: no debe retrasar la respuesta
+    // hasta varios segundos si el servidor se queda colgado.
+    let (base, key, tab_id, user_id) = (base.to_owned(), key.to_owned(), tab_id.to_owned(), user_id.to_owned());
+    std::thread::spawn(move || {
+        let body = serde_json::to_vec(&json!({"userId": user_id})).unwrap_or_default();
+        let _ = camofox_call(
+            &base,
+            &key,
+            "DELETE",
+            &format!("tabs/{tab_id}?userId={user_id}"),
+            Some(&body),
+            CAMOFOX_CLOSE_TIMEOUTS,
+        );
+    });
 }
 
 fn is_blocked_snapshot(snapshot: &str) -> bool {
@@ -317,8 +342,16 @@ fn results_from_links(v: &Value, snippets: &HashMap<String, String>) -> Vec<Sear
         if is_google_host(host) || !seen.insert(url.clone()) {
             continue;
         }
-        let text = item["text"].as_str().unwrap_or_default().trim();
-        let title = if text.is_empty() { host.to_string() } else { text.to_string() };
+        // El texto del enlace suele traer varias líneas: el título es la
+        // primera no vacía, recortada a 120 caracteres.
+        let title = item["text"]
+            .as_str()
+            .unwrap_or_default()
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .map(|line| truncate_chars(line, 120))
+            .unwrap_or_else(|| host.to_string());
         let snippet = snippets
             .get(&url)
             .or_else(|| snippets.get(raw))
@@ -360,6 +393,15 @@ fn parse_snapshot_snippets(snapshot: &str) -> HashMap<String, String> {
 }
 
 pub fn camofox_search(base: &str, key: &str, query: &str) -> Result<Vec<SearchResult>, String> {
+    camofox_search_with_deadline(base, key, query, Duration::from_secs(CAMOFOX_DEADLINE_SECS))
+}
+
+fn camofox_search_with_deadline(
+    base: &str,
+    key: &str,
+    query: &str,
+    budget: Duration,
+) -> Result<Vec<SearchResult>, String> {
     let query = limit_query(query);
     let Some(base) = normalize_camofox_base(base) else {
         return Err("Consulta de búsqueda vacía o Camofox sin configurar".into());
@@ -367,9 +409,10 @@ pub fn camofox_search(base: &str, key: &str, query: &str) -> Result<Vec<SearchRe
     if query.is_empty() {
         return Err("Consulta de búsqueda vacía o Camofox sin configurar".into());
     }
+    let deadline = Instant::now() + budget;
     let user_id = "localcompanion";
     let body = serde_json::to_vec(&json!({"userId": user_id, "sessionKey": "localcompanion"})).map_err(|e| e.to_string())?;
-    let v = camofox_json(&base, key, "POST", "tabs", Some(&body))?;
+    let v = camofox_json(&base, key, "POST", "tabs", Some(&body), deadline)?;
     let tab_id = v["tabId"].as_str().unwrap_or_default().to_string();
     if tab_id.is_empty() {
         return Err("Camofox no ha devuelto la pestaña".into());
@@ -377,16 +420,16 @@ pub fn camofox_search(base: &str, key: &str, query: &str) -> Result<Vec<SearchRe
     let result = (|| -> Result<Vec<SearchResult>, String> {
         let nav = json!({"userId": user_id, "macro": "@google_search", "query": query});
         let body = serde_json::to_vec(&nav).map_err(|e| e.to_string())?;
-        let v = camofox_json(&base, key, "POST", &format!("tabs/{tab_id}/navigate"), Some(&body))?;
+        let v = camofox_json(&base, key, "POST", &format!("tabs/{tab_id}/navigate"), Some(&body), deadline)?;
         if v.get("ok").and_then(Value::as_bool) == Some(false) {
             return Err("Camofox no ha podido navegar a la búsqueda".into());
         }
-        let v = camofox_json(&base, key, "GET", &format!("tabs/{tab_id}/links?userId={user_id}&limit=50"), None)?;
+        let v = camofox_json(&base, key, "GET", &format!("tabs/{tab_id}/links?userId={user_id}&limit=50"), None, deadline)?;
         // El snapshot solo aporta fragmentos emparejados por URL; si
         // falla, los enlaces bastan. Pero una página de bloqueo o de
         // consentimiento sí es un fallo del proveedor.
         let mut snippets = HashMap::new();
-        if let Ok(v) = camofox_json(&base, key, "GET", &format!("tabs/{tab_id}/snapshot?userId={user_id}"), None) {
+        if let Ok(v) = camofox_json(&base, key, "GET", &format!("tabs/{tab_id}/snapshot?userId={user_id}"), None, deadline) {
             if let Some(snapshot) = v["snapshot"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
                 if is_blocked_snapshot(snapshot) {
                     return Err("Camofox ha devuelto una página de bloqueo o de consentimiento".into());
@@ -554,6 +597,17 @@ mod tests {
         assert!(req.contains("Authorization: Bearer fc-key"));
     }
 
+    /// El cierre va en un hilo aparte: espera a que el servidor lo vea.
+    fn wait_for_requests(fake: &Fake, n: usize) -> bool {
+        for _ in 0..200 {
+            if fake.requests.lock().unwrap().len() >= n {
+                return true;
+            }
+            thread::sleep(std::time::Duration::from_millis(10));
+        }
+        false
+    }
+
     fn camofox_fake(links: &str, snapshot: &str) -> Fake {
         fake_server(vec![
             (200, r#"{"tabId":"tab1","url":"about:blank"}"#.into()),
@@ -576,6 +630,7 @@ mod tests {
         assert_eq!(out[0].url, "https://ejemplo.es/uno");
         assert_eq!(out[0].snippet, "Fragmento de uno");
         assert_eq!(out[1].snippet, "Fragmento de dos", "el fragmento no se mezcla");
+        assert!(wait_for_requests(&fake, 5), "el cierre en hilo aparte debe llegar");
         let reqs = fake.requests.lock().unwrap().clone();
         assert_eq!(reqs.len(), 5);
         assert!(reqs[0].starts_with("POST /tabs "));
@@ -621,7 +676,7 @@ mod tests {
                 &format!(r#"{{"url":"https://example.test","snapshot":"{snapshot}"}}"#),
             );
             assert!(camofox_search(&fake.base, "", "hola").is_err(), "{snapshot}");
-            assert_eq!(fake.requests.lock().unwrap().len(), 5, "debe cerrar la pestaña");
+            assert!(wait_for_requests(&fake, 5), "debe cerrar la pestaña: {snapshot}");
         }
     }
 
@@ -629,7 +684,44 @@ mod tests {
     fn camofox_no_links_is_a_provider_failure_and_closes() {
         let fake = camofox_fake(r#"{"links":[]}"#, r#"{"url":"https://example.test","snapshot":"sin enlaces"}"#);
         assert!(camofox_search(&fake.base, "", "hola").is_err());
-        assert_eq!(fake.requests.lock().unwrap().len(), 5);
+        assert!(wait_for_requests(&fake, 5), "debe cerrar la pestaña");
+    }
+
+    #[test]
+    fn camofox_timeouts_share_the_remaining_budget() {
+        // Con el plazo completo manda el tope histórico; al agotarse, cada
+        // fase se limita a lo que queda.
+        assert_eq!(camofox_timeouts(Duration::from_secs(45)), (2000, 2000, 10_000, 45_000));
+        assert_eq!(camofox_timeouts(Duration::from_secs(120)), (2000, 2000, 10_000, 60_000));
+        assert_eq!(camofox_timeouts(Duration::from_millis(1500)), (1500, 1500, 1500, 1500));
+        assert_eq!(camofox_timeouts(Duration::ZERO), (0, 0, 0, 0));
+    }
+
+    #[test]
+    fn camofox_expired_deadline_makes_no_request() {
+        let fake = camofox_fake(r#"{"links":[]}"#, r#"{"url":"https://example.test","snapshot":""}"#);
+        let err = camofox_search_with_deadline(&fake.base, "", "hola", Duration::ZERO).unwrap_err();
+        assert!(err.contains("plazo"), "{err}");
+        assert!(fake.requests.lock().unwrap().is_empty(), "sin plazo no se consulta");
+    }
+
+    #[test]
+    fn camofox_link_title_is_first_nonempty_line_up_to_120() {
+        let long = "T".repeat(150);
+        let fake = camofox_fake(
+            &format!(r#"{{"links":[{{"url":"https://ejemplo.es/","text":"\n  \n{long}\nSegunda línea"}}]}}"#),
+            r#"{"url":"https://example.test","snapshot":""}"#,
+        );
+        let out = camofox_search(&fake.base, "", "hola").unwrap();
+        assert_eq!(out[0].title.chars().count(), 120, "máximo 120 caracteres: {:?}", out[0].title);
+        assert!(out[0].title.ends_with('…'));
+        assert!(!out[0].title.contains("Segunda"), "solo la primera línea no vacía");
+        // Sin texto usable, el título sigue siendo el host.
+        let fake = camofox_fake(
+            r#"{"links":[{"url":"https://ejemplo.es/","text":"  \n  "}]}"#,
+            r#"{"url":"https://example.test","snapshot":""}"#,
+        );
+        assert_eq!(camofox_search(&fake.base, "", "hola").unwrap()[0].title, "ejemplo.es");
     }
 
     #[test]

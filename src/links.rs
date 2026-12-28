@@ -109,6 +109,27 @@ pub fn url_for_field(url: &str) -> String {
     out
 }
 
+/// Inverso de [`percent_encode`]: `%XX` válido se vuelve al byte; un `%`
+/// suelto o con hex inválido se deja tal cual.
+pub fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            let hex = std::str::from_utf8(&b[i + 1..i + 3]).unwrap_or("");
+            if let Ok(v) = u8::from_str_radix(hex, 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -195,6 +216,12 @@ mod tests {
         assert!(!is_keyword_linkable("Nota:"));
         assert!(!is_keyword_linkable("a".repeat(81).as_str()));
         assert!(is_keyword_linkable("a".repeat(80).as_str()));
+    }
+
+    #[test]
+    fn percent_decode_restores_encoded_destination() {
+        assert_eq!(percent_decode("https://ejemplo.es/caf%C3%A9?q=a%20b%26c"), "https://ejemplo.es/café?q=a b&c");
+        assert_eq!(percent_decode("100% y %zz"), "100% y %zz");
     }
 
     #[test]

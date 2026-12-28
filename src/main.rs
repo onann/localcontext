@@ -7,10 +7,12 @@ mod hotkey;
 mod image;
 mod llm;
 mod markdown;
+mod menu;
 mod ocr;
 mod overlay;
 mod search;
 mod settings;
+mod theme;
 mod util;
 
 use config::Config;
@@ -21,19 +23,13 @@ use windows::{
     Win32::{
         Foundation::*,
         System::{Registry::*, Threading::CreateMutexW, Time::*},
-        UI::{Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
+        UI::{Controls::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
     },
 };
 
 const CLASS: PCWSTR = w!("LocalCompanionMain");
 const TIMER_PURGE: usize = 1;
 const TIMER_CAPTURE: usize = 2;
-const ID_CAPTURE: usize = 1;
-const ID_SETTINGS: usize = 2;
-const ID_AUTOSTART: usize = 3;
-const ID_CLEAR: usize = 4;
-const ID_EXIT: usize = 5;
-const ID_HISTORY: usize = 100;
 const MAX_HISTORY: usize = 25;
 const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 
@@ -76,7 +72,7 @@ fn main() {
         register(CLASS, Some(wndproc), 0);
         register(overlay::CLASS, Some(overlay::wndproc), 0);
         register(chat::CLASS, Some(chat::wndproc), 0);
-        register(settings::CLASS, Some(settings::wndproc), 6);
+        register(settings::CLASS, Some(settings::wndproc), 0);
 
         // Ventana normal oculta (no message-only) para recibir el aviso TaskbarCreated.
         let Ok(hwnd) = CreateWindowExW(WINDOW_EX_STYLE(0), CLASS, title, WS_POPUP, 0, 0, 0, 0, None, None, instance(), None) else {
@@ -184,57 +180,35 @@ fn local_time(unix: u64) -> String {
     format!("{:02}/{:02} {:02}:{:02}", l.wDay, l.wMonth, l.wHour, l.wMinute)
 }
 
+pub(crate) fn main_time(unix: u64) -> String {
+    local_time(unix)
+}
+
 unsafe fn menu(hwnd: HWND) {
     history::purge();
     let mut convs = history::list();
     convs.truncate(MAX_HISTORY);
-    let (Ok(m), Ok(sub)) = (CreatePopupMenu(), CreatePopupMenu()) else { return };
-    let add = |menu: HMENU, flags: MENU_ITEM_FLAGS, id: usize, text: &str| {
-        let _ = AppendMenuW(menu, flags, id, PCWSTR(wide(text).as_ptr()));
-    };
-    add(m, MF_STRING, ID_CAPTURE, "Seleccionar zona");
-    let _ = SetMenuDefaultItem(m, ID_CAPTURE as u32, 0);
-    for (i, c) in convs.iter().enumerate() {
-        add(sub, MF_STRING, ID_HISTORY + i, &format!("{}\t{}", c.title().replace('&', "&&"), local_time(c.updated)));
-    }
-    if convs.is_empty() {
-        add(sub, MF_STRING | MF_GRAYED, 0, "Sin conversaciones en los últimos 7 días");
-    } else {
-        add(sub, MF_SEPARATOR, 0, "");
-        add(sub, MF_STRING, ID_CLEAR, "Borrar historial…");
-    }
-    add(m, MF_POPUP, sub.0 as usize, "Historial");
-    add(m, MF_SEPARATOR, 0, "");
-    add(m, MF_STRING, ID_SETTINGS, "Ajustes…");
-    add(m, if autostart_enabled() { MF_CHECKED } else { MF_STRING }, ID_AUTOSTART, "Iniciar con Windows");
-    add(m, MF_SEPARATOR, 0, "");
-    add(m, MF_STRING, ID_EXIT, "Salir");
-
-    let mut p = POINT::default();
-    let _ = GetCursorPos(&mut p);
-    // Necesario para que el menú se cierre al pulsar fuera.
-    let _ = SetForegroundWindow(hwnd);
-    let id = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, 0, hwnd, None).0 as usize;
-    let _ = DestroyMenu(m);
+    let cfg = Config::load();
+    let id = menu::show(hwnd, &convs, autostart_enabled(), &cfg.hotkey);
     match id {
         // Da tiempo a que el menú termine de desvanecerse y no salga en la captura.
-        ID_CAPTURE => {
+        menu::ID_CAPTURE => {
             SetTimer(hwnd, TIMER_CAPTURE, 200, None);
         }
-        ID_SETTINGS => settings::open(hwnd),
-        ID_AUTOSTART => toggle_autostart(),
-        ID_CLEAR => {
+        menu::ID_SETTINGS => settings::open(hwnd),
+        menu::ID_AUTOSTART => toggle_autostart(),
+        menu::ID_CLEAR => {
             let q = w!("¿Borrar todas las conversaciones guardadas y sus capturas?");
             if MessageBoxW(hwnd, q, w!("LocalCompanion"), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES {
                 chat::forget();
                 history::clear();
             }
         }
-        ID_EXIT => {
+        menu::ID_EXIT => {
             let _ = DestroyWindow(hwnd);
         }
-        _ if id >= ID_HISTORY => {
-            if let Some(c) = convs.into_iter().nth(id - ID_HISTORY) {
+        _ if id >= menu::ID_HISTORY => {
+            if let Some(c) = convs.into_iter().nth(id - menu::ID_HISTORY) {
                 chat::resume(hwnd, c);
             }
         }
@@ -286,6 +260,20 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     _ => {}
                 }
                 return LRESULT(0);
+            }
+            WM_MEASUREITEM => {
+                menu::measure_item(&mut *(lp.0 as *mut MEASUREITEMSTRUCT), system_dpi());
+                return LRESULT(0);
+            }
+            WM_DRAWITEM => {
+                menu::draw_item(&*(lp.0 as *const DRAWITEMSTRUCT));
+                return LRESULT(1);
+            }
+            WM_MENUCHAR => {
+                let r = menu::menu_char(wp, lp);
+                if r.0 != 0 {
+                    return r;
+                }
             }
             WM_DESTROY => {
                 let _ = Shell_NotifyIconW(NIM_DELETE, &tray_data(hwnd));

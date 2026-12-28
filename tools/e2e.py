@@ -216,7 +216,9 @@ try:
     conf('txt');n=len(reqs);capture();check('fallback OCR',wait(lambda:len(reqs)==n+2 and 'para más datos' in view() and idle()),reqs[n:])
     o=reqs[-1]['messages'][1]['content'];check('OCR lee el texto','E0599' in o and '48213' in o,o);print('  OCR:',repr(o.split('<captura>')[1][:120]))
     conf('decl');n=len(reqs);capture();check('modelo declarado solo texto: 1 petición sin imagen',wait(lambda:'para más datos' in view() and idle()) and len(reqs)==n+1)
-    conf('vis',web_search=True,firecrawl_url=f'http://127.0.0.1:{srv.server_port}');n=len(reqs);capture();check('búsqueda: ciclo completo',wait(lambda:len(search_reqs)>=1 and len(reqs)>=n+2 and 'París' in view() and idle()),f'reqs={reqs[n:]} search={search_reqs}')
+    # search_providers como en las tarjetas de Ajustes: Firecrawl primero y
+    # activado, Tavily y Camofox desactivados; solo sale la consulta.
+    conf('vis',web_search=True,firecrawl_url=f'http://127.0.0.1:{srv.server_port}',search_providers=[{'id':'firecrawl','enabled':True},{'id':'tavily','enabled':False},{'id':'camofox','enabled':False}]);n=len(reqs);capture();check('búsqueda: ciclo completo',wait(lambda:len(search_reqs)>=1 and len(reqs)>=n+2 and 'París' in view() and idle()),f'reqs={reqs[n:]} search={search_reqs}')
     check('búsqueda: consulta sin imagen ni OCR',bool(search_reqs) and search_reqs[-1].get('query')=='capital de Francia' and set(search_reqs[-1])=={'query','limit','_auth'} and 'data:image' not in json.dumps(search_reqs[-1]) and 'E0599' not in json.dumps(search_reqs[-1]) and '<captura>' not in json.dumps(search_reqs[-1]),search_reqs[-1:] if search_reqs else '')
     check('búsqueda: resultado vuelve al modelo',len(reqs)>n+1 and any(m.get('role')=='tool' and 'ejemplo.test/paris' in str(m.get('content','')) for m in reqs[n+1].get('messages',[])),reqs[n+1:] if len(reqs)>n+1 else '')
     conf('vis',web_search=False);n2=len(reqs);capture();check('sin búsqueda no hay tools',wait(lambda:len(reqs)>n2 and idle()) and 'tools' not in reqs[-1] and 'buscar_web' not in reqs[-1]['messages'][0]['content'],reqs[-1:] if reqs else '')

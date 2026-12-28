@@ -36,12 +36,16 @@ pub enum VisionState {
 }
 
 impl VisionState {
-    /// De la configuración guardada y de lo declarado por el servidor.
-    /// Sin red: solo `config.json` y la caché de `settings`.
+    /// De la configuración guardada, de la caché de `llm` (lo comprobado o
+    /// declarado al recargar la lista) y de lo declarado por el servidor.
+    /// Sin red: solo `config.json` y las cachés ya guardadas en memoria.
     pub fn from_config(cfg: &Config) -> Self {
         let key = format!("{}|{}", cfg.endpoint.trim(), cfg.model.trim());
         if let Some(checked) = cfg.vision_checked.get(&key) {
             return if *checked { Self::Yes } else { Self::No };
+        }
+        if let Some(cached) = crate::llm::vision_cached(&cfg.endpoint, &cfg.model) {
+            return if cached { Self::Yes } else { Self::No };
         }
         match crate::settings::declared_vision(&cfg.endpoint, &cfg.model) {
             Some(true) => Self::Yes,

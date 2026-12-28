@@ -18,6 +18,13 @@ const ID_NAV_CAPTURA: usize = 31;
 const ID_NAV_BUSQUEDA: usize = 32;
 const ID_VISION_ON: usize = 22;
 const ID_WEB_ON: usize = 23;
+/// Base de los botones de proveedor: interruptor = base + 3*i, subir =
+/// base + 3*i + 1, bajar = base + 3*i + 2, con `i` el índice inicial.
+/// Los ids se quedan con su botón al reordenar las tarjetas.
+const ID_PROV_BASE: usize = 100;
+/// Geometría de las tarjetas de proveedor (lógicos): primera tarjeta y paso.
+const PROV_TOP: i32 = 172;
+const PROV_STEP: i32 = 122;
 const SECTION_MODELO: usize = 0;
 const SECTION_CAPTURA: usize = 1;
 const SECTION_BUSQUEDA: usize = 2;
@@ -39,11 +46,7 @@ struct Ui {
     save_b: HWND,
     cancel_b: HWND,
     web_on: HWND,
-    tavily_key: HWND,
-    firecrawl_url: HWND,
-    firecrawl_key: HWND,
-    camofox_url: HWND,
-    camofox_key: HWND,
+    browser_search: HWND,
     note: HWND,
     card: HWND,
     dpi: u32,
@@ -78,6 +81,52 @@ thread_local! {
     static HOVER: RefCell<HashMap<isize, bool>> = RefCell::new(HashMap::new());
     /// La nota inferior es un error (rojo suave) o información (gris).
     static NOTE_ERROR: Cell<bool> = const { Cell::new(false) };
+    /// Tarjetas de proveedor de la sección de búsqueda, en el orden del
+    /// borrador: nada se guarda hasta pulsar «Guardar».
+    static PROVIDERS: RefCell<Vec<ProviderUi>> = const { RefCell::new(Vec::new()) };
+    /// Color del texto de estado de cada tarjeta (WM_CTLCOLORSTATIC).
+    static PROVIDER_STATUS_COLOR: RefCell<HashMap<isize, COLORREF>> = RefCell::new(HashMap::new());
+}
+
+/// Una tarjeta de proveedor: cabecera, interruptor, subir/bajar y sus
+/// campos. Los `HWND` quedan fijos; al mover, se recolocan.
+struct ProviderUi {
+    id: String,
+    name: &'static str,
+    enabled: bool,
+    header: HWND,
+    status: HWND,
+    toggle: HWND,
+    up: HWND,
+    down: HWND,
+    toggle_id: usize,
+    up_id: usize,
+    down_id: usize,
+    labels: Vec<HWND>,
+    fields: Vec<HWND>,
+    help: Option<HWND>,
+}
+
+fn provider_name(id: &str) -> &'static str {
+    match id {
+        "tavily" => "Tavily",
+        "firecrawl" => "Firecrawl",
+        "camofox" => "Camofox",
+        _ => "Proveedor",
+    }
+}
+
+fn provider_index_by_button(id: usize) -> Option<usize> {
+    if !(ID_PROV_BASE..ID_PROV_BASE + 9).contains(&id) {
+        return None;
+    }
+    PROVIDERS.with_borrow(|v| {
+        v.iter().position(|p| p.toggle_id == id || p.up_id == id || p.down_id == id)
+    })
+}
+
+fn first_provider_field() -> Option<HWND> {
+    PROVIDERS.with_borrow(|v| v.first().and_then(|p| p.fields.first().copied()))
 }
 
 fn ui() -> Option<Ui> {
@@ -90,6 +139,145 @@ pub fn window() -> HWND {
 
 pub fn declared_vision(endpoint: &str, model: &str) -> Option<bool> {
     DECLARED.with_borrow(|d| d.get(&format!("{}|{}", endpoint.trim(), model.trim())).copied().flatten())
+}
+
+/// Configuración con los valores actuales de los controles de proveedor
+/// (claves y direcciones tecleadas, orden y activación del borrador),
+/// para consultar estados sin guardar nada.
+fn draft_provider_config() -> Config {
+    let snapshot: Vec<(String, bool, Vec<String>)> = PROVIDERS.with_borrow(|v| {
+        v.iter()
+            .map(|p| (p.id.clone(), p.enabled, p.fields.iter().map(|h| window_text(*h).trim().to_string()).collect()))
+            .collect()
+    });
+    let mut c = Config::load();
+    for (id, enabled, texts) in &snapshot {
+        match id.as_str() {
+            "tavily" => { let _ = c.set_tavily_key(texts.first().map(String::as_str).unwrap_or("")); }
+            "firecrawl" => {
+                c.firecrawl_url = texts.first().cloned().unwrap_or_default();
+                let _ = c.set_firecrawl_key(texts.get(1).map(String::as_str).unwrap_or(""));
+            }
+            "camofox" => {
+                c.camofox_url = texts.first().cloned().unwrap_or_default();
+                let _ = c.set_camofox_key(texts.get(1).map(String::as_str).unwrap_or(""));
+            }
+            _ => {}
+        }
+        let _ = c.set_search_provider_enabled(id, *enabled);
+    }
+    c
+}
+
+/// Refresca número, estado y colores de las tarjetas desde los valores
+/// actuales de los controles: se actualizan al escribir, sin esperar a
+/// «Guardar». También deja subir/bajar según la posición.
+fn refresh_provider_statuses() {
+    let cfg = draft_provider_config();
+    // Se captura todo lo necesario y se suelta el préstamo antes de las
+    // llamadas Win32: `set_text`/`InvalidateRect` pueden reentrar en
+    // `wndproc` (p. ej. por `EN_CHANGE`) y el `RefCell` no admite dos
+    // préstamos a la vez.
+    struct Snapshot {
+        id: String,
+        name: &'static str,
+        header: HWND,
+        status: HWND,
+        toggle: HWND,
+        up: HWND,
+        down: HWND,
+    }
+    let snapshot: Vec<Snapshot> = PROVIDERS.with_borrow(|providers| {
+        providers
+            .iter()
+            .map(|p| Snapshot { id: p.id.clone(), name: p.name, header: p.header, status: p.status, toggle: p.toggle, up: p.up, down: p.down })
+            .collect()
+    });
+    let count = snapshot.len();
+    for (idx, p) in snapshot.iter().enumerate() {
+        set_text(p.header, &format!("{}. {}", idx + 1, p.name));
+        let (text, color) = match cfg.search_provider_status(&p.id) {
+            crate::config::SearchProviderStatus::Active => ("Listo", theme::SUCCESS),
+            crate::config::SearchProviderStatus::Disabled => ("Desactivado", theme::DISABLED),
+            crate::config::SearchProviderStatus::Unconfigured => {
+                let text = match p.id.as_str() {
+                    "tavily" => "Falta la clave",
+                    "firecrawl" if cfg.firecrawl_url.trim().is_empty() => "Falta la dirección",
+                    "camofox" => "Falta la dirección",
+                    _ => "Falta la clave",
+                };
+                (text, theme::WARN)
+            }
+        };
+        set_text(p.status, text);
+        PROVIDER_STATUS_COLOR.with_borrow_mut(|m| { m.insert(p.status.0 as isize, color); });
+        unsafe {
+            let _ = InvalidateRect(p.status, None, true);
+            let _ = InvalidateRect(p.toggle, None, true);
+            let _ = EnableWindow(p.up, idx > 0);
+            let _ = EnableWindow(p.down, idx + 1 < count);
+        }
+    }
+}
+
+/// Recoloca las tarjetas en el orden actual del borrador y reordena el
+/// tabulado: el primer control de la primera tarjeta queda el primero
+/// (se traen a `HWND_TOP` en orden inverso, que es como Win32 tabula).
+fn layout_providers() {
+    let Some(u) = ui() else { return };
+    let dpi = u.dpi;
+    let s = |v: i32| scale(v, dpi);
+    let (edit_h, edit_y_off) = {
+        let dc = unsafe { CreateCompatibleDC(None) };
+        let old = unsafe { SelectObject(dc, u.font) };
+        let mut tm = TEXTMETRICW::default();
+        let _ = unsafe { GetTextMetricsW(dc, &mut tm) };
+        unsafe { SelectObject(dc, old); let _ = DeleteDC(dc); }
+        let h = (tm.tmHeight * 96 / dpi as i32).max(1);
+        (h, (32 - h) / 2)
+    };
+    let move_hwnd = |h: HWND, x: i32, y: i32, w: i32, hgt: i32| unsafe {
+        let _ = SetWindowPos(h, HWND_TOP, s(x), s(y), s(w), s(hgt), SWP_NOACTIVATE);
+    };
+    // Copia de los controles antes de moverlos: `SetWindowPos` puede
+    // reentrar en `wndproc` y no debe hacerse bajo un préstamo de
+    // `PROVIDERS`.
+    struct Layout {
+        fields: Vec<HWND>,
+        labels: Vec<HWND>,
+        help: Option<HWND>,
+        toggle: HWND,
+        up: HWND,
+        down: HWND,
+        status: HWND,
+        header: HWND,
+    }
+    let snapshot: Vec<Layout> = PROVIDERS.with_borrow(|providers| {
+        providers
+            .iter()
+            .map(|p| Layout { fields: p.fields.clone(), labels: p.labels.clone(), help: p.help, toggle: p.toggle, up: p.up, down: p.down, status: p.status, header: p.header })
+            .collect()
+    });
+    for (idx, p) in snapshot.iter().enumerate().rev() {
+        let top = PROV_TOP + idx as i32 * PROV_STEP;
+        let two = p.fields.len() > 1;
+        // Campos: el último primero, para que el primero quede el último en Z.
+        for (fi, h) in p.fields.iter().enumerate().rev() {
+            let (x, w) = if !two { (200, 500) } else if fi == 0 { (200, 240) } else { (452, 248) };
+            move_hwnd(*h, x + 10, top + 66 + edit_y_off, w - 20, edit_h);
+        }
+        if let Some(help) = p.help { move_hwnd(help, 200, top + 100, 500, 20); }
+        for (li, h) in p.labels.iter().enumerate().rev() {
+            let (x, w) = if !two { (200, 500) } else if li == 0 { (200, 240) } else { (452, 248) };
+            move_hwnd(*h, x, top + 44, w, 20);
+        }
+        move_hwnd(p.down, 593, top, 28, 32);
+        move_hwnd(p.up, 561, top, 28, 32);
+        move_hwnd(p.toggle, 505, top, 52, 32);
+        move_hwnd(p.status, 370, top, 130, 32);
+        move_hwnd(p.header, 200, top, 170, 32);
+    }
+    refresh_provider_statuses();
 }
 
 fn set_font(h: HWND, f: HFONT) {
@@ -387,7 +575,10 @@ fn open_impl(owner: HWND, force_dpi: Option<u32>, offscreen: bool) {
         // WS_CLIPCHILDREN: el padre pinta barra y marcos sin dibujar
         // encima de los hijos (evita fotogramas a medio pintar).
         let style = WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
-        let mut r = RECT { left: 0, top: 0, right: s(720), bottom: s(540) };
+        // 600 lógicos: las tres tarjetas de proveedor caben en Búsqueda
+        // web (172 + 3×122) y en 1080p al 150 % hay margen tras la barra
+        // de título y la de tareas (1080·1,5 = 1620 > 600·1,5 + título).
+        let mut r = RECT { left: 0, top: 0, right: s(720), bottom: s(600) };
         let _ = AdjustWindowRect(&mut r, style, false);
         let (w, h) = (r.right - r.left, r.bottom - r.top);
         let (x, y) = if offscreen {
@@ -419,16 +610,18 @@ fn open_impl(owner: HWND, force_dpi: Option<u32>, offscreen: bool) {
             set_font(h, section_font);
             m.push(h);
         };
-        let help = |m: &mut Vec<HWND>, text: &str, y: i32, w: i32| {
+        let help = |m: &mut Vec<HWND>, text: &str, y: i32, w: i32| -> HWND {
             let h = child(w!("STATIC"), text, 0, 0, 0, 200, y, w, 20);
             set_font(h, small);
             HELP.with_borrow_mut(|v| v.push(h));
             m.push(h);
+            h
         };
-        let label = |m: &mut Vec<HWND>, text: &str, y: i32, w: i32| {
+        let label = |m: &mut Vec<HWND>, text: &str, y: i32, w: i32| -> HWND {
             let h = child(w!("STATIC"), text, 0, 0, 0, 200, y, w, 20);
             set_font(h, small);
             m.push(h);
+            h
         };
         // Un EDIT de una línea no centra el texto: altura exacta de la
         // fuente (tmHeight) y centrado dentro del marco de 32 px.
@@ -455,7 +648,7 @@ fn open_impl(owner: HWND, force_dpi: Option<u32>, offscreen: bool) {
         // Navegación lateral.
         let nav = [
             child(w!("BUTTON"), "Modelo", tab | BS_OWNERDRAW as u32, 0, ID_NAV_MODELO, 12, 16, 156, 40),
-            child(w!("BUTTON"), "Captura", tab | BS_OWNERDRAW as u32, 0, ID_NAV_CAPTURA, 12, 64, 156, 40),
+            child(w!("BUTTON"), "Captura y chat", tab | BS_OWNERDRAW as u32, 0, ID_NAV_CAPTURA, 12, 64, 156, 40),
             child(w!("BUTTON"), "Búsqueda web", tab | BS_OWNERDRAW as u32, 0, ID_NAV_BUSQUEDA, 12, 112, 156, 40),
         ];
         let mut secs: [Vec<HWND>; 3] = [Vec::new(), Vec::new(), Vec::new()];
@@ -517,9 +710,9 @@ fn open_impl(owner: HWND, force_dpi: Option<u32>, offscreen: bool) {
         // Un hijo creado después queda DEBAJO en el orden Z: la tarjeta va
         // al fondo para que «Comprobar» quede encima (sin tocar el tab).
         let _ = SetWindowPos(card, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-        // Sección Captura.
+        // Sección Captura y chat.
         let c = &mut secs[SECTION_CAPTURA];
-        section_title(c, "Captura", 16);
+        section_title(c, "Captura y chat", 16);
         help(c, "Atajo para seleccionar una zona de la pantalla.", 46, 500);
         label(c, "Atajo de teclado", 76, 500);
         let hot = field(c, &cfg.hotkey, tab | ES_AUTOHSCROLL as u32, 0, 200, 98, 500);
@@ -527,49 +720,101 @@ fn open_impl(owner: HWND, force_dpi: Option<u32>, offscreen: bool) {
         let vision_on = child(w!("BUTTON"), "Enviar la imagen si el modelo la admite", tab | BS_OWNERDRAW as u32, 0, ID_VISION_ON, 200, 172, 500, 32);
         c.push(vision_on);
         help(c, "Si no la admite, se leerá el texto con OCR.", 212, 500);
-        // Sección Búsqueda web.
+        label(c, "Buscador para los enlaces", 232, 500);
+        let browser_search = field(c, &cfg.browser_search_url, tab | ES_AUTOHSCROLL as u32, 0, 200, 254, 500);
+        help(c, "{q} se sustituye por el texto buscado. Vacío usa Google.", 288, 500);
+        // Sección Búsqueda web: una tarjeta por proveedor, en el orden de
+        // `cfg.search_providers`. El borrador vive en `PROVIDERS` hasta
+        // «Guardar».
         let b = &mut secs[SECTION_BUSQUEDA];
         section_title(b, "Búsqueda web", 16);
-        // La ayuda no cabe en una línea de 500 px: dos líneas y el resto
-        // de la sección baja 20 px.
         help(b, "Permite que el modelo consulte internet cuando lo necesite.", 46, 500);
         help(b, "Solo se envía la consulta, nunca la captura.", 66, 500);
         let web_on = child(w!("BUTTON"), "Búsqueda web (Tavily, Firecrawl o Camofox)", tab | BS_OWNERDRAW as u32, 0, ID_WEB_ON, 200, 96, 500, 32);
         b.push(web_on);
-        help(b, "Se prueban en este orden: Tavily, Firecrawl y Camofox.", 140, 500);
-        label(b, "Tavily", 166, 500);
-        let tavily_key = field(b, &cfg.tavily_key(), tab | ES_AUTOHSCROLL as u32 | ES_PASSWORD as u32, 0, 200, 188, 500);
-        label(b, "Firecrawl", 232, 500);
-        let firecrawl_url = field(b, &cfg.firecrawl_url, tab | ES_AUTOHSCROLL as u32, 0, 200, 254, 240);
-        // El segundo campo de la fila va a x=452 (misma anchura 248 que antes).
-        let firecrawl_key = {
-            let h = child(w!("EDIT"), &cfg.firecrawl_key(), tab | ES_AUTOHSCROLL as u32 | ES_PASSWORD as u32, 0, 0, 452 + 10, 254 + edit_y_off, 248 - 20, edit_h);
-            FRAMES.with_borrow_mut(|v| v.push((h, RECT { left: s(452), top: s(254), right: s(452 + 248), bottom: s(254 + 32) })));
-            b.push(h);
+        help(b, "Se prueban en este orden. Si uno falla, se pasa al siguiente.", 140, 500);
+        // Segundo campo de una fila de dos: a x=452, como el resto.
+        let field_second = |m: &mut Vec<HWND>, text: &str, style: u32, ex: u32, y: i32| {
+            let h = child(w!("EDIT"), text, style, ex, 0, 452 + 10, y + edit_y_off, 248 - 20, edit_h);
+            FRAMES.with_borrow_mut(|v| v.push((h, RECT { left: s(452), top: s(y), right: s(452 + 248), bottom: s(y + 32) })));
+            m.push(h);
             h
         };
-        label(b, "Camofox", 292, 500);
-        let camofox_url = field(b, &cfg.camofox_url, tab | ES_AUTOHSCROLL as u32, 0, 200, 314, 240);
-        let camofox_key = {
-            let h = child(w!("EDIT"), &cfg.camofox_key(), tab | ES_AUTOHSCROLL as u32 | ES_PASSWORD as u32, 0, 0, 452 + 10, 314 + edit_y_off, 248 - 20, edit_h);
-            FRAMES.with_borrow_mut(|v| v.push((h, RECT { left: s(452), top: s(314), right: s(452 + 248), bottom: s(314 + 32) })));
-            b.push(h);
+        let label_second = |m: &mut Vec<HWND>, text: &str, y: i32| {
+            let h = child(w!("STATIC"), text, 0, 0, 0, 452, y, 248, 20);
+            set_font(h, small);
+            m.push(h);
             h
         };
-        let note = child(w!("STATIC"), "", 0, 0, 0, 200, 430, 500, 40);
-        let save_b = child(w!("BUTTON"), "Guardar", tab | (BS_OWNERDRAW as u32) | (BS_DEFPUSHBUTTON as u32), 0, IDOK.0 as usize, 522, 492, 84, 32);
-        let cancel_b = child(w!("BUTTON"), "Cancelar", tab | BS_OWNERDRAW as u32, 0, IDCANCEL.0 as usize, 612, 492, 88, 32);
+        let mut providers_ui: Vec<ProviderUi> = Vec::new();
+        for (i, p) in crate::config::normalize_search_providers(&cfg.search_providers).into_iter().enumerate() {
+            let top = PROV_TOP + i as i32 * PROV_STEP;
+            let header = child(w!("STATIC"), &format!("{}. {}", i + 1, provider_name(&p.id)), 0, 0, 0, 200, top, 170, 32);
+            set_font(header, bold);
+            b.push(header);
+            let status = child(w!("STATIC"), "", 1, 0, 0, 370, top, 130, 32); // SS_RIGHT: estado a la derecha
+            set_font(status, small);
+            b.push(status);
+            let toggle = child(w!("BUTTON"), "", tab | BS_OWNERDRAW as u32, 0, ID_PROV_BASE + 3 * i, 505, top, 52, 32);
+            b.push(toggle);
+            let up = child(w!("BUTTON"), "Subir", tab | BS_OWNERDRAW as u32, 0, ID_PROV_BASE + 3 * i + 1, 561, top, 28, 32);
+            b.push(up);
+            let down = child(w!("BUTTON"), "Bajar", tab | BS_OWNERDRAW as u32, 0, ID_PROV_BASE + 3 * i + 2, 593, top, 28, 32);
+            b.push(down);
+            let mut labels: Vec<HWND> = Vec::new();
+            let mut fields: Vec<HWND> = Vec::new();
+            let mut help_h: Option<HWND> = None;
+            match p.id.as_str() {
+                "tavily" => {
+                    labels.push(label(b, "Clave", top + 44, 500));
+                    fields.push(field(b, &cfg.tavily_key(), tab | ES_AUTOHSCROLL as u32 | ES_PASSWORD as u32, 0, 200, top + 66, 500));
+                }
+                "firecrawl" => {
+                    labels.push(label(b, "Dirección", top + 44, 240));
+                    labels.push(label_second(b, "Clave", top + 44));
+                    fields.push(field(b, &cfg.firecrawl_url, tab | ES_AUTOHSCROLL as u32, 0, 200, top + 66, 240));
+                    fields.push(field_second(b, &cfg.firecrawl_key(), tab | ES_AUTOHSCROLL as u32 | ES_PASSWORD as u32, 0, top + 66));
+                }
+                "camofox" => {
+                    labels.push(label(b, "Dirección", top + 44, 240));
+                    labels.push(label_second(b, "Clave de acceso (opcional)", top + 44));
+                    fields.push(field(b, &cfg.camofox_url, tab | ES_AUTOHSCROLL as u32, 0, 200, top + 66, 240));
+                    fields.push(field_second(b, &cfg.camofox_key(), tab | ES_AUTOHSCROLL as u32 | ES_PASSWORD as u32, 0, top + 66));
+                    help_h = Some(help(b, "Ejemplo de dirección: localhost:9377", top + 100, 500));
+                }
+                _ => {}
+            }
+            let _ = EnableWindow(up, i > 0);
+            let _ = EnableWindow(down, i + 1 < crate::config::SEARCH_PROVIDER_IDS.len());
+            providers_ui.push(ProviderUi {
+                id: p.id.clone(), name: provider_name(&p.id),
+                enabled: p.enabled, header, status, toggle, up, down,
+                toggle_id: ID_PROV_BASE + 3 * i, up_id: ID_PROV_BASE + 3 * i + 1, down_id: ID_PROV_BASE + 3 * i + 2,
+                labels, fields, help: help_h,
+            });
+        }
+        PROVIDERS.with_borrow_mut(|v| *v = providers_ui);
+        let note = child(w!("STATIC"), "", 0, 0, 0, 200, 538, 500, 20);
+        let save_b = child(w!("BUTTON"), "Guardar", tab | (BS_OWNERDRAW as u32) | (BS_DEFPUSHBUTTON as u32), 0, IDOK.0 as usize, 522, 560, 84, 32);
+        let cancel_b = child(w!("BUTTON"), "Cancelar", tab | BS_OWNERDRAW as u32, 0, IDCANCEL.0 as usize, 612, 560, 88, 32);
         for h in [nav[0], nav[1], nav[2], reload_b, check, vision_on, web_on, save_b, cancel_b] {
+            let _ = SetWindowSubclass(h, Some(button_proc), 1, 0);
+        }
+        let provider_buttons: Vec<HWND> = PROVIDERS.with_borrow(|providers| {
+            providers.iter().flat_map(|p| [p.toggle, p.up, p.down]).collect()
+        });
+        for h in provider_buttons {
             let _ = SetWindowSubclass(h, Some(button_proc), 1, 0);
         }
         UI.set(Some(Ui {
             hwnd, owner, endpoint, key, model, hotkey: hot, vision_on, check, reload_b, save_b, cancel_b, web_on,
-            tavily_key, firecrawl_url, firecrawl_key, camofox_url, camofox_key, note, card,
+            browser_search, note, card,
             dpi, font, small, bold, title_font, origin_font, section_font, nav, vision_state: cfg.use_vision, web_state: cfg.web_search,
         }));
         SECTIONS.set(secs);
         CURRENT.set(SECTION_MODELO);
         show_section(SECTION_MODELO);
+        refresh_provider_statuses();
         let _ = ShowWindow(hwnd, if offscreen { SW_SHOWNOACTIVATE } else { SW_SHOW });
         if !offscreen {
             let _ = SetForegroundWindow(hwnd);
@@ -625,16 +870,37 @@ fn read(u: &Ui) -> Result<Config, (&'static str, usize, HWND)> {
     c.hotkey = window_text(u.hotkey).trim().into();
     c.use_vision = u.vision_state;
     c.web_search = u.web_state;
-    c.firecrawl_url = window_text(u.firecrawl_url).trim().into();
-    c.camofox_url = window_text(u.camofox_url).trim().into();
+    c.browser_search_url = window_text(u.browser_search).trim().into();
     if !c.set_api_key(window_text(u.key).trim()) {
         return Err(("Windows no ha podido cifrar la API key; no se ha guardado nada.", SECTION_MODELO, u.key));
     }
-    if !c.set_tavily_key(window_text(u.tavily_key).trim())
-        || !c.set_firecrawl_key(window_text(u.firecrawl_key).trim())
-        || !c.set_camofox_key(window_text(u.camofox_key).trim())
-    {
-        return Err(("Windows no ha podido cifrar una clave de búsqueda; no se ha guardado nada.", SECTION_BUSQUEDA, u.tavily_key));
+    // Claves y direcciones de las tarjetas, en el borrador actual.
+    let snapshot: Vec<(String, bool, Vec<String>)> = PROVIDERS.with_borrow(|v| {
+        v.iter()
+            .map(|p| (p.id.clone(), p.enabled, p.fields.iter().map(|h| window_text(*h).trim().to_string()).collect()))
+            .collect()
+    });
+    for (id, enabled, texts) in &snapshot {
+        let first = texts.first().map(String::as_str).unwrap_or("");
+        let second = texts.get(1).map(String::as_str).unwrap_or("");
+        let ok = match id.as_str() {
+            "tavily" => c.set_tavily_key(first),
+            "firecrawl" => { c.firecrawl_url = first.into(); c.set_firecrawl_key(second) }
+            "camofox" => { c.camofox_url = first.into(); c.set_camofox_key(second) }
+            _ => true,
+        };
+        if !ok {
+            return Err(("Windows no ha podido cifrar una clave de búsqueda; no se ha guardado nada.", SECTION_BUSQUEDA, first_provider_field().unwrap_or(u.web_on)));
+        }
+        let _ = enabled;
+    }
+    // Orden y activación del borrador, con la API de `config`: sube cada
+    // proveedor hasta su posición y fija su interruptor.
+    for (pos, (id, enabled, _)) in snapshot.iter().enumerate() {
+        while c.search_providers.get(pos).map(|p| p.id.as_str()) != Some(id.as_str()) {
+            if !c.move_search_provider(id, true) { break; }
+        }
+        let _ = c.set_search_provider_enabled(id, *enabled);
     }
     Ok(c)
 }
@@ -653,9 +919,24 @@ fn save(u: Ui) {
     };
     if cfg.web_search && !cfg.any_search_provider() {
         show_section(SECTION_BUSQUEDA);
-        set_note(&u, "La búsqueda web está activada pero no hay ningún proveedor configurado: pon una clave de Tavily, una clave o URL propia de Firecrawl, o una URL de Camofox.", true);
+        let msg = if cfg.search_providers.iter().all(|p| !p.enabled) {
+            "La búsqueda web está activada pero todos los proveedores están desactivados: activa al menos uno."
+        } else {
+            "La búsqueda web está activada pero a los proveedores activados les falta la clave o la dirección: complétalas en sus tarjetas."
+        };
+        set_note(&u, msg, true);
         unsafe {
-            let _ = SetFocus(u.tavily_key);
+            let _ = SetFocus(first_provider_field().unwrap_or(u.web_on));
+        }
+        return;
+    }
+    if !cfg.browser_search_url.is_empty()
+        && (!cfg.browser_search_url.contains("{q}") || !crate::links::is_safe_http_url(&cfg.browser_search_url))
+    {
+        show_section(SECTION_CAPTURA);
+        set_note(&u, "Buscador para los enlaces no válido: debe empezar por http:// o https:// y contener {q}. Vacío usa Google.", true);
+        unsafe {
+            let _ = SetFocus(u.browser_search);
         }
         return;
     }
@@ -772,6 +1053,25 @@ fn draw_button(d: &DRAWITEMSTRUCT) {
         let dpi = if let Some(u) = ui() { u.dpi } else { GetDpiForWindow(d.hwndItem) };
         let s = |v| scale(v, dpi);
         let id = d.CtlID as usize;
+        if (ID_PROV_BASE..ID_PROV_BASE + 9).contains(&id) {
+            if (id - ID_PROV_BASE) % 3 == 0 {
+                let on = PROVIDERS.with_borrow(|v| v.iter().find(|p| p.toggle == d.hwndItem).map(|p| p.enabled).unwrap_or(false));
+                draw_toggle(d, on);
+                return;
+            }
+            // Subir/bajar: glifo de chevrón centrado.
+            let up = (id - ID_PROV_BASE) % 3 == 1;
+            let disabled = theme::item_disabled(d);
+            theme::fill_rect_color(d.hDC, &d.rcItem, theme::BG);
+            theme::round_rect_bordered(d.hDC, &d.rcItem, if theme::item_active(d) { theme::SELECTED } else { theme::PANEL }, theme::BORDER, s(6));
+            let ifont = theme::icon_font(dpi);
+            theme::glyph(d.hDC, ifont, if up { '\u{e70e}' } else { '\u{e70d}' }, &d.rcItem, if disabled { theme::DISABLED } else { theme::FG });
+            let _ = DeleteObject(ifont);
+            if d.itemState.0 & ODS_FOCUS.0 != 0 {
+                let _ = DrawFocusRect(d.hDC, &d.rcItem);
+            }
+            return;
+        }
         if id == ID_VISION_ON || id == ID_WEB_ON {
             let on = if let Some(u) = ui() { if id == ID_VISION_ON { u.vision_state } else { u.web_state } } else { false };
             draw_toggle(d, on);
@@ -919,6 +1219,12 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             WM_CTLCOLORSTATIC => {
                 let dc = HDC(wp.0 as *mut _);
+                if let Some(color) = PROVIDER_STATUS_COLOR.with_borrow(|m| m.get(&lp.0).copied()) {
+                    SetTextColor(dc, color);
+                    SetBkColor(dc, theme::BG);
+                    SetDCBrushColor(dc, theme::BG);
+                    return LRESULT(GetStockObject(DC_BRUSH).0 as isize);
+                }
                 let is_help = HELP.with_borrow(|v| v.iter().any(|h| h.0 == lp.0 as *mut _));
                 let is_note = ui().map(|u| u.note.0 == lp.0 as *mut _).unwrap_or(false);
                 // Error: rojo suave; información: gris; ayuda: MUTED.
@@ -1018,6 +1324,31 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                             });
                             let _ = InvalidateRect(u.web_on, None, true);
                         }
+                        x if (ID_PROV_BASE..ID_PROV_BASE + 9).contains(&x) => {
+                            let Some(pos) = provider_index_by_button(x) else { return LRESULT(0) };
+                            let kind = (x - ID_PROV_BASE) % 3;
+                            if kind == 0 {
+                                PROVIDERS.with_borrow_mut(|v| v[pos].enabled = !v[pos].enabled);
+                                refresh_provider_statuses();
+                            } else {
+                                let up = kind == 1;
+                                let other = if up { pos.checked_sub(1) } else { Some(pos + 1).filter(|&i| i < PROVIDERS.with_borrow(|v| v.len())) };
+                                if let Some(other) = other {
+                                    let clicked = GetFocus();
+                                    PROVIDERS.with_borrow_mut(|v| v.swap(pos, other));
+                                    layout_providers();
+                                    if !IsWindowEnabled(clicked).as_bool() {
+                                        // Llegó al extremo: el foco pasa al contrario.
+                                        let opposite = PROVIDERS.with_borrow(|v| {
+                                            if up { v[other].down } else { v[other].up }
+                                        });
+                                        let _ = SetFocus(opposite);
+                                    } else {
+                                        let _ = SetFocus(clicked);
+                                    }
+                                }
+                            }
+                        }
                         _ => {}
                     }
                 } else if notify == CBN_SELCHANGE && lp.0 == u.model.0 as isize {
@@ -1031,11 +1362,21 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 {
                     update_vision_status();
                     clear_note(&u);
+                } else if notify == EN_CHANGE
+                    && PROVIDERS.with_borrow(|v| v.iter().any(|p| p.fields.iter().any(|h| h.0 as isize == lp.0)))
+                {
+                    refresh_provider_statuses();
                 }
                 return LRESULT(0);
             }
             WM_DESTROY => {
                 CHECKING.set(false);
+                let provider_buttons: Vec<HWND> = PROVIDERS.with_borrow(|providers| {
+                    providers.iter().flat_map(|p| [p.toggle, p.up, p.down]).collect()
+                });
+                for h in provider_buttons {
+                    let _ = RemoveWindowSubclass(h, Some(button_proc), 1);
+                }
                 if let Some(u) = ui() {
                     for h in [u.nav[0], u.nav[1], u.nav[2], u.reload_b, u.check, u.vision_on, u.web_on, u.save_b, u.cancel_b] {
                         let _ = RemoveWindowSubclass(h, Some(button_proc), 1);
@@ -1045,6 +1386,8 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     }
                     UI.set(None);
                 }
+                PROVIDERS.with_borrow_mut(|v| v.clear());
+                PROVIDER_STATUS_COLOR.with_borrow_mut(|v| v.clear());
                 FRAMES.with_borrow_mut(|v| v.clear());
                 HELP.with_borrow_mut(|v| v.clear());
                 return LRESULT(0);
@@ -1230,6 +1573,22 @@ mod tests {
             show_section(SECTION_BUSQUEDA);
             unsafe { let _ = UpdateWindow(hwnd); };
             capture_png(hwnd, &dir.join(format!("ajustes-busqueda-{name}dpi.png")));
+            // Otro orden, un proveedor desactivado y otro sin configurar:
+            // Camofox primero, Firecrawl desactivado, Tavily sin clave.
+            let tavily_field = PROVIDERS.with_borrow(|v| v.iter().find(|p| p.id == "tavily").and_then(|p| p.fields.first().copied()));
+            PROVIDERS.with_borrow_mut(|v| {
+                v.swap(0, 2);
+                for p in v.iter_mut() {
+                    if p.id == "firecrawl" { p.enabled = false; }
+                }
+            });
+            // Fuera del préstamo: `set_text` en un EDIT envía `EN_CHANGE`
+            // a `wndproc`, que vuelve a leer `PROVIDERS`.
+            if let Some(h) = tavily_field { set_text(h, ""); }
+            layout_providers();
+            show_section(SECTION_BUSQUEDA);
+            unsafe { let _ = UpdateWindow(hwnd); };
+            capture_png(hwnd, &dir.join(format!("ajustes-busqueda-orden-{name}dpi.png")));
             unsafe { let _ = DestroyWindow(hwnd); };
         }
     }
@@ -1369,7 +1728,7 @@ mod tests {
                         assert!(unsafe { IsWindowVisible(u.endpoint).as_bool() });
                         assert!(unsafe { IsWindowVisible(u.card).as_bool() });
                         assert!(!unsafe { IsWindowVisible(u.hotkey).as_bool() });
-                        assert!(!unsafe { IsWindowVisible(u.tavily_key).as_bool() });
+                        assert!(!unsafe { IsWindowVisible(first_provider_field().unwrap()).as_bool() });
                         let mut mr = RECT::default();
                         unsafe {
                             assert!(GetWindowRect(u.model, &mut mr).is_ok());
@@ -1391,7 +1750,7 @@ mod tests {
                         assert!(!unsafe { IsWindowVisible(u.endpoint).as_bool() });
                     }
                     _ => {
-                        assert!(unsafe { IsWindowVisible(u.tavily_key).as_bool() });
+                        assert!(unsafe { IsWindowVisible(first_provider_field().unwrap()).as_bool() });
                         assert!(!unsafe { IsWindowVisible(u.endpoint).as_bool() });
                     }
                 }
@@ -1467,6 +1826,60 @@ mod tests {
                 let _ = DestroyWindow(hwnd);
             }
         }
+    }
+
+    #[test]
+    fn tarjetas_proveedores_reordenan_y_guardan() {
+        let _guard = DATA_LOCK.lock().unwrap();
+        write_fictional_config(None);
+        open_impl(HWND::default(), Some(96), true);
+        show_section(SECTION_BUSQUEDA);
+        drain_queue();
+        let ids = | | -> Vec<String> { PROVIDERS.with_borrow(|v| v.iter().map(|p| p.id.clone()).collect()) };
+        assert_eq!(ids(), ["tavily", "firecrawl", "camofox"]);
+        let click = |hwnd: HWND, id: usize, h: HWND| unsafe {
+            let _ = PostMessageW(hwnd, WM_COMMAND, WPARAM(id), LPARAM(h.0 as isize));
+            drain_queue();
+        };
+        // Camofox sube una vez: queda en medio, el foco se queda en «Subir».
+        let (hwnd, up, up_id) = { let u = ui().unwrap(); let (up, up_id) = PROVIDERS.with_borrow(|v| (v[2].up, v[2].up_id)); (u.hwnd, up, up_id) };
+        unsafe { let _ = SetFocus(up); }
+        click(hwnd, up_id, up);
+        assert_eq!(ids(), ["tavily", "camofox", "firecrawl"], "tras subir una vez");
+        assert_eq!(unsafe { GetFocus() }, up, "el foco se queda en el botón pulsado");
+        // Sube otra vez: llega arriba, «Subir» se deshabilita y el foco pasa a «Bajar».
+        unsafe { let _ = SetFocus(up); }
+        click(hwnd, up_id, up);
+        assert_eq!(ids(), ["camofox", "tavily", "firecrawl"]);
+        assert!(!unsafe { IsWindowEnabled(up).as_bool() });
+        let down = PROVIDERS.with_borrow(|v| v[0].down);
+        assert_eq!(unsafe { GetFocus() }, down, "al llegar arriba, el foco pasa al contrario");
+        // Desactivar Firecrawl y guardar: el borrador llega al fichero.
+        let (toggle, toggle_id) = PROVIDERS.with_borrow(|v| { let p = v.iter().find(|p| p.id == "firecrawl").unwrap(); (p.toggle, p.toggle_id) });
+        click(hwnd, toggle_id, toggle);
+        assert!(!PROVIDERS.with_borrow(|v| v.iter().find(|p| p.id == "firecrawl").unwrap().enabled));
+        let u = ui().unwrap();
+        click(u.hwnd, IDOK.0 as usize, u.save_b);
+        assert!(ui().is_none(), "Guardar cierra la ventana");
+        let cfg = Config::load();
+        assert_eq!(cfg.search_providers.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), ["camofox", "tavily", "firecrawl"]);
+        assert!(!cfg.search_providers.iter().find(|p| p.id == "firecrawl").unwrap().enabled);
+    }
+
+    #[test]
+    fn buscador_del_navegador_invalido_no_guarda() {
+        let _guard = DATA_LOCK.lock().unwrap();
+        write_fictional_config(None);
+        open_impl(HWND::default(), Some(96), true);
+        let u = ui().unwrap();
+        set_text(u.browser_search, "https://example.com/search"); // sin {q}
+        save(u);
+        assert!(ui().is_some(), "con {{q}} ausente, no se guarda ni se cierra");
+        assert!(window_text(u.note).contains("{q}"));
+        set_text(u.browser_search, "https://duckduckgo.com/?q={q}");
+        save(ui().unwrap());
+        assert!(ui().is_none());
+        assert_eq!(Config::load().browser_search_url, "https://duckduckgo.com/?q={q}");
     }
 
     /// Bomba de mensajes igual que la de `main.rs`: `IsDialogMessageW`

@@ -23,7 +23,7 @@ Rust y Win32 nativo (crate `windows` 0.58).
 - `src/search.rs`: búsqueda web con fallback configurable (Tavily, Firecrawl, Camofox); search_providers decide orden y activación (solo sale la consulta, máx. 300 caracteres).
 - `src/ocr.rs`: OCR local de Windows para modelos sin visión.
 - `src/overlay.rs`: congela la pantalla para elegir un rectángulo.
-- `src/settings.rs`: ventana de ajustes con navegación lateral (Modelo, Captura, Búsqueda web), tarjeta de visión con «Comprobar» y botones owner-drawn.
+- `src/settings.rs`: ventana de ajustes con navegación lateral (Modelo, Captura y chat, Búsqueda web), tarjeta de visión con «Comprobar», tarjetas de proveedores en el orden de `search_providers` y botones owner-drawn.
 - `src/util.rs`: constantes, mensajes `WM_APP_*` y helpers de Win32.
 - `build.rs`: incrusta icono y manifiesto sin `rc.exe` ni `windres`.
 

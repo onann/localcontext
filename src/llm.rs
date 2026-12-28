@@ -41,6 +41,12 @@ static VISION: Mutex<Option<HashMap<String, bool>>> = Mutex::new(None);
 fn vision_known(key: &str) -> Option<bool> {
     VISION.lock().unwrap().as_ref()?.get(key).copied()
 }
+
+/// Lectura de la caché de visión para un endpoint y un modelo: lo que
+/// ya se comprobó o declaró al recargar la lista, sin hacer red.
+pub(crate) fn vision_cached(endpoint: &str, model: &str) -> Option<bool> {
+    vision_known(&format!("{}|{}", endpoint.trim(), model.trim()))
+}
 pub(crate) fn vision_set(key: &str, v: bool) {
     VISION.lock().unwrap().get_or_insert_with(HashMap::new).insert(key.into(), v);
 }

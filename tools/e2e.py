@@ -22,10 +22,24 @@ u.GetWindowRect.argtypes=[C.c_void_p,C.c_void_p];u.IsWindowVisible.argtypes=[C.c
 for f in('CreateCompatibleDC','CreateCompatibleBitmap','SelectObject'):getattr(g,f).restype=C.c_void_p
 g.CreateCompatibleBitmap.argtypes=[C.c_void_p,C.c_int,C.c_int];g.CreateCompatibleDC.argtypes=[C.c_void_p];g.SelectObject.argtypes=[C.c_void_p]*2
 g.GetDIBits.argtypes=[C.c_void_p,C.c_void_p,C.c_uint,C.c_uint,C.c_void_p,C.c_void_p,C.c_uint]
+# Constantes de mensajes, contrastadas con la crate windows 0.58
+# (Win32::UI::WindowsAndMessaging y Win32::UI::Input::KeyboardAndMouse).
+# La app usa además sus propios IDs y WM_APP_* (src/util.rs, src/settings.rs,
+# src/chat.rs); WM_APP+1/+2 coinciden con WM_APP_TRAY/WM_APP_CAPTURE.
+WM_APP=32768;WM_APP_TRAY=WM_APP+1;WM_APP_CAPTURE=WM_APP+2
+WM_CHAR=258;WM_CLOSE=16;WM_COMMAND=273;WM_DESTROY=2;WM_GETTEXT=13;WM_GETTEXTLENGTH=14
+WM_KEYDOWN=256;WM_LBUTTONDOWN=513;WM_LBUTTONUP=514;WM_MOUSEMOVE=512;WM_PAINT=15;WM_SETTEXT=12;WM_TIMER=275
+CB_ADDSTRING=323;CB_FINDSTRINGEXACT=344;CB_GETCOUNT=326;CB_GETCURSEL=327;CB_GETLBTEXT=328;CB_GETLBTEXTLEN=329;CB_RESETCONTENT=331;CB_SETCURSEL=334;CB_SHOWDROPDOWN=335
+CBN_EDITCHANGE=5;CBN_SELCHANGE=1;BN_CLICKED=0
+BM_GETCHECK=240;BM_SETCHECK=241
+PW_RENDERFULLCONTENT=2
+VK_DOWN=40;VK_ESCAPE=27;VK_LEFT=37;VK_RETURN=13;VK_RIGHT=39;VK_SHIFT=16;VK_UP=38
+SM_CXSCREEN=0;SM_CYSCREEN=1;SM_CXVIRTUALSCREEN=78;SM_CYVIRTUALSCREEN=79;SM_XVIRTUALSCREEN=76;SM_YVIRTUALSCREEN=77
+ID_CHECK=21;ID_SEND=10
 here=os.path.dirname(os.path.abspath(__file__));exe=sys.argv[1];out=os.path.join(os.path.dirname(here),'target','e2e');data=os.path.join(out,'data');os.makedirs(out,exist_ok=True);shutil.rmtree(data,ignore_errors=True);os.makedirs(data)
 def grab(h):
     # Captura en memoria con PrintWindow (BGRA, arriba-abajo); no toca disco.
-    r=W.RECT();u.GetWindowRect(h,C.byref(r));w,hh=r.right-r.left,r.bottom-r.top;s=u.GetDC(None);d=g.CreateCompatibleDC(s);b=g.CreateCompatibleBitmap(s,w,hh);g.SelectObject(d,b);u.PrintWindow(h,d,2)
+    r=W.RECT();u.GetWindowRect(h,C.byref(r));w,hh=r.right-r.left,r.bottom-r.top;s=u.GetDC(None);d=g.CreateCompatibleDC(s);b=g.CreateCompatibleBitmap(s,w,hh);g.SelectObject(d,b);u.PrintWindow(h,d,PW_RENDERFULLCONTENT)
     bi=struct.pack('<IiiHHIIiiII',40,w,-hh,1,32,0,0,0,0,0,0)+b'\0'*16;buf=C.create_string_buffer(w*hh*4);g.GetDIBits(d,b,0,hh,buf,bi,0);return w,hh,buf.raw
 def px(img,x,y):
     w,h,p=img;i=(y*w+x)*4;return p[i:i+4]
@@ -80,50 +94,77 @@ def conf(m,**x):
 ok=True
 def check(n,c,extra=''):
     global ok;ok&=bool(c);print('OK  ' if c else 'FAIL',n,extra if not c else '',flush=True)
+DEADLINE=time.time()+100 # Límite global de 100 s: cierra todo y falla con mensaje claro.
 def wait(f,t=8):
     e=time.time()+t
     while time.time()<e:
+        if time.time()>DEADLINE:
+            for p in(globals().get('app'),globals().get('tk')):
+                if p is not None:p.kill()
+            sys.exit('TIEMPO AGOTADO: límite global de 100 s alcanzado; cerrando todo')
         r=f()
         if r:return r
         time.sleep(.03)
+    return None
 tk=subprocess.Popen([sys.executable,'-c',"import ctypes;ctypes.windll.shcore.SetProcessDpiAwareness(2)\nimport tkinter as t;r=t.Tk();r.title('LCTestTarget');r.geometry('520x220+300+300');r.attributes('-topmost',1)\nt.Label(r,text='Error E0599: metodo no encontrado\\nFactura 48213  Total 129,95',font=('Segoe UI',16),bg='white').pack(expand=1,fill='both');r.mainloop()"])
 conf('vis');t0=time.time();app=subprocess.Popen([exe],env={**os.environ,'LOCALCOMPANION_DATA':data})
 main=wait(lambda:u.FindWindowW('LocalCompanionMain','LocalCompanion-test'));print('arranque ms',round((time.time()-t0)*1000))
 tg=wait(lambda:u.FindWindowW(None,'LCTestTarget'));time.sleep(.5)
-vx,vy=u.GetSystemMetrics(76),u.GetSystemMetrics(77);r=W.RECT();u.GetWindowRect(tg,C.byref(r));R=(r.left+10-vx,r.top+35-vy,r.right-10-vx,r.bottom-10-vy)
+vx,vy=u.GetSystemMetrics(SM_XVIRTUALSCREEN),u.GetSystemMetrics(SM_YVIRTUALSCREEN);r=W.RECT();u.GetWindowRect(tg,C.byref(r));R=(r.left+10-vx,r.top+35-vy,r.right-10-vx,r.bottom-10-vy)
 class MC(C.Structure):_fields_=[('cb',C.c_uint),('f',C.c_uint)]+[(f'x{i}',C.c_size_t) for i in range(8)]+[('priv',C.c_size_t)]
 def mem(tag):
     m=MC();m.cb=C.sizeof(m);C.WinDLL('psapi').GetProcessMemoryInfo(C.c_void_p(int(app._handle)),C.byref(m),m.cb);print(f'memoria {tag}: WS {m.x1/1048576:.1f} MB, privada {m.priv/1048576:.1f} MB, pico privada {m.x7/1048576:.1f} MB (PeakPagefileUsage)')
 mem('reposo')
 ov=lambda:u.FindWindowW('LocalCompanionOverlay',None);chat=lambda:u.FindWindowW('LocalCompanionChat',None);vis=lambda:chat() and u.IsWindowVisible(chat())
 L=lambda x,y:(y&0xffff)<<16|(x&0xffff)
+def norm(a,b):return (min(a[0],b[0]),min(a[1],b[1]),max(a[0],b[0]),max(a[1],b[1]))
+def outside_diff(before,after,sel,infl=3):
+    # Todas las filas fuera de la selección inflada infl px deben ser idénticas
+    # a las de antes del arrastre (solo se comparan los 3 bytes de color).
+    # Devuelve (recuento de píxeles distintos, (x,y) del primero) sin contenido.
+    w,h,p=before
+    if (w,h)!=(after[0],after[1]):return w*h,(0,0)
+    q=after[2];x0=max(0,sel[0]-infl);y0=max(0,sel[1]-infl);x1=min(w,sel[2]+infl);y1=min(h,sel[3]+infl)
+    n=0;first=None
+    for y in range(h):
+        base=y*w*4
+        for x in range(w):
+            if x0<=x<x1 and y0<=y<y1:continue
+            i=base+x*4
+            if p[i:i+3]!=q[i:i+3]:
+                n+=1
+                if first is None:first=(x,y)
+    return n,first
 def capture(cancel=False,drag=False):
     check_fullscreen()
-    t=time.time();u.PostMessageW(main,0x8002,0,0);o=wait(ov);ms=round((time.time()-t)*1000)
-    if cancel:u.PostMessageW(o,0x100,27,0);return wait(lambda:not ov())
+    if time.time()>DEADLINE:sys.exit('TIEMPO AGOTADO: límite global de 100 s alcanzado; cerrando todo')
+    t=time.time();u.PostMessageW(main,WM_APP_CAPTURE,0,0);o=wait(ov);ms=round((time.time()-t)*1000)
+    if cancel:u.PostMessageW(o,WM_KEYDOWN,VK_ESCAPE,0);return wait(lambda:not ov())
     if drag:
-        mem('selector abierto')
-        u.UpdateWindow(o);before=grab(o)
+        u.UpdateWindow(o);before=grab(o);mem('selector abierto')
         pts=[(R[0],R[1]),(R[0]+30,R[1]+20),(R[2]-25,R[3]-20),(R[0]-25,R[1]-15),(R[2],R[3])]
-        u.PostMessageW(o,0x201,1,L(*pts[0]));time.sleep(.08)
-        for p in pts[1:]:u.PostMessageW(o,0x200,1,L(*p));time.sleep(.08)
+        u.PostMessageW(o,WM_LBUTTONDOWN,1,L(*pts[0]));time.sleep(.08)
+        u.PostMessageW(o,WM_MOUSEMOVE,1,L(*pts[1]));time.sleep(.08);u.UpdateWindow(o);mid=grab(o)
+        nd,first=outside_diff(before,mid,norm(pts[0],pts[1]))
+        check('selector: tras movimiento intermedio, fuera no cambia',nd==0,f'{nd} píxeles distintos, primero en {first}')
+        for p in pts[2:]:u.PostMessageW(o,WM_MOUSEMOVE,1,L(*p));time.sleep(.08)
         time.sleep(.25);u.UpdateWindow(o);after=grab(o)
-        far=(max(0,R[0]-30),max(0,R[1]-30));inside=((R[0]+R[2])//2,(R[1]+R[3])//2)
-        check('selector: lejos de la selección no cambia',px(before,*far)[:3]==px(after,*far)[:3],f'{px(before,*far)} vs {px(after,*far)}')
-        fb,fa=px(before,*inside),px(after,*inside)
+        nd,first=outside_diff(before,after,norm(pts[0],pts[-1]))
+        check('selector: tras el arrastre, fuera de la selección no cambia',nd==0,f'{nd} píxeles distintos, primero en {first}')
+        inside=((R[0]+R[2])//2,(R[1]+R[3])//2);fb,fa=px(before,*inside),px(after,*inside)
         check('selector: dentro sin oscurecer',sum(fa[:3])>=sum(fb[:3]) and (sum(fa[:3])>sum(fb[:3]) or fb[:3]==b'\x00\x00\x00'),f'{fb} vs {fa}')
     else:
-        u.PostMessageW(o,0x201,1,L(R[0],R[1]));u.PostMessageW(o,0x200,1,L(R[2],R[3]))
-    u.PostMessageW(o,0x202,0,L(R[2],R[3]));wait(lambda:not ov());wait(vis);return ms
+        u.PostMessageW(o,WM_LBUTTONDOWN,1,L(R[0],R[1]));u.PostMessageW(o,WM_MOUSEMOVE,1,L(R[2],R[3]))
+    u.PostMessageW(o,WM_LBUTTONUP,0,L(R[2],R[3]));wait(lambda:not ov());wait(vis);return ms
 def txt(h):
-    n=u.SendMessageW(h,14,0,None);b=C.create_unicode_buffer(n+1);u.SendMessageW(h,13,n+1,b);return b.value
+    n=u.SendMessageW(h,WM_GETTEXTLENGTH,0,None);b=C.create_unicode_buffer(n+1);u.SendMessageW(h,WM_GETTEXT,n+1,b);return b.value
 view=lambda:txt(u.FindWindowExW(chat(),None,'RICHEDIT50W',None));inp=lambda:u.FindWindowExW(chat(),None,'Edit',None)
 def button(i):
     h=None
     for _ in range(i+1):h=u.FindWindowExW(chat(),h,'Button',None)
     return h
 idle=lambda:txt(button(0))=='Enviar'
-def ask(t):u.SendMessageW(inp(),12,0,C.create_unicode_buffer(t));u.PostMessageW(inp(),0x100,13,0)
+def ask(t):u.SendMessageW(inp(),WM_SETTEXT,0,C.create_unicode_buffer(t));u.PostMessageW(inp(),WM_KEYDOWN,VK_RETURN,0)
 def children(h,cls):
     out=[];prev=None
     while True:
@@ -131,9 +172,17 @@ def children(h,cls):
         if not nxt:return out
         out.append(nxt);prev=nxt
 def by_text(h,cls,text):return next((c for c in children(h,cls) if txt(c)==text),None)
-def set_model(st,idx):
-    model=children(st,'COMBOBOX')[0];u.SendMessageW(model,0x146,idx,0);time.sleep(.05)
-    u.PostMessageW(st,0x111,(1<<16),model) # WM_COMMAND / CBN_SELCHANGE (settings.rs)
+def set_model(st,name):
+    # Busca la entrada por su texto, nunca por un índice fijo.
+    model=children(st,'COMBOBOX')[0]
+    idx=u.SendMessageW(model,CB_FINDSTRINGEXACT,0xFFFFFFFF,C.create_unicode_buffer(name))
+    if idx<0:
+        for i in range(u.SendMessageW(model,CB_GETCOUNT,0,0)):
+            buf=C.create_unicode_buffer(u.SendMessageW(model,CB_GETLBTEXTLEN,i,0)+1);u.SendMessageW(model,CB_GETLBTEXT,i,buf)
+            if buf.value==name:idx=i;break
+    check(f'ajustes: modelo {name} encontrado en la lista',idx>=0,str(idx))
+    u.SendMessageW(model,CB_SETCURSEL,idx,0);time.sleep(.05)
+    u.PostMessageW(st,WM_COMMAND,CBN_SELCHANGE<<16,model) # WM_COMMAND / CBN_SELCHANGE (settings.rs)
 def vision_line(st):
     return next((c for c in children(st,'STATIC') if txt(c).startswith('Visión:')),None)
 def read_cfg():return json.load(open(os.path.join(data,'config.json'),encoding='utf8'))
@@ -154,28 +203,30 @@ try:
     check('búsqueda: resultado vuelve al modelo',len(reqs)>n+1 and any(m.get('role')=='tool' and 'ejemplo.test/paris' in str(m.get('content','')) for m in reqs[n+1].get('messages',[])),reqs[n+1:] if len(reqs)>n+1 else '')
     conf('vis',web_search=False);n2=len(reqs);capture();check('sin búsqueda no hay tools',wait(lambda:len(reqs)>n2 and idle()) and 'tools' not in reqs[-1] and 'buscar_web' not in reqs[-1]['messages'][0]['content'],reqs[-1:] if reqs else '')
     conf('locked');capture();check('401 explica la API key',wait(lambda:'API key' in view() and idle()),view());check('la pregunta vuelve a la caja',txt(inp())!='');shot(chat(),'error.png')
-    conf('slow');capture();check('streaming en curso',wait(lambda:len(view())>400) and not idle());u.PostMessageW(chat(),0x111,10,0);check('Parar',wait(idle));check('conexión cerrada',wait(lambda:reqs[-1]=='closed'));check('parcial guardado',len(convs()[-1]['messages'])==2)
+    conf('slow');capture();check('streaming en curso',wait(lambda:len(view())>400) and not idle());u.PostMessageW(chat(),WM_COMMAND,ID_SEND,0);check('Parar',wait(idle));check('conexión cerrada',wait(lambda:reqs[-1]=='closed'));check('parcial guardado',len(convs()[-1]['messages'])==2)
     mem('con conversación')
-    u.PostMessageW(chat(),0x10,0,0);wait(lambda:not vis());time.sleep(3.1);mem('oculta tras 3 s')
-    u.PostMessageW(main,0x8001,0,0x205);time.sleep(.6)
-    for key in(0x28,0x28,0x27,0x28,0x0D):u.PostMessageW(main,0x100,key,0);time.sleep(.2)
+    u.PostMessageW(chat(),WM_CLOSE,0,0);wait(lambda:not vis());time.sleep(3.1);mem('oculta tras 3 s')
+    u.PostMessageW(main,WM_APP_TRAY,0,0x205);time.sleep(.6)
+    for key in(VK_DOWN,VK_DOWN,VK_RIGHT,VK_DOWN,VK_RETURN):u.PostMessageW(main,WM_KEYDOWN,key,0);time.sleep(.2)
     check('retomar desde historial',wait(vis) and 'Seat' in view());conf('vis');n=len(reqs);ask('sigue');check('continuar retomada',wait(lambda:len(reqs)>n and idle()) and isinstance(reqs[n]['messages'][1]['content'],list))
-    subprocess.run([exe],env={**os.environ,'LOCALCOMPANION_DATA':data},timeout=5);check('segunda instancia captura',wait(ov));u.PostMessageW(ov(),0x100,27,0);check('reaparece el chat al cancelar',wait(vis))
+    subprocess.run([exe],env={**os.environ,'LOCALCOMPANION_DATA':data},timeout=5);check('segunda instancia captura',wait(ov));u.PostMessageW(ov(),WM_KEYDOWN,VK_ESCAPE,0);check('reaparece el chat al cancelar',wait(vis))
     check('sigue viva',app.poll() is None)
-    p=C.POINTER(C.c_char);u.PostMessageW(main,2,0,0);check('sale limpia',wait(lambda:app.poll()==0))
+    p=C.POINTER(C.c_char);u.PostMessageW(main,WM_DESTROY,0,0);check('sale limpia',wait(lambda:app.poll()==0))
     conf('');app=subprocess.Popen([exe],env={**os.environ,'LOCALCOMPANION_DATA':data});st=wait(lambda:u.FindWindowW('LocalCompanionSettings',None));check('sin modelo abre Ajustes',st);time.sleep(.8);shot(st,'settings.png')
     model=children(st,'COMBOBOX')[0]
-    check('ajustes: lista de modelos cargada',wait(lambda:u.SendMessageW(model,0x143,0,0)>=3))
-    for idx,(exp,extra) in enumerate([('sí, se enviará','declarado'),('no, se usará','declarado'),('sin confirmar',None)]):
-        set_model(st,idx);time.sleep(.05);line=txt(vision_line(st));check(f'ajustes: visión declarada de {["vis","txt","decl"][idx]}',exp in line and (extra is None or extra in line),line)
-    check_btn=by_text(st,'Button','Comprobar');before=read_cfg();set_model(st,0);u.PostMessageW(st,0x111,21,check_btn)
+    check('ajustes: lista de modelos cargada',wait(lambda:u.SendMessageW(model,CB_GETCOUNT,0,0)>=3))
+    # Orden del servidor simulado: vis (text+image), txt (sin declarar nada),
+    # decl (solo text). txt -> sin confirmar; decl -> no (declarado).
+    for name,exp,extra in [('vis','sí, se enviará','declarado por el servidor'),('txt','sin confirmar',None),('decl','no, se usará','declarado por el servidor')]:
+        set_model(st,name);time.sleep(.05);line=txt(vision_line(st));check(f'ajustes: visión declarada de {name}',exp in line and (extra is None or extra in line),line)
+    check_btn=by_text(st,'Button','Comprobar');before=read_cfg();set_model(st,'vis');u.PostMessageW(st,WM_COMMAND,ID_CHECK,check_btn)
     check('ajustes: Comprobar vis = sí',wait(lambda:txt(vision_line(st)).endswith('(comprobado)') and 'sí' in txt(vision_line(st))),txt(vision_line(st)))
     after=read_cfg();ep=after.get('endpoint','')
     check('ajustes: Comprobar solo guarda vision_checked',all(after.get(k)==v for k,v in before.items() if k!='vision_checked') and after.get('vision_checked',{}).get(f'{ep}|vis') is True,f'{before} -> {after}')
-    set_model(st,1);u.PostMessageW(st,0x111,21,check_btn)
+    set_model(st,'txt');u.PostMessageW(st,WM_COMMAND,ID_CHECK,check_btn)
     check('ajustes: Comprobar txt = no',wait(lambda:txt(vision_line(st)).endswith('(comprobado)') and 'no, se usará' in txt(vision_line(st))),txt(vision_line(st)))
     check('ajustes: Comprobar txt guarda no',read_cfg().get('vision_checked',{}).get(f'{ep}|txt') is False,read_cfg().get('vision_checked'))
-    before=read_cfg();set_model(st,2);u.SendMessageW(model,0xC,0,C.create_unicode_buffer('locked'));time.sleep(.1);u.PostMessageW(st,0x111,21,check_btn)
+    before=read_cfg();u.SendMessageW(model,WM_SETTEXT,0,C.create_unicode_buffer('locked'));time.sleep(.1);u.PostMessageW(st,WM_COMMAND,ID_CHECK,check_btn)
     note=children(st,'STATIC')[-1]
     check('ajustes: Comprobar locked 401 no cambia estado',wait(lambda:'API key' in txt(note)) and 'sin confirmar' in txt(vision_line(st)) and read_cfg().get('vision_checked',{}).get(f'{ep}|locked') is None,f"nota={txt(note)} línea={txt(vision_line(st))} cfg={read_cfg().get('vision_checked')}")
     check('ajustes: Comprobar locked no guarda otros campos',all(read_cfg().get(k)==v for k,v in before.items() if k!='vision_checked'),read_cfg())

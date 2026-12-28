@@ -21,7 +21,7 @@ Cualquier servidor compatible con OpenAI (`/v1/chat/completions` con streaming),
 
 ## Búsqueda web
 
-Opcional, en Ajustes (sección «Búsqueda web»). Si se activa, el modelo puede llamar a la herramienta `buscar_web` para datos actuales o para verificar hechos, y cita las URLs de los resultados. Proveedores en este orden, probando el siguiente si uno falla: **Tavily**, **Firecrawl** y **Camofox** (servidor local). Se necesita al menos uno configurado.
+Opcional, en Ajustes (sección «Búsqueda web»). Si se activa, el modelo puede llamar a la herramienta `buscar_web` para datos actuales o para verificar hechos, y cita las URLs de los resultados. El orden y qué proveedores usar se elige en Ajustes; se prueban solo los activados y configurados, en ese orden, y se pasa al siguiente si uno falla. **Tavily**, **Firecrawl** y **Camofox** (servidor local, con resultados separados de título, URL y fragmento). Se necesita al menos uno activado y configurado.
 
 Privacidad: a internet solo sale el texto de la consulta (máximo 300 caracteres), nunca la imagen ni el OCR completo. Cada clave se envía únicamente a su propio proveedor y se guarda cifrada con DPAPI.
 

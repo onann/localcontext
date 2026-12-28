@@ -18,7 +18,7 @@ Rust y Win32 nativo (crate `windows` 0.58).
 - `src/links.rs`: cálculo de destinos de enlace (búsqueda o URL directa) y validación http/https, sin abrir nada.
 - `src/llm.rs`: cliente OpenAI sobre WinHTTP con streaming y tool calling (`buscar_web`, máx. 3 rondas) y comprobación real de visión (`probe_vision`).
 - `src/markdown.rs`: conversión de Markdown a RTF para RichEdit.
-- `src/search.rs`: búsqueda web con fallback Tavily → Firecrawl → Camofox (solo sale la consulta, máx. 300 caracteres).
+- `src/search.rs`: búsqueda web con fallback configurable (Tavily, Firecrawl, Camofox); search_providers decide orden y activación (solo sale la consulta, máx. 300 caracteres).
 - `src/ocr.rs`: OCR local de Windows para modelos sin visión.
 - `src/overlay.rs`: congela la pantalla para elegir un rectángulo.
 - `src/settings.rs`: ventana de ajustes (endpoint, modelo, clave, hotkey, búsqueda web y estado de visión con «Comprobar»).

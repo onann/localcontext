@@ -1,18 +1,24 @@
-//! Búsqueda web con fallback entre Tavily, Firecrawl y Camofox.
+//! Búsqueda web con fallback entre los proveedores activados y
+//! configurados, en el orden elegido en `Config::search_providers`.
 //!
 //! A internet solo sale el texto de la consulta (máximo 300 caracteres), nunca
 //! la imagen ni el OCR. Cada clave se envía únicamente a su propio proveedor.
 
-use crate::{config::Config, llm::request_ext};
+use crate::{config::Config, links::is_safe_http_url, llm::request_ext};
 use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
 
 pub const MAX_RESULTS: usize = 5;
 pub const MAX_SNIPPET: usize = 500;
-/// El snapshot de Google trae cabecera y menús; un recorte de 500 casi no
-/// dejaba resultados. Camofox usa un límite propio, mayor.
-pub const MAX_CAMOFOX_SNIPPET: usize = 4000;
 pub const MAX_QUERY: usize = 300;
 const TIMEOUTS: (u32, u32, u32, u32) = (4000, 4000, 20_000, 20_000);
+/// Camofox: conectar en ≤2 s para no retrasar el paso al siguiente
+/// proveedor si el servidor está apagado; la recepción admite 60 s
+/// porque el navegador puede tardar en arrancar o navegar.
+const CAMOFOX_TIMEOUTS: (u32, u32, u32, u32) = (2000, 2000, 10_000, 60_000);
+/// Cerrar la pestaña no debe retrasar apreciablemente: si no responde,
+/// se abandona sin esperar.
+const CAMOFOX_CLOSE_TIMEOUTS: (u32, u32, u32, u32) = (2000, 2000, 2000, 5000);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SearchResult {
@@ -42,14 +48,25 @@ fn join(base: &str, path: &str) -> String {
     format!("{}/{}", base.trim().trim_end_matches('/'), path.trim_start_matches('/'))
 }
 
-/// Recoge el cuerpo completo con el timeout de búsqueda.
-fn collect(method: &str, url: &str, body: Option<&[u8]>, headers: &[(&str, &str)]) -> Result<(u16, Vec<u8>), String> {
+/// Recoge el cuerpo completo con los timeouts indicados.
+fn collect_with_timeouts(
+    method: &str,
+    url: &str,
+    body: Option<&[u8]>,
+    headers: &[(&str, &str)],
+    timeouts: (u32, u32, u32, u32),
+) -> Result<(u16, Vec<u8>), String> {
     let mut data = Vec::new();
-    let status = request_ext(url, method, body, headers, TIMEOUTS, &mut |_, d| {
+    let status = request_ext(url, method, body, headers, timeouts, &mut |_, d| {
         data.extend(d);
         data.len() < 8 << 20
     })?;
     Ok((status, data))
+}
+
+/// Recoge el cuerpo completo con el timeout de búsqueda.
+fn collect(method: &str, url: &str, body: Option<&[u8]>, headers: &[(&str, &str)]) -> Result<(u16, Vec<u8>), String> {
+    collect_with_timeouts(method, url, body, headers, TIMEOUTS)
 }
 
 fn auth_headers(key: &str) -> Vec<(String, String)> {
@@ -154,13 +171,40 @@ fn camofox_headers(key: &str) -> Vec<(String, String)> {
     h
 }
 
-fn camofox_call(base: &str, key: &str, method: &str, path: &str, body: Option<&[u8]>) -> Result<(u16, Vec<u8>), String> {
+fn camofox_call(
+    base: &str,
+    key: &str,
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+    timeouts: (u32, u32, u32, u32),
+) -> Result<(u16, Vec<u8>), String> {
     let headers = camofox_headers(key);
-    collect(method, &join(base, path), body, &refs(&headers))
+    collect_with_timeouts(method, &join(base, path), body, &refs(&headers), timeouts)
+}
+
+/// Como `camofox_call`, pero un 401/403 se explica como falta de clave
+/// de acceso (`CAMOFOX_ACCESS_KEY`): el servidor la exige en `Bearer`.
+fn camofox_json(base: &str, key: &str, method: &str, path: &str, body: Option<&[u8]>) -> Result<Value, String> {
+    let (status, data) = camofox_call(base, key, method, path, body, CAMOFOX_TIMEOUTS)?;
+    if matches!(status, 401 | 403) {
+        return Err("Camofox pide una clave de acceso (CAMOFOX_ACCESS_KEY): ponla en Ajustes".into());
+    }
+    parse_json(status, &data, "Camofox")
 }
 
 fn close_tab(base: &str, key: &str, tab_id: &str, user_id: &str) {
-    let _ = camofox_call(base, key, "DELETE", &format!("tabs/{tab_id}?userId={user_id}"), None);
+    // `userId` en query y en cuerpo: un fork exige uno y otro el otro.
+    // El cierre se ignora si falla y no debe retrasar la respuesta.
+    let body = serde_json::to_vec(&json!({"userId": user_id})).unwrap_or_default();
+    let _ = camofox_call(
+        base,
+        key,
+        "DELETE",
+        &format!("tabs/{tab_id}?userId={user_id}"),
+        Some(&body),
+        CAMOFOX_CLOSE_TIMEOUTS,
+    );
 }
 
 fn is_blocked_snapshot(snapshot: &str) -> bool {
@@ -170,16 +214,162 @@ fn is_blocked_snapshot(snapshot: &str) -> bool {
         .any(|marker| lower.contains(marker))
 }
 
+/// Normaliza la dirección de Camofox: admite `localhost:9377`,
+/// `192.168.1.20:9377` sin esquema (se asume `http://`), barra final y
+/// espacios. No impone localhost: un despliegue propio con `https`
+/// también vale. `None` si no es una URL http/https con host.
+pub fn normalize_camofox_base(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    if t.is_empty() || t.chars().any(|c| c.is_control() || c == ' ') || (t.contains("://") && !t.starts_with("http://") && !t.starts_with("https://")) {
+        return None;
+    }
+    let with_scheme = if t.starts_with("http://") || t.starts_with("https://") {
+        t.to_string()
+    } else if let Some(rest) = t.strip_prefix("//") {
+        format!("http://{rest}")
+    } else {
+        format!("http://{t}")
+    };
+    is_safe_http_url(&with_scheme).then(|| with_scheme.trim_end_matches('/').to_string())
+}
+
+/// Decodifica una vez las secuencias `%XX` válidas; el resto se deja
+/// intacto. Los `%` ya codificados en el destino no se vuelven a tocar.
+fn percent_decode_once(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+            if let Ok(v) = u8::from_str_radix(hex, 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// (host, ruta, query) de una URL http/https, o `None` si no lo es.
+fn url_parts(url: &str) -> Option<(&str, &str, Option<&str>)> {
+    let rest = url.strip_prefix("http://").or_else(|| url.strip_prefix("https://"))?;
+    let host_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let host = &rest[..host_end];
+    if host.is_empty() {
+        return None;
+    }
+    let after_host = &rest[host_end..];
+    let path_end = after_host.find(['?', '#']).unwrap_or(after_host.len());
+    let path = &after_host[..path_end];
+    let query = after_host
+        .get(path_end..)
+        .and_then(|tail| tail.strip_prefix('?'))
+        .map(|q| q.split('#').next().unwrap_or(""));
+    Some((host, path, query))
+}
+
+fn is_google_host(host: &str) -> bool {
+    let lower = host.to_ascii_lowercase();
+    let labels: Vec<&str> = lower.split('.').collect();
+    labels.len() >= 2 && (labels[0] == "google" || (labels.len() >= 3 && labels[1] == "google"))
+}
+
+/// Desenvuelve un redirector de Google (`/url?q=…` o `/url?url=…`)
+/// descodificando el destino una sola vez. Si no es un redirector o el
+/// destino no es seguro, se devuelve la URL tal cual.
+fn unwrap_redirector(raw: &str) -> String {
+    let Some((host, path, query)) = url_parts(raw) else { return raw.to_string() };
+    if !is_google_host(host) || !(path == "/url" || path == "/goto") {
+        return raw.to_string();
+    }
+    let Some(query) = query else { return raw.to_string() };
+    for pair in query.split('&') {
+        let Some((k, v)) = pair.split_once('=') else { continue };
+        if k == "q" || k == "url" {
+            let decoded = percent_decode_once(v);
+            if is_safe_http_url(&decoded) {
+                return decoded;
+            }
+        }
+    }
+    raw.to_string()
+}
+
+/// Resultados de `GET /tabs/:id/links` (`{links: [{url, text}]}`): se
+/// desenvuelven redirectores, se descartan enlaces propios de Google,
+/// duplicados y no http/https, y se empareja el fragmento del snapshot
+/// solo cuando la URL coincide exactamente.
+fn results_from_links(v: &Value, snippets: &HashMap<String, String>) -> Vec<SearchResult> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out = Vec::new();
+    let Some(links) = v["links"].as_array() else { return out };
+    for item in links {
+        let Some(raw) = item["url"].as_str().map(str::trim).filter(|u| !u.is_empty()) else { continue };
+        let url = unwrap_redirector(raw);
+        if !is_safe_http_url(&url) {
+            continue;
+        }
+        let Some((host, _, _)) = url_parts(&url) else { continue };
+        if is_google_host(host) || !seen.insert(url.clone()) {
+            continue;
+        }
+        let text = item["text"].as_str().unwrap_or_default().trim();
+        let title = if text.is_empty() { host.to_string() } else { text.to_string() };
+        let snippet = snippets
+            .get(&url)
+            .or_else(|| snippets.get(raw))
+            .cloned()
+            .unwrap_or_default();
+        out.push(SearchResult { title, url, snippet: truncate_chars(&snippet, MAX_SNIPPET) });
+        if out.len() >= MAX_RESULTS {
+            break;
+        }
+    }
+    out
+}
+
+/// Fragmentos del fast-path Google SERP del snapshot: un `- link` seguido
+/// de `  - /url: <href>` y `  - text: <fragmento>`. El fragmento se
+/// guarda bajo la URL exacta; sin `/url` previo no se empareja con nada.
+fn parse_snapshot_snippets(snapshot: &str) -> HashMap<String, String> {
+    let mut out: HashMap<String, String> = HashMap::new();
+    let mut current: Option<String> = None;
+    for line in snapshot.lines() {
+        if let Some(rest) = line.strip_prefix("  - /url:") {
+            current = Some(rest.trim().to_string());
+        } else if let Some(rest) = line.strip_prefix("  - text:") {
+            if let Some(url) = &current {
+                // Bajo la URL tal cual y descodificada una vez: los
+                // enlaces del snapshot y los de `links` no siempre
+                // traen la misma codificación.
+                out.entry(url.clone()).or_insert_with(|| rest.trim().to_string());
+                let decoded = percent_decode_once(url);
+                if decoded != *url {
+                    out.entry(decoded).or_insert_with(|| rest.trim().to_string());
+                }
+            }
+        } else if line.starts_with("- link ") {
+            current = None;
+        }
+    }
+    out
+}
+
 pub fn camofox_search(base: &str, key: &str, query: &str) -> Result<Vec<SearchResult>, String> {
     let query = limit_query(query);
-    if query.is_empty() || base.trim().is_empty() {
+    let Some(base) = normalize_camofox_base(base) else {
+        return Err("Consulta de búsqueda vacía o Camofox sin configurar".into());
+    };
+    if query.is_empty() {
         return Err("Consulta de búsqueda vacía o Camofox sin configurar".into());
     }
     let user_id = "localcompanion";
-    let create = json!({"userId": user_id, "sessionKey": "localcompanion"});
-    let body = serde_json::to_vec(&create).map_err(|e| e.to_string())?;
-    let (status, data) = camofox_call(base, key, "POST", "tabs", Some(&body))?;
-    let v = parse_json(status, &data, "Camofox")?;
+    let body = serde_json::to_vec(&json!({"userId": user_id, "sessionKey": "localcompanion"})).map_err(|e| e.to_string())?;
+    let v = camofox_json(&base, key, "POST", "tabs", Some(&body))?;
     let tab_id = v["tabId"].as_str().unwrap_or_default().to_string();
     if tab_id.is_empty() {
         return Err("Camofox no ha devuelto la pestaña".into());
@@ -187,28 +377,30 @@ pub fn camofox_search(base: &str, key: &str, query: &str) -> Result<Vec<SearchRe
     let result = (|| -> Result<Vec<SearchResult>, String> {
         let nav = json!({"userId": user_id, "macro": "@google_search", "query": query});
         let body = serde_json::to_vec(&nav).map_err(|e| e.to_string())?;
-        let (status, data) = camofox_call(base, key, "POST", &format!("tabs/{tab_id}/navigate"), Some(&body))?;
-        let v = parse_json(status, &data, "Camofox")?;
+        let v = camofox_json(&base, key, "POST", &format!("tabs/{tab_id}/navigate"), Some(&body))?;
         if v.get("ok").and_then(Value::as_bool) == Some(false) {
             return Err("Camofox no ha podido navegar a la búsqueda".into());
         }
-        let (status, data) = camofox_call(base, key, "GET", &format!("tabs/{tab_id}/snapshot?userId={user_id}"), None)?;
-        let v = parse_json(status, &data, "Camofox")?;
-        let snapshot = v["snapshot"].as_str().unwrap_or_default().trim();
-        if snapshot.is_empty() {
-            return Err("Camofox no ha devuelto el contenido de la búsqueda".into());
+        let v = camofox_json(&base, key, "GET", &format!("tabs/{tab_id}/links?userId={user_id}&limit=50"), None)?;
+        // El snapshot solo aporta fragmentos emparejados por URL; si
+        // falla, los enlaces bastan. Pero una página de bloqueo o de
+        // consentimiento sí es un fallo del proveedor.
+        let mut snippets = HashMap::new();
+        if let Ok(v) = camofox_json(&base, key, "GET", &format!("tabs/{tab_id}/snapshot?userId={user_id}"), None) {
+            if let Some(snapshot) = v["snapshot"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                if is_blocked_snapshot(snapshot) {
+                    return Err("Camofox ha devuelto una página de bloqueo o de consentimiento".into());
+                }
+                snippets = parse_snapshot_snippets(snapshot);
+            }
         }
-        if is_blocked_snapshot(snapshot) {
-            return Err("Camofox ha devuelto una página de bloqueo o de consentimiento".into());
+        let results = results_from_links(&v, &snippets);
+        if results.is_empty() {
+            return Err("Camofox no ha devuelto resultados".into());
         }
-        let url = v["url"].as_str().unwrap_or_default().trim();
-        Ok(vec![SearchResult {
-            title: "Google".into(),
-            url: if url.is_empty() { join(base, "tabs") } else { url.to_string() },
-            snippet: truncate_chars(snapshot, MAX_CAMOFOX_SNIPPET),
-        }])
+        Ok(results)
     })();
-    close_tab(base, key, &tab_id, user_id);
+    close_tab(&base, key, &tab_id, user_id);
     result
 }
 
@@ -228,19 +420,26 @@ pub(crate) fn run_providers(query: &str, providers: Providers) -> Result<Vec<Sea
     Err(last)
 }
 
+/// Recorre solo los proveedores activados Y configurados, en el orden
+/// elegido en `search_providers`, pasando al siguiente ante un fallo.
 pub fn search(cfg: &Config, query: &str) -> Result<Vec<SearchResult>, String> {
     let mut providers: Providers = Vec::new();
-    if cfg.tavily_configured() {
-        let (base, key) = ("https://api.tavily.com".to_string(), cfg.tavily_key());
-        providers.push(("Tavily", Box::new(move |q: &str| tavily_search(&base, &key, q))));
-    }
-    if cfg.firecrawl_configured() {
-        let (base, key) = (cfg.firecrawl_url.clone(), cfg.firecrawl_key());
-        providers.push(("Firecrawl", Box::new(move |q: &str| firecrawl_search(&base, &key, q))));
-    }
-    if cfg.camofox_configured() {
-        let (base, key) = (cfg.camofox_url.clone(), cfg.camofox_key());
-        providers.push(("Camofox", Box::new(move |q: &str| camofox_search(&base, &key, q))));
+    for p in cfg.usable_search_providers() {
+        match p.id.as_str() {
+            "tavily" => {
+                let (base, key) = ("https://api.tavily.com".to_string(), cfg.tavily_key());
+                providers.push(("Tavily", Box::new(move |q: &str| tavily_search(&base, &key, q))));
+            }
+            "firecrawl" => {
+                let (base, key) = (cfg.firecrawl_url.clone(), cfg.firecrawl_key());
+                providers.push(("Firecrawl", Box::new(move |q: &str| firecrawl_search(&base, &key, q))));
+            }
+            "camofox" => {
+                let (base, key) = (cfg.camofox_url.clone(), cfg.camofox_key());
+                providers.push(("Camofox", Box::new(move |q: &str| camofox_search(&base, &key, q))));
+            }
+            _ => {}
+        }
     }
     run_providers(query, providers)
 }
@@ -259,6 +458,7 @@ pub fn format_results(results: &[SearchResult]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::SearchProvider;
     use std::{
         collections::VecDeque,
         io::{Read, Write},
@@ -354,53 +554,168 @@ mod tests {
         assert!(req.contains("Authorization: Bearer fc-key"));
     }
 
-    #[test]
-    fn camofox_creates_navigates_reads_and_closes() {
-        let fake = fake_server(vec![
+    fn camofox_fake(links: &str, snapshot: &str) -> Fake {
+        fake_server(vec![
             (200, r#"{"tabId":"tab1","url":"about:blank"}"#.into()),
             (200, r#"{"ok":true,"tabId":"tab1","url":"https://www.google.com/search?q=x"}"#.into()),
-            (200, r#"{"url":"https://www.google.com/search?q=x","snapshot":"Resultado 1\nResultado 2","refsCount":2}"#.into()),
+            (200, links.into()),
+            (200, snapshot.into()),
             (200, r#"{"ok":true}"#.into()),
-        ]);
+        ])
+    }
+
+    #[test]
+    fn camofox_creates_navigates_reads_links_and_closes() {
+        let fake = camofox_fake(
+            r#"{"links":[{"url":"https://ejemplo.es/uno","text":"Uno"},{"url":"https://ejemplo.es/dos","text":"Dos"}],"pagination":{"total":2,"offset":0,"limit":50,"hasMore":false}}"#,
+            r#"{"url":"https://www.google.com/search?q=x","snapshot":"- link \"Uno\" [e1]:\n  - /url: https://ejemplo.es/uno\n  - text: Fragmento de uno\n- link \"Dos\" [e2]:\n  - /url: https://ejemplo.es/dos\n  - text: Fragmento de dos","refsCount":2}"#,
+        );
         let out = camofox_search(&fake.base, "", "hola mundo").unwrap();
-        assert_eq!(out.len(), 1);
-        assert_eq!(out[0].url, "https://www.google.com/search?q=x");
-        assert_eq!(out[0].snippet, "Resultado 1\nResultado 2");
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].title, "Uno");
+        assert_eq!(out[0].url, "https://ejemplo.es/uno");
+        assert_eq!(out[0].snippet, "Fragmento de uno");
+        assert_eq!(out[1].snippet, "Fragmento de dos", "el fragmento no se mezcla");
         let reqs = fake.requests.lock().unwrap().clone();
-        assert_eq!(reqs.len(), 4);
+        assert_eq!(reqs.len(), 5);
         assert!(reqs[0].starts_with("POST /tabs "));
         assert!(reqs[1].starts_with("POST /tabs/tab1/navigate"));
         assert!(reqs[1].contains(r#""macro":"@google_search""#));
-        assert!(reqs[2].starts_with("GET /tabs/tab1/snapshot?userId=localcompanion"));
-        assert!(reqs[3].starts_with("DELETE /tabs/tab1?userId=localcompanion"));
+        assert!(reqs[2].starts_with("GET /tabs/tab1/links?userId=localcompanion&limit=50"));
+        assert!(reqs[3].starts_with("GET /tabs/tab1/snapshot?userId=localcompanion"));
+        assert!(reqs[4].starts_with("DELETE /tabs/tab1?userId=localcompanion"));
+        assert!(reqs[4].contains(r#""userId":"localcompanion""#), "DELETE también con body");
+        assert!(!reqs[0].contains("Authorization"), "sin clave, sin cabecera");
     }
 
     #[test]
-    fn camofox_uses_its_own_longer_limit() {
-        let snapshot = "a".repeat(MAX_CAMOFOX_SNIPPET + 100);
-        let fake = fake_server(vec![
-            (200, r#"{"tabId":"tab1"}"#.into()),
-            (200, r#"{"ok":true,"tabId":"tab1"}"#.into()),
-            (200, format!(r#"{{"url":"https://example.test","snapshot":"{snapshot}"}}"#)),
-            (200, r#"{"ok":true}"#.into()),
-        ]);
+    fn camofox_unwraps_redirectors_and_filters_google_and_duplicates() {
+        let fake = camofox_fake(
+            r#"{"links":[
+                {"url":"https://www.google.com/url?q=https%3A%2F%2Freal.es%2Fp%C3%A1g%3Fx%3D1%26y%3D2&sa=U","text":"Real"},
+                {"url":"https://www.google.com/url?url=https%3A%2F%2Fsegunda.es%2F","text":"Segunda"},
+                {"url":"https://www.google.com/search?q=hola","text":"Google"},
+                {"url":"https://mail.google.com/mail/u/0/","text":"Cuenta"},
+                {"url":"https://www.google.com/images?q=x","text":"Imágenes"},
+                {"url":"https://www.google.com/maps/place/X","text":"Mapas"},
+                {"url":"https://www.google.com/aclk?adurl=https%3A%2F%2Freal.es%2F","text":"Anuncio"},
+                {"url":"https://www.google.com/url?q=https%3A%2F%2Freal.es%2Fp%C3%A1g%3Fx%3D1%26y%3D2&sa=U","text":"Duplicado"},
+                {"url":"javascript:alert(1)","text":"Peligroso"},
+                {"url":"https://sin-fragmento.es/","text":"Sin fragmento"}
+            ]}"#,
+            r#"{"url":"https://www.google.com/search?q=x","snapshot":"- link \"Real\" [e1]:\n  - /url: https://real.es/p%C3%A1g%3Fx%3D1%26y%3D2\n  - text: Fragmento real"}"#,
+        );
         let out = camofox_search(&fake.base, "", "hola").unwrap();
-        assert_eq!(out[0].snippet.chars().count(), MAX_CAMOFOX_SNIPPET);
-        assert!(out[0].snippet.ends_with('…'));
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[0].url, "https://real.es/pág?x=1&y=2", "redirector descodificado una vez");
+        assert_eq!(out[0].snippet, "Fragmento real");
+        assert_eq!(out[1].url, "https://segunda.es/");
+        assert_eq!(out[2].snippet, "", "sin emparejamiento fiable: fragmento vacío");
     }
 
     #[test]
-    fn camofox_blocked_snapshot_is_a_provider_failure() {
+    fn camofox_blocked_snapshot_is_a_provider_failure_and_closes() {
         for snapshot in ["unusual traffic detected", "Tráfico inusual", "Please verify you are human. CAPTCHA", "Before you continue to Google", "Antes de ir a Google"] {
-            let fake = fake_server(vec![
-                (200, r#"{"tabId":"tab1"}"#.into()),
-                (200, r#"{"ok":true,"tabId":"tab1"}"#.into()),
-                (200, format!(r#"{{"url":"https://example.test","snapshot":"{snapshot}"}}"#)),
-                (200, r#"{"ok":true}"#.into()),
-            ]);
+            let fake = camofox_fake(
+                r#"{"links":[{"url":"https://ejemplo.es/","text":"Ejemplo"}]}"#,
+                &format!(r#"{{"url":"https://example.test","snapshot":"{snapshot}"}}"#),
+            );
             assert!(camofox_search(&fake.base, "", "hola").is_err(), "{snapshot}");
-            assert_eq!(fake.requests.lock().unwrap().len(), 4, "debe cerrar la pestaña");
+            assert_eq!(fake.requests.lock().unwrap().len(), 5, "debe cerrar la pestaña");
         }
+    }
+
+    #[test]
+    fn camofox_no_links_is_a_provider_failure_and_closes() {
+        let fake = camofox_fake(r#"{"links":[]}"#, r#"{"url":"https://example.test","snapshot":"sin enlaces"}"#);
+        assert!(camofox_search(&fake.base, "", "hola").is_err());
+        assert_eq!(fake.requests.lock().unwrap().len(), 5);
+    }
+
+    #[test]
+    fn camofox_401_without_key_explains_access_key() {
+        let fake = fake_server(vec![(401, r#"{"error":"Unauthorized"}"#.into())]);
+        let err = camofox_search(&fake.base, "", "hola").unwrap_err();
+        assert!(err.contains("CAMOFOX_ACCESS_KEY"), "{err}");
+        assert_eq!(fake.requests.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn camofox_401_with_key_sends_bearer() {
+        let fake = fake_server(vec![(401, r#"{"error":"Unauthorized"}"#.into())]);
+        let err = camofox_search(&fake.base, "cx-1", "hola").unwrap_err();
+        assert!(err.contains("CAMOFOX_ACCESS_KEY"), "{err}");
+        let req = fake.requests.lock().unwrap()[0].clone();
+        assert!(req.contains("Authorization: Bearer cx-1"), "{req}");
+    }
+
+    #[test]
+    fn camofox_403_is_an_access_key_error() {
+        let fake = fake_server(vec![(403, r#"{"error":"Forbidden"}"#.into())]);
+        assert!(camofox_search(&fake.base, "", "hola").unwrap_err().contains("CAMOFOX_ACCESS_KEY"));
+    }
+
+    #[test]
+    fn camofox_base_normalization() {
+        assert_eq!(normalize_camofox_base("localhost:9377").as_deref(), Some("http://localhost:9377"));
+        assert_eq!(normalize_camofox_base(" 192.168.1.20:9377/ ").as_deref(), Some("http://192.168.1.20:9377"));
+        assert_eq!(normalize_camofox_base("http://127.0.0.1:9377/").as_deref(), Some("http://127.0.0.1:9377"));
+        assert_eq!(normalize_camofox_base("https://camofox.ejemplo.es/").as_deref(), Some("https://camofox.ejemplo.es"));
+        assert_eq!(normalize_camofox_base("//localhost:9377").as_deref(), Some("http://localhost:9377"));
+        assert_eq!(normalize_camofox_base(""), None);
+        assert_eq!(normalize_camofox_base("con espacios"), None);
+        assert_eq!(normalize_camofox_base("ftp://localhost"), None);
+    }
+
+    #[test]
+    fn search_respects_custom_order_and_skips_disabled_and_unconfigured() {
+        let good = fake_server(vec![
+            (200, r#"{"success":true,"data":{"web":[{"title":"FC","url":"https://fc","description":"d"}]}}"#.into()),
+            (200, r#"{"success":true,"data":{"web":[{"title":"FC","url":"https://fc","description":"d"}]}}"#.into()),
+        ]);
+        // Firecrawl primero, Tavily segundo, Camofox desactivado y sin configurar.
+        let mut cfg = Config {
+            search_providers: vec![
+                SearchProvider { id: "firecrawl".into(), enabled: true },
+                SearchProvider { id: "tavily".into(), enabled: true },
+                SearchProvider { id: "camofox".into(), enabled: false },
+            ],
+            firecrawl_url: good.base.clone(),
+            ..Default::default()
+        };
+        assert!(cfg.set_firecrawl_key("fc-test"));
+        let out = search(&cfg, "q").unwrap();
+        assert_eq!(out[0].title, "FC");
+        assert_eq!(good.requests.lock().unwrap().len(), 1);
+        // Tavily activado pero sin clave: se salta sin consultar (no hay servidor Tavily).
+        let mut cfg2 = Config {
+            search_providers: vec![
+                SearchProvider { id: "tavily".into(), enabled: true },
+                SearchProvider { id: "firecrawl".into(), enabled: true },
+            ],
+            firecrawl_url: good.base.clone(),
+            ..Default::default()
+        };
+        assert!(cfg2.set_firecrawl_key("fc-test"));
+        assert_eq!(search(&cfg2, "q").unwrap()[0].title, "FC");
+    }
+
+    #[test]
+    fn search_disabled_providers_are_never_consulted() {
+        let good = fake_server(vec![(200, r#"{"success":true,"data":{"web":[{"title":"FC","url":"https://fc","description":"d"}]}}"#.into())]);
+        let mut cfg = Config {
+            search_providers: vec![
+                SearchProvider { id: "firecrawl".into(), enabled: false },
+                SearchProvider { id: "tavily".into(), enabled: false },
+                SearchProvider { id: "camofox".into(), enabled: false },
+            ],
+            firecrawl_url: good.base.clone(),
+            ..Default::default()
+        };
+        assert!(cfg.set_firecrawl_key("fc-test"));
+        assert!(!cfg.any_search_provider());
+        assert!(search(&cfg, "q").is_err());
+        assert!(good.requests.lock().unwrap().is_empty(), "desactivado nunca se consulta");
     }
 
     #[test]

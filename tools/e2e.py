@@ -22,6 +22,13 @@ u.GetWindowRect.argtypes=[C.c_void_p,C.c_void_p];u.IsWindowVisible.argtypes=[C.c
 for f in('CreateCompatibleDC','CreateCompatibleBitmap','SelectObject'):getattr(g,f).restype=C.c_void_p
 g.CreateCompatibleBitmap.argtypes=[C.c_void_p,C.c_int,C.c_int];g.CreateCompatibleDC.argtypes=[C.c_void_p];g.SelectObject.argtypes=[C.c_void_p]*2
 g.GetDIBits.argtypes=[C.c_void_p,C.c_void_p,C.c_uint,C.c_uint,C.c_void_p,C.c_void_p,C.c_uint]
+u.GetDC.argtypes=[C.c_void_p]
+u.FindWindowW.argtypes=[C.c_void_p,C.c_wchar_p]
+# Escritorio de entrada para detectar la sesión bloqueada: con el bloqueo,
+# OpenInputDesktop falla o devuelve el escritorio «Lock», no «Default».
+u.OpenInputDesktop.argtypes=[C.c_uint,C.c_bool,C.POINTER(C.c_void_p)];u.OpenInputDesktop.restype=C.c_bool
+u.GetUserObjectInformationW.argtypes=[C.c_void_p,C.c_int,C.c_void_p,C.c_ulong,C.POINTER(C.c_ulong)];u.GetUserObjectInformationW.restype=C.c_bool
+u.CloseDesktop.argtypes=[C.c_void_p];u.CloseDesktop.restype=C.c_bool
 # Constantes de mensajes, contrastadas con la crate windows 0.58
 # (Win32::UI::WindowsAndMessaging y Win32::UI::Input::KeyboardAndMouse).
 # La app usa además sus propios IDs y WM_APP_* (src/util.rs, src/settings.rs,
@@ -38,6 +45,34 @@ PW_RENDERFULLCONTENT=2
 VK_DOWN=40;VK_ESCAPE=27;VK_LEFT=37;VK_RETURN=13;VK_RIGHT=39;VK_SHIFT=16;VK_UP=38
 SM_CXSCREEN=0;SM_CYSCREEN=1;SM_CXVIRTUALSCREEN=78;SM_CYVIRTUALSCREEN=79;SM_XVIRTUALSCREEN=76;SM_YVIRTUALSCREEN=77
 ID_CHECK=21;ID_SEND=10
+def session_locked():
+    # Sesión bloqueada: no se puede abrir el escritorio de entrada o su
+    # nombre no es «Default» («Lock» en el bloqueo). Cualquier fallo al
+    # consultar se trata como bloqueo: mejor no molestar que abrir ventanas
+    # sobre la pantalla de bloqueo.
+    desktop=C.c_void_p()
+    try:
+        if not u.OpenInputDesktop(0,False,C.byref(desktop)) or not desktop.value:
+            return True
+        needed=C.c_ulong(0)
+        if not u.GetUserObjectInformationW(desktop,4,None,0,C.byref(needed)) or not needed.value:
+            return True
+        buf=C.create_string_buffer(needed.value)
+        if not u.GetUserObjectInformationW(desktop,4,buf,needed.value,None):
+            return True
+        return buf.raw[:needed.value].decode('utf-16-le').rstrip('\x00')!='Default'
+    except Exception:
+        return True
+    finally:
+        if desktop.value:u.CloseDesktop(desktop)
+def check_fullscreen():
+    st=C.c_int();C.WinDLL('shell32').SHQueryUserNotificationState(C.byref(st));print('estado usuario',st.value)
+    if st.value in(2,3,4):sys.exit('pantalla completa: no molesto')
+    # El estado 1 (QUNS_NOT_PRESENT) no basta por sí solo: se ha visto en
+    # sesiones desbloqueadas. La sesión bloqueada se confirma por el
+    # escritorio de entrada, que es la señal fiable.
+    if session_locked():sys.exit('sesión bloqueada: desbloquea Windows y repite')
+check_fullscreen()
 here=os.path.dirname(os.path.abspath(__file__));exe=sys.argv[1];out=os.path.join(os.path.dirname(here),'target','e2e');data=os.path.join(out,'data');os.makedirs(out,exist_ok=True);shutil.rmtree(data,ignore_errors=True);os.makedirs(data)
 def grab(h):
     # Captura en memoria con PrintWindow (BGRA, arriba-abajo); no toca disco.
@@ -50,11 +85,7 @@ def shot(h,name):
     rgb=bytearray(w*hh*3);rgb[0::3]=p[2::4];rgb[1::3]=p[1::4];rgb[2::3]=p[0::4]
     c=lambda t,x:struct.pack('>I',len(x))+t+x+struct.pack('>I',zlib.crc32(t+x))
     open(os.path.join(out,name),'wb').write(b'\x89PNG\r\n\x1a\n'+c(b'IHDR',struct.pack('>IIBBBBB',w,hh,8,2,0,0,0))+c(b'IDAT',zlib.compress(b''.join(b'\0'+bytes(rgb[i*w*3:(i+1)*w*3]) for i in range(hh))))+c(b'IEND',b''))
-def check_fullscreen():
-    st=C.c_int();C.WinDLL('shell32').SHQueryUserNotificationState(C.byref(st));print('estado usuario',st.value)
-    if st.value in(2,3,4):sys.exit('pantalla completa: no molesto')
-check_fullscreen()
-reqs=[];search_reqs=[];ANS="## Seat Ibiza (2021)\nEs un **Seat Ibiza** de quinta generación, acabado `FR`.\n\n- Motor probable: **1.0 TSI** de 110 CV\n- Precio de segunda mano: 14.000–17.000 €\n\n1. Mira la matrícula\n2. Consulta https://www.seat.es para más datos 🚗\n";SEARCH_ANS="Respuesta tras buscar: la capital de Francia es París.\n"
+reqs=[];search_reqs=[];ANS="## Seat Ibiza (2021)\nEs un **Seat Ibiza** de quinta generación, acabado `FR`.\n\n- Motor probable: **1.0 TSI** de 110 CV\n- Precio de segunda mano: 14.000–17.000 €\n\n1. Mira la matrícula\n2. Consulta https://www.seat.es para más datos 🚗\n";SEARCH_ANS="Respuesta tras buscar: la capital de Francia es París.\n";VS_ANS="El editor es **Visual Studio** y sirve para programar.\n"
 class Hd(BaseHTTPRequestHandler):
     protocol_version='HTTP/1.1'
     def log_message(s,*a):pass
@@ -72,7 +103,7 @@ class Hd(BaseHTTPRequestHandler):
             # probe_vision (llm.rs): sin streaming, con imagen. Solo vis la ve.
             if m=='vis':return s.js(200,{"choices":[{"message":{"content":"rojo y azul"}}]})
             return s.js(500,{"error":{"message":"image input is not supported - hint: you may need to provide the mmproj"}})
-        if m not in('vis','slow') and img:return s.js(500,{"error":{"message":"image input is not supported - hint: you may need to provide the mmproj"}})
+        if m not in('vis','slow','vs') and img:return s.js(500,{"error":{"message":"image input is not supported - hint: you may need to provide the mmproj"}})
         if b.get('tools') and not any(m2.get('role')=='tool' for m2 in b['messages']):
             s.send_response(200);s.send_header('Transfer-Encoding','chunked');s.end_headers()
             def w(x):s.wfile.write(b'%x\r\n'%len(x)+x+b'\r\n');s.wfile.flush()
@@ -81,7 +112,7 @@ class Hd(BaseHTTPRequestHandler):
                 w(b'data: [DONE]\n\n');s.wfile.write(b'0\r\n\r\n')
             except OSError:reqs.append('closed')
             return
-        text=SEARCH_ANS if b.get('tools') else ANS
+        text=SEARCH_ANS if b.get('tools') else (VS_ANS if m=='vs' else ANS)
         s.send_response(200);s.send_header('Transfer-Encoding','chunked');s.end_headers()
         def w(x):s.wfile.write(b'%x\r\n'%len(x)+x+b'\r\n');s.wfile.flush()
         n=600 if m=='slow' else 1
@@ -124,18 +155,24 @@ def outside_diff(before,after,sel,infl=3):
     # Todas las filas fuera de la selección inflada infl px deben ser idénticas
     # a las de antes del arrastre (solo se comparan los 3 bytes de color).
     # Devuelve (recuento de píxeles distintos, (x,y) del primero) sin contenido.
+    # Primero se comparan tramos completos de filas (o de segmentos) en C
+    # con rebanadas de paso 4 por canal; solo si un tramo difiere se baja
+    # a píxel para contar y localizar el primero.
     w,h,p=before
     if (w,h)!=(after[0],after[1]):return w*h,(0,0)
     q=after[2];x0=max(0,sel[0]-infl);y0=max(0,sel[1]-infl);x1=min(w,sel[2]+infl);y1=min(h,sel[3]+infl)
     n=0;first=None
     for y in range(h):
         base=y*w*4
-        for x in range(w):
-            if x0<=x<x1 and y0<=y<y1:continue
-            i=base+x*4
-            if p[i:i+3]!=q[i:i+3]:
-                n+=1
-                if first is None:first=(x,y)
+        segs=[(0,w)] if y<y0 or y>=y1 else [(0,x0),(x1,w)]
+        for a,b in segs:
+            if b<=a:continue
+            if all(p[base+a*4+k:base+b*4:4]==q[base+a*4+k:base+b*4:4] for k in range(3)):continue
+            for x in range(a,b):
+                i=base+x*4
+                if p[i:i+3]!=q[i:i+3]:
+                    n+=1
+                    if first is None:first=(x,y)
     return n,first
 def capture(cancel=False,drag=False):
     check_fullscreen()
@@ -189,6 +226,36 @@ def vision_card(st):
     # La tarjeta de visión (clase LocalCompanionVisionCard): su texto es el
     # título; el origen (comprobado/declarado) solo se dibuja, no es texto.
     return next((c for c in children(st,'LocalCompanionVisionCard')),None)
+# RichEdit: selección y volcado RTF para leer los campos HYPERLINK sin
+# pulsar ningún enlace (constantes de windows 0.58, RichEdit/mod.rs).
+EM_EXSETSEL=1079;EM_EXGETSEL=1078;EM_STREAMOUT=1098;SF_RTF=2;SFF_SELECTION=32768
+class CHARRANGE(C.Structure):_fields_=[('cpMin',C.c_int),('cpMax',C.c_int)]
+u.GetDlgCtrlID.argtypes=[C.c_void_p];u.GetDlgCtrlID.restype=C.c_uint
+def sel_btn_hwnd():
+    return by_text(chat(),'Button','Buscar en el navegador')
+def set_selection(cpmin,cpmax):
+    r=CHARRANGE(cpmin,cpmax);return u.SendMessageW(u.FindWindowExW(chat(),None,'RICHEDIT50W',None),EM_EXSETSEL,0,C.byref(r))
+def streamout_rtf():
+    # Volcado RTF de todo el documento con un callback que acumula bytes
+    # en memoria (nunca se escribe a disco).
+    store=[]
+    CB=C.WINFUNCTYPE(C.c_int,C.c_void_p,C.c_void_p,C.c_int,C.POINTER(C.c_int))
+    def cb(dw,buff,cb_,saved):
+        store.append(C.string_at(buff,cb_))
+        if saved:saved[0]=1
+        return cb_
+    class EDITSTREAM(C.Structure):_fields_=[('dwCookie',C.c_void_p),('dwError',C.c_uint),('pfnCallback',CB)]
+    es=EDITSTREAM();es.pfnCallback=CB(cb)
+    u.SendMessageW(u.FindWindowExW(chat(),None,'RICHEDIT50W',None),EM_STREAMOUT,SF_RTF,C.byref(es))
+    return b''.join(store).decode('utf-8',errors='replace')
+def hyperlink_dests(rtf):
+    out=[];i=0
+    while True:
+        j=rtf.find('HYPERLINK "',i)
+        if j<0:return out
+        j+=len('HYPERLINK "');k=rtf.find('"',j)
+        if k<0:return out
+        out.append(rtf[j:k]);i=k+1
 class MENUITEMINFOW(C.Structure):
     _fields_=[('cbSize',C.c_uint),('fMask',C.c_uint),('fType',C.c_uint),('fState',C.c_uint),('wID',C.c_uint),('hSubMenu',C.c_void_p),('hbmpChecked',C.c_void_p),('hbmpUnchecked',C.c_void_p),('dwItemData',C.c_size_t),('dwTypeData',C.c_wchar_p),('cch',C.c_uint),('hbmpItem',C.c_void_p)]
 u.GetMenuItemCount.argtypes=[C.c_void_p];u.GetMenuItemCount.restype=C.c_int
@@ -222,6 +289,9 @@ try:
     check('búsqueda: consulta sin imagen ni OCR',bool(search_reqs) and search_reqs[-1].get('query')=='capital de Francia' and set(search_reqs[-1])=={'query','limit','_auth'} and 'data:image' not in json.dumps(search_reqs[-1]) and 'E0599' not in json.dumps(search_reqs[-1]) and '<captura>' not in json.dumps(search_reqs[-1]),search_reqs[-1:] if search_reqs else '')
     check('búsqueda: resultado vuelve al modelo',len(reqs)>n+1 and any(m.get('role')=='tool' and 'ejemplo.test/paris' in str(m.get('content','')) for m in reqs[n+1].get('messages',[])),reqs[n+1:] if len(reqs)>n+1 else '')
     conf('vis',web_search=False);n2=len(reqs);capture();check('sin búsqueda no hay tools',wait(lambda:len(reqs)>n2 and idle()) and 'tools' not in reqs[-1] and 'buscar_web' not in reqs[-1]['messages'][0]['content'],reqs[-1:] if reqs else '')
+    conf('vs');capture();check('respuesta con enlace de palabra clave',wait(lambda:'Visual Studio' in view() and idle()),view())
+    dests=hyperlink_dests(streamout_rtf());check('enlace de búsqueda con destino correcto',dests==['https://www.google.com/search?q=Visual%20Studio'],str(dests))
+    set_selection(0,-1);check('selección muestra «Buscar en el navegador»',wait(lambda:(lambda h:bool(h) and u.IsWindowVisible(h))(sel_btn_hwnd())))
     conf('locked');capture();check('401 explica la API key',wait(lambda:'API key' in view() and idle()),view());check('la pregunta vuelve a la caja',txt(inp())!='');shot(chat(),'error.png')
     conf('slow');capture();check('streaming en curso',wait(lambda:len(view())>400) and not idle());u.PostMessageW(chat(),WM_COMMAND,ID_SEND,0);check('Parar',wait(idle));check('conexión cerrada',wait(lambda:reqs[-1]=='closed'));check('parcial guardado',len(convs()[-1]['messages'])==2)
     mem('con conversación')
@@ -268,6 +338,31 @@ try:
     # sin escribir vision_checked para locked.
     check('ajustes: Comprobar locked 401 no cambia estado',wait(lambda:any('API key' in txt(c) for c in children(st,'STATIC')) and card_title(st)=='Visión sin confirmar' and read_cfg().get('vision_checked',{}).get(f'{ep}|locked') is None),f"tarjeta={card_title(st)} cfg={read_cfg().get('vision_checked')}")
     check('ajustes: Comprobar locked no guarda otros campos',all(read_cfg().get(k)==v for k,v in before.items() if k!='vision_checked'),read_cfg())
+    # Reordenar buscadores: Camofox (id de «Subir» 107 = 100 + 3*2 + 1)
+    # sube una vez y se guarda; el orden debe quedar en el config.json.
+    nav_b=by_text(st,'Button','Búsqueda web');u.PostMessageW(st,WM_COMMAND,32,nav_b);time.sleep(.3)
+    up_btn=next((c for c in children(st,'Button') if u.GetDlgCtrlID(c)==107),None)
+    check('ajustes: botón Subir de Camofox localizado',bool(up_btn))
+    u.PostMessageW(st,WM_COMMAND,107,up_btn);time.sleep(.3)
+    u.PostMessageW(st,WM_COMMAND,1,by_text(st,'Button','Guardar'))
+    check('ajustes: Guardar cierra Ajustes tras reordenar',wait(lambda:not u.FindWindowW('LocalCompanionSettings',None)))
+    check('ajustes: reordenar guarda search_providers',[p['id'] for p in read_cfg().get('search_providers',[])]==['tavily','camofox','firecrawl'],str(read_cfg().get('search_providers')))
+    saved_provs=read_cfg()['search_providers']
+    app.kill();wait(lambda:app.poll() is not None)
+    conf('',search_providers=saved_provs);app=subprocess.Popen([exe],env={**os.environ,'LOCALCOMPANION_DATA':data})
+    st=wait(lambda:u.FindWindowW('LocalCompanionSettings',None));check('sin modelo reabre Ajustes tras reordenar',st);time.sleep(.5)
+    nav_b=by_text(st,'Button','Búsqueda web');u.PostMessageW(st,WM_COMMAND,32,nav_b);time.sleep(.3)
+    def top_of(h):
+        r=W.RECT();u.GetWindowRect(h,C.byref(r));return r.top
+    heads=[c for c in children(st,'STATIC') if txt(c).split('. ',1)[0].isdigit() and txt(c).split('. ',1)[1] in('Tavily','Firecrawl','Camofox')]
+    heads.sort(key=top_of)
+    check('ajustes: orden de buscadores conservado al reabrir',[txt(h) for h in heads]==['1. Tavily','2. Camofox','3. Firecrawl'],str([txt(h) for h in heads]))
 finally:
-    app.kill();tk.kill();shutil.rmtree(data,ignore_errors=True)
+    # También se llega aquí si capture() detecta la sesión bloqueada a
+    # mitad de la prueba: ningún proceso de prueba debe quedar vivo.
+    for _p in(globals().get('app'),globals().get('tk')):
+        if _p is not None:
+            try:_p.kill()
+            except Exception:pass
+    shutil.rmtree(data,ignore_errors=True)
 print('TODO OK' if ok else 'HAY FALLOS')

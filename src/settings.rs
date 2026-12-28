@@ -355,9 +355,43 @@ fn register_card() {
     }
 }
 
+/// Texto de aviso recortado con elipsis si no cabe en una línea: red de
+/// seguridad para los mensajes con texto variable (errores del servidor,
+/// número de modelos…), para que nunca salgan cortados a media frase.
+fn fit_note(u: &Ui, text: &str) -> String {
+    if text.is_empty() {
+        return String::new();
+    }
+    let mut rc = RECT::default();
+    if unsafe { GetClientRect(u.note, &mut rc) }.is_err() || rc.right <= rc.left {
+        return text.to_string();
+    }
+    let avail = rc.right - rc.left;
+    let dc = unsafe { CreateCompatibleDC(None) };
+    if dc.0.is_null() {
+        return text.to_string();
+    }
+    let fits = |s: &str| measure_text(dc, u.font, s) <= avail;
+    let out = if fits(text) {
+        text.to_string()
+    } else {
+        let mut prefix = String::new();
+        for ch in text.chars() {
+            let candidate = format!("{prefix}{ch}…");
+            if !fits(&candidate) {
+                break;
+            }
+            prefix.push(ch);
+        }
+        format!("{prefix}…")
+    };
+    let _ = unsafe { DeleteDC(dc) };
+    out
+}
+
 fn set_note(u: &Ui, text: &str, error: bool) {
     NOTE_ERROR.set(error);
-    set_text(u.note, text);
+    set_text(u.note, &fit_note(u, text));
 }
 
 fn clear_note(u: &Ui) {
@@ -868,13 +902,17 @@ fn open_impl(owner: HWND, force_dpi: Option<u32>, offscreen: bool) {
         let mut providers_ui: Vec<ProviderUi> = Vec::new();
         for (i, p) in crate::config::normalize_search_providers(&cfg.search_providers).into_iter().enumerate() {
             let top = PROV_TOP + i as i32 * PROV_STEP;
-            let header = child(w!("STATIC"), &format!("{}. {}", i + 1, provider_name(&p.id)), 0, 0, 0, 200, top, 170, 32);
+            // 512 = SS_CENTERIMAGE: el nombre se centra en vertical en la
+            // misma fila que el interruptor.
+            let header = child(w!("STATIC"), &format!("{}. {}", i + 1, provider_name(&p.id)), 512, 0, 0, 200, top, 170, 32);
             set_font(header, bold);
             b.push(header);
             // Alineados a la derecha con el borde de los campos (x=700):
             // estado justo a la izquierda del interruptor, todos a 32 px
             // de alto y centrados en vertical en la misma fila.
-            let status = child(w!("STATIC"), "", 1, 0, 0, 462, top, 130, 32); // SS_RIGHT: estado a la derecha
+            // 1|512 = SS_RIGHT | SS_CENTERIMAGE: estado a la derecha y
+            // centrado en vertical con el interruptor.
+            let status = child(w!("STATIC"), "", 1 | 512, 0, 0, 462, top, 130, 32);
             set_font(status, small);
             b.push(status);
             let toggle = child(w!("BUTTON"), "", tab | BS_OWNERDRAW as u32, 0, ID_PROV_BASE + 3 * i, 592, top, 52, 32);
@@ -1045,9 +1083,9 @@ fn save(u: Ui) {
     if cfg.web_search && !cfg.any_search_provider() {
         show_section(SECTION_BUSQUEDA);
         let msg = if cfg.search_providers.iter().all(|p| !p.enabled) {
-            "La búsqueda web está activada pero todos los proveedores están desactivados: activa al menos uno."
+            "Activa al menos un buscador."
         } else {
-            "La búsqueda web está activada pero a los proveedores activados les falta la clave o la dirección: complétalas en sus tarjetas."
+            "Falta la clave o la dirección de los buscadores activados."
         };
         set_note(&u, msg, true);
         unsafe {
@@ -1059,7 +1097,7 @@ fn save(u: Ui) {
         && (!cfg.browser_search_url.contains("{q}") || !crate::links::is_safe_http_url(&cfg.browser_search_url))
     {
         show_section(SECTION_CAPTURA);
-        set_note(&u, "Buscador para los enlaces no válido: debe empezar por http:// o https:// y contener {q}. Vacío usa Google.", true);
+        set_note(&u, "Buscador no válido: usa http:// o https:// y {q}.", true);
         unsafe {
             let _ = SetFocus(u.browser_search);
         }
@@ -1324,7 +1362,7 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                         if disk.save().is_ok() {
                             llm::vision_set(&format!("{}|{}", probe.endpoint, probe.model), yes);
                         } else {
-                            set_note(&u, "La comprobación no se ha podido guardar; el estado queda sin confirmar.", true);
+                            set_note(&u, "La comprobación no se ha podido guardar.", true);
                         }
                         update_vision_status();
                     }
@@ -2147,7 +2185,65 @@ mod tests {
     }
 
     #[test]
-    fn aviso_largo_no_tapa_tercera_tarjeta_ni_botones() {
+    fn avisos_fijos_caben_enteros_en_su_rectangulo() {
+        let _guard = DATA_LOCK.lock().unwrap();
+        // Todos los avisos fijos de Ajustes: deben caber enteros en una
+        // línea del rectángulo de la nota (sin elipsis) a cualquier dpi.
+        const FIXOS: &[&str] = &[
+            "Falta la clave o la dirección de los buscadores activados.",
+            "Activa al menos un buscador.",
+            "Windows no ha podido cifrar la API key; no se ha guardado nada.",
+            "Windows no ha podido cifrar una clave de búsqueda; no se ha guardado nada.",
+            "Buscador no válido: usa http:// o https:// y {q}.",
+            "Atajo no válido. Ejemplo: Ctrl+Shift+Space",
+            "Consultando modelos…",
+            "Escribe el endpoint y el modelo antes de comprobar la visión.",
+            "La comprobación no se ha podido guardar.",
+        ];
+        for dpi in [96u32, 120, 144, 192] {
+            write_fictional_config(None);
+            open_impl(HWND::default(), Some(dpi), true);
+            let hwnd = window();
+            let u = ui().unwrap();
+            let mut note_rc = RECT::default();
+            unsafe { let _ = GetClientRect(u.note, &mut note_rc); };
+            let dc = unsafe { CreateCompatibleDC(None) };
+            for msg in FIXOS {
+                set_note(&u, msg, true);
+                assert_eq!(window_text(u.note), *msg, "dpi {dpi}: el aviso fijo debe quedar entero: {msg}");
+                assert!(
+                    measure_text(dc, u.font, msg) <= note_rc.right - note_rc.left,
+                    "dpi {dpi}: «{msg}» no cabe en el rectángulo de la nota"
+                );
+            }
+            let _ = unsafe { DeleteDC(dc) };
+            unsafe { let _ = DestroyWindow(hwnd); };
+        }
+    }
+
+    #[test]
+    fn aviso_variable_se_recorta_con_elipsis() {
+        let _guard = DATA_LOCK.lock().unwrap();
+        for dpi in [96u32, 144, 192] {
+            write_fictional_config(None);
+            open_impl(HWND::default(), Some(dpi), true);
+            let u = ui().unwrap();
+            let long = format!("No se ha podido leer la lista de modelos: {}", "error de red ".repeat(20));
+            set_note(&u, &long, true);
+            let shown = window_text(u.note);
+            assert!(shown.ends_with('…'), "dpi {dpi}: el aviso variable debe terminar en elipsis: {shown}");
+            assert!(shown.len() < long.len(), "dpi {dpi}: el aviso variable debe recortarse: {shown}");
+            let mut note_rc = RECT::default();
+            unsafe { let _ = GetClientRect(u.note, &mut note_rc); };
+            let dc = unsafe { CreateCompatibleDC(None) };
+            assert!(measure_text(dc, u.font, &shown) <= note_rc.right - note_rc.left, "dpi {dpi}: el aviso recortado no cabe");
+            let _ = unsafe { DeleteDC(dc) };
+            unsafe { let _ = DestroyWindow(ui().unwrap().hwnd); };
+        }
+    }
+
+    #[test]
+    fn aviso_sin_proveedor_no_tapa_tercera_tarjeta_ni_botones() {
         let _guard = DATA_LOCK.lock().unwrap();
         for dpi in [96u32, 144] {
             write_fictional_config(None);
@@ -2160,8 +2256,8 @@ mod tests {
             save(u);
             assert_eq!(
                 window_text(u.note),
-                "La búsqueda web está activada pero a los proveedores activados les falta la clave o la dirección: complétalas en sus tarjetas.",
-                "dpi {dpi}: el aviso debe ser el más largo de «ningún proveedor»"
+                "Falta la clave o la dirección de los buscadores activados.",
+                "dpi {dpi}: el aviso debe ser el de falta de clave o dirección"
             );
             let note_r = client_rect(hwnd, u.note);
             let last_field = PROVIDERS.with_borrow(|v| v.last().and_then(|p| p.fields.last().copied())).unwrap();
@@ -2173,6 +2269,18 @@ mod tests {
             }
             unsafe { let _ = DestroyWindow(hwnd); };
         }
+    }
+
+    #[test]
+    fn aviso_sin_buscadores_activos_es_corto() {
+        let _guard = DATA_LOCK.lock().unwrap();
+        write_fictional_config(None);
+        open_impl(HWND::default(), Some(96), true);
+        PROVIDERS.with_borrow_mut(|v| { for p in v.iter_mut() { p.enabled = false; } });
+        let u = ui().unwrap();
+        save(u);
+        assert_eq!(window_text(u.note), "Activa al menos un buscador.");
+        unsafe { let _ = DestroyWindow(u.hwnd); };
     }
 
     #[test]

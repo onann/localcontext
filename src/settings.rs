@@ -21,6 +21,12 @@ struct Ui {
     model: HWND,
     hotkey: HWND,
     vision: HWND,
+    web_search: HWND,
+    tavily_key: HWND,
+    firecrawl_url: HWND,
+    firecrawl_key: HWND,
+    camofox_url: HWND,
+    camofox_key: HWND,
     note: HWND,
 }
 
@@ -45,7 +51,7 @@ pub fn open(owner: HWND) {
         let dpi = system_dpi();
         let s = |v| scale(v, dpi);
         let style = WS_CAPTION | WS_SYSMENU;
-        let mut r = RECT { left: 0, top: 0, right: s(440), bottom: s(372) };
+        let mut r = RECT { left: 0, top: 0, right: s(440), bottom: s(706) };
         let _ = AdjustWindowRect(&mut r, style, false);
         let (w, h) = (r.right - r.left, r.bottom - r.top);
         let (x, y) = ((GetSystemMetrics(SM_CXSCREEN) - w) / 2, (GetSystemMetrics(SM_CYSCREEN) - h) / 2);
@@ -74,10 +80,37 @@ pub fn open(owner: HWND) {
         let hot = child(w!("EDIT"), &cfg.hotkey, tab | auto, edge, 0, 16, 202, 408, 25);
         let vision = child(w!("BUTTON"), "Enviar la imagen si el modelo la admite (si no, usar OCR)", tab | BS_AUTOCHECKBOX as u32, 0, 0, 16, 240, 408, 22);
         send(vision, BM_SETCHECK, cfg.use_vision as usize, 0);
-        let note = child(w!("STATIC"), "", 0, 0, 0, 16, 272, 408, 50);
-        child(w!("BUTTON"), "Guardar", tab | BS_DEFPUSHBUTTON as u32, 0, IDOK.0 as usize, 234, 330, 90, 28);
-        child(w!("BUTTON"), "Cancelar", tab, 0, IDCANCEL.0 as usize, 334, 330, 90, 28);
-        UI.set(Some(Ui { hwnd, owner, endpoint, key, model, hotkey: hot, vision, note }));
+        let web_search = child(w!("BUTTON"), "Búsqueda web (buscar_web: Tavily, Firecrawl o Camofox)", tab | BS_AUTOCHECKBOX as u32, 0, 0, 16, 276, 408, 22);
+        send(web_search, BM_SETCHECK, cfg.web_search as usize, 0);
+        child(w!("STATIC"), "Clave de Tavily (se guarda cifrada; vacía si no se usa)", 0, 0, 0, 16, 306, 408, 18);
+        let tavily_key = child(w!("EDIT"), &cfg.tavily_key(), tab | auto | ES_PASSWORD as u32, edge, 0, 16, 326, 408, 25);
+        child(w!("STATIC"), "URL base de Firecrawl (por defecto, la nube oficial)", 0, 0, 0, 16, 364, 408, 18);
+        let firecrawl_url = child(w!("EDIT"), &cfg.firecrawl_url, tab | auto, edge, 0, 16, 384, 408, 25);
+        child(w!("STATIC"), "Clave de Firecrawl (se guarda cifrada; vacía si no se usa)", 0, 0, 0, 16, 422, 408, 18);
+        let firecrawl_key = child(w!("EDIT"), &cfg.firecrawl_key(), tab | auto | ES_PASSWORD as u32, edge, 0, 16, 442, 408, 25);
+        child(w!("STATIC"), "URL base de Camofox (servidor local; vacía si no se usa)", 0, 0, 0, 16, 480, 408, 18);
+        let camofox_url = child(w!("EDIT"), &cfg.camofox_url, tab | auto, edge, 0, 16, 500, 408, 25);
+        child(w!("STATIC"), "Clave de Camofox (se guarda cifrada; vacía si no se usa)", 0, 0, 0, 16, 538, 408, 18);
+        let camofox_key = child(w!("EDIT"), &cfg.camofox_key(), tab | auto | ES_PASSWORD as u32, edge, 0, 16, 558, 408, 25);
+        let note = child(w!("STATIC"), "", 0, 0, 0, 16, 596, 408, 50);
+        child(w!("BUTTON"), "Guardar", tab | BS_DEFPUSHBUTTON as u32, 0, IDOK.0 as usize, 234, 656, 90, 28);
+        child(w!("BUTTON"), "Cancelar", tab, 0, IDCANCEL.0 as usize, 334, 656, 90, 28);
+        UI.set(Some(Ui {
+            hwnd,
+            owner,
+            endpoint,
+            key,
+            model,
+            hotkey: hot,
+            vision,
+            web_search,
+            tavily_key,
+            firecrawl_url,
+            firecrawl_key,
+            camofox_url,
+            camofox_key,
+            note,
+        }));
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
         reload(false);
@@ -90,8 +123,20 @@ fn read(u: &Ui) -> Result<Config, &'static str> {
     c.model = window_text(u.model).trim().into();
     c.hotkey = window_text(u.hotkey).trim().into();
     c.use_vision = send(u.vision, BM_GETCHECK, 0, 0) == 1;
+    c.web_search = send(u.web_search, BM_GETCHECK, 0, 0) == 1;
+    c.firecrawl_url = window_text(u.firecrawl_url).trim().into();
+    c.camofox_url = window_text(u.camofox_url).trim().into();
     if !c.set_api_key(window_text(u.key).trim()) {
         return Err("Windows no ha podido cifrar la API key; no se ha guardado nada.");
+    }
+    if !c.set_tavily_key(window_text(u.tavily_key).trim())
+        || !c.set_firecrawl_key(window_text(u.firecrawl_key).trim())
+        || !c.set_camofox_key(window_text(u.camofox_key).trim())
+    {
+        return Err("Windows no ha podido cifrar una clave de búsqueda; no se ha guardado nada.");
+    }
+    if c.web_search && !c.any_search_provider() {
+        return Err("La búsqueda web está activada pero no hay ningún proveedor configurado: pon una clave de Tavily, una clave o URL propia de Firecrawl, o una URL de Camofox.");
     }
     Ok(c)
 }

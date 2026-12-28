@@ -15,8 +15,9 @@ Rust y Win32 nativo (crate `windows` 0.58).
 - `src/history.rs`: conversaciones guardadas y retención de 7 días.
 - `src/hotkey.rs`: interpretación de atajos como `Ctrl+Shift+Space`.
 - `src/image.rs`: captura, reescalado y guardado de imágenes PNG.
-- `src/llm.rs`: cliente OpenAI sobre WinHTTP con streaming.
+- `src/llm.rs`: cliente OpenAI sobre WinHTTP con streaming y tool calling (`buscar_web`, máx. 3 rondas).
 - `src/markdown.rs`: conversión de Markdown a RTF para RichEdit.
+- `src/search.rs`: búsqueda web con fallback Tavily → Firecrawl → Camofox (solo sale la consulta, máx. 300 caracteres).
 - `src/ocr.rs`: OCR local de Windows para modelos sin visión.
 - `src/overlay.rs`: congela la pantalla para elegir un rectángulo.
 - `src/settings.rs`: ventana de ajustes (endpoint, modelo, clave, hotkey).

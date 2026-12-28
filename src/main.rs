@@ -9,6 +9,7 @@ mod llm;
 mod markdown;
 mod ocr;
 mod overlay;
+mod search;
 mod settings;
 mod util;
 

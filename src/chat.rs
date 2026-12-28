@@ -371,7 +371,7 @@ fn on_event(gen: usize, e: Event) {
         return;
     }
     match e {
-        Event::Status(s) => set_status(s),
+        Event::Status(s) => set_status(&s),
         Event::Ocr(t) => {
             with(|c| c.conv.ocr = Some(t));
         }

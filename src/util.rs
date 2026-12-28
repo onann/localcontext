@@ -92,9 +92,20 @@ pub fn trim_working_set() {
 }
 
 pub fn icon(size: i32) -> HICON {
-    unsafe {
+    // Una sola carga: LoadImageW crea objetos GDI y Windows no los libera
+    // al destruir la ventana que lleva el icono.
+    thread_local! {
+        static CACHED: std::cell::Cell<HICON> = const { std::cell::Cell::new(HICON(std::ptr::null_mut())) };
+    }
+    let cached = CACHED.with(|c| c.get());
+    if !cached.0.is_null() {
+        return cached;
+    }
+    let h = unsafe {
         LoadImageW(instance(), PCWSTR(1 as *const u16), IMAGE_ICON, size, size, LR_DEFAULTCOLOR)
             .map(|h| HICON(h.0))
             .unwrap_or_default()
-    }
+    };
+    CACHED.with(|c| c.set(h));
+    h
 }

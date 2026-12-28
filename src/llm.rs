@@ -385,17 +385,19 @@ fn last_user_text(conv: &Conversation) -> &str {
 
 #[cfg(test)]
 fn build_messages(cfg: &Config, conv: &Conversation, image: Option<&str>) -> Vec<Value> {
-    build_messages_for(cfg, conv, image, harness::classify(last_user_text(conv)), &harness::today_local())
+    build_messages_for(cfg, conv, image, harness::classify(last_user_text(conv)), &harness::today_local(), search_active(cfg))
 }
 
 /// Sin tocar cfg.system_prompt: las instrucciones de modo y de negrita
-/// solo se añaden a la copia enviada. `search_available` es
-/// `web_search` y al menos un proveedor utilizable.
-fn build_messages_for(cfg: &Config, conv: &Conversation, image: Option<&str>, mode: harness::Mode, today: &str) -> Vec<Value> {
+/// solo se añaden a la copia enviada. `search_available` es si el turno
+/// puede buscar: con búsqueda inyectada (evaluación) es `true` aunque
+/// `search_active(cfg)` sea falso, para que la instrucción no diga lo
+/// contrario de las herramientas que se envían.
+fn build_messages_for(cfg: &Config, conv: &Conversation, image: Option<&str>, mode: harness::Mode, today: &str, search_available: bool) -> Vec<Value> {
     let system = format!(
         "{}\n\n{BOLD_INSTRUCTION}\n\n{}",
         cfg.system_prompt,
-        harness::instruction(mode, search_active(cfg), today)
+        harness::instruction(mode, search_available, today)
     );
     let mut msgs = vec![json!({"role": "system", "content": system})];
     for (i, m) in conv.messages.iter().enumerate() {
@@ -610,7 +612,10 @@ pub(crate) fn answer_mode_search<'a>(
         let url = vision.then(|| {
             format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(shot.png()))
         });
-        let mut messages = build_messages_for(cfg, &conv, url.as_deref(), mode, &today);
+        // Con búsqueda inyectada (evaluación) la instrucción debe ofrecer
+        // buscar aunque `search_active(cfg)` sea falso.
+        let search_available = search.is_some() || search_active(cfg);
+        let mut messages = build_messages_for(cfg, &conv, url.as_deref(), mode, &today, search_available);
         let mut tools_disabled = false;
         let mut round = 0usize;
         // Si la ronda anterior emitió texto y luego buscó, el siguiente texto
@@ -629,8 +634,6 @@ pub(crate) fn answer_mode_search<'a>(
                 return;
             }
             // La última ronda va sin tools para forzar una respuesta final.
-            // Con búsqueda inyectada (evaluación) no hace falta proveedor.
-            let search_available = search.is_some() || search_active(cfg);
             let with_tools = spec.tools && search_available && !tools_disabled && round + 1 < spec.max_rounds;
             let body = chat_body(cfg, &messages, with_tools).to_string();
             let (mut sse, mut err, mut stream_err, mut got, mut round_text, mut calls) =

@@ -105,7 +105,7 @@ pub fn instruction(mode: Mode, search_available: bool, today: &str) -> String {
             label(mode)
         ),
         Mode::Contrastado if search_available => format!(
-            "Modo: {}. Hasta 3 búsquedas con buscar_web. Para los hechos usa al menos 2 fuentes independientes de dominios distintos y, si las fuentes se contradicen, dilo brevemente. Si el usuario pide «más corto» o «tradúcelo», contesta sin buscar. Cita solo con [n], el número de la página en los resultados; nunca escribas URLs. Si no has buscado y el dato puede haber cambiado, termina con [?]. Hoy es {today}.",
+            "Modo: {}. Para hechos, precios, noticias, versiones y cualquier dato que pueda haber cambiado: busca primero con buscar_web (hasta 3 búsquedas) antes de responder; no respondas desde la memoria. Si la pregunta pide explicar o arreglar algo que ya aparece en la captura (error, código o texto), no busques. Usa al menos 2 fuentes independientes de dominios distintos y, si se contradicen, dilo brevemente. Si el usuario pide «más corto» o «tradúcelo», contesta sin buscar. Cita solo con [n], el número de la página en los resultados; nunca escribas URLs. Si no has buscado y el dato puede haber cambiado, termina con [?]. Hoy es {today}.",
             label(mode)
         ),
         Mode::Contrastado => format!(
@@ -151,7 +151,7 @@ mod tests {
         let fast = instruction(Mode::Fast, true, "2026-12-29");
         assert!(fast.contains("2 o 3 frases") && fast.contains("Máximo 1 búsqueda") && fast.contains("2026-12-29"), "{fast}");
         let checked = instruction(Mode::Contrastado, true, "2026-12-29");
-        assert!(checked.contains("Hasta 3 búsquedas") && checked.contains("dominios distintos") && checked.contains("contradicen"), "{checked}");
+        assert!(checked.contains("hasta 3 búsquedas") && checked.contains("busca primero") && checked.contains("dominios distintos") && checked.contains("contradicen"), "{checked}");
         assert!(checked.contains("«más corto»") && checked.contains("sin buscar"), "{checked}");
         assert!(fast.contains("[n]") && fast.contains("nunca escribas URLs") && fast.contains("[?]"), "{fast}");
         assert!(checked.contains("termina con [?]"), "{checked}");

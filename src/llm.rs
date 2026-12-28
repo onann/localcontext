@@ -522,11 +522,30 @@ fn write_turn_trace(
 /// Responde al último mensaje de `conv`. Se ejecuta en un hilo propio.
 pub fn answer_mode(
     cfg: &Config,
+    conv: Conversation,
+    shot: &Shot,
+    cancel: &AtomicBool,
+    emit: &dyn Fn(Event),
+    forced: Option<harness::Mode>,
+) {
+    answer_mode_search(cfg, conv, shot, cancel, emit, forced, None)
+}
+
+/// Búsqueda inyectable: devuelve resultados y el nombre del proveedor.
+pub(crate) type SearchFn<'a> =
+    dyn Fn(&str) -> Result<(Vec<search::SearchResult>, &'static str), String> + 'a;
+
+/// Como `answer_mode`, pero con búsqueda inyectada: si `search` es `Some`,
+/// esa función responde a `buscar_web` y no se toca la red. Solo lo usa
+/// la evaluación (`evals/casos.json`) con resultados simulados.
+pub(crate) fn answer_mode_search<'a>(
+    cfg: &Config,
     mut conv: Conversation,
     shot: &Shot,
     cancel: &AtomicBool,
     emit: &dyn Fn(Event),
     forced: Option<harness::Mode>,
+    search: Option<&'a SearchFn<'a>>,
 ) {
     // El modo se decide una vez, a partir del último mensaje del usuario
     // (o el forzado por el botón «Traducir»); la fecha también es la de
@@ -610,7 +629,9 @@ pub fn answer_mode(
                 return;
             }
             // La última ronda va sin tools para forzar una respuesta final.
-            let with_tools = spec.tools && search_active(cfg) && !tools_disabled && round + 1 < spec.max_rounds;
+            // Con búsqueda inyectada (evaluación) no hace falta proveedor.
+            let search_available = search.is_some() || search_active(cfg);
+            let with_tools = spec.tools && search_available && !tools_disabled && round + 1 < spec.max_rounds;
             let body = chat_body(cfg, &messages, with_tools).to_string();
             let (mut sse, mut err, mut stream_err, mut got, mut round_text, mut calls) =
                 (Sse::default(), Vec::new(), None, false, String::new(), BTreeMap::new());
@@ -682,7 +703,11 @@ pub fn answer_mode(
                             Some(q) if !q.trim().is_empty() => {
                                 emit(Event::Status(format!("Buscando en la web: {}…", q.trim())));
                                 let started = Instant::now();
-                                match search::search_traced(cfg, &q) {
+                                let outcome = match search {
+                                    Some(f) => f(&q),
+                                    None => search::search_traced(cfg, &q),
+                                };
+                                match outcome {
                                     Ok((r, provider)) => {
                                         trace_attempts.push(crate::trace::Attempt {
                                             query: q.trim().to_string(),

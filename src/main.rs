@@ -2,6 +2,8 @@
 
 mod chat;
 mod config;
+#[cfg(test)]
+mod eval;
 mod harness;
 mod history;
 mod hotkey;

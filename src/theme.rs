@@ -59,18 +59,6 @@ pub unsafe fn round_rect_bordered(dc: HDC, r: &RECT, fill: COLORREF, border: COL
     let _ = DeleteObject(p);
 }
 
-/// Solo el borde redondeado de 1 px (sin relleno): para controles que ya
-/// han pintado su fondo, como el desplegable. `radius` es el radio.
-pub unsafe fn round_rect_outline(dc: HDC, r: &RECT, color: COLORREF, radius: i32) {
-    let p = CreatePen(PS_SOLID, 1, color);
-    let ob = SelectObject(dc, p);
-    let old_brush = SelectObject(dc, GetStockObject(NULL_BRUSH));
-    let _ = RoundRect(dc, r.left, r.top, r.right, r.bottom, radius * 2, radius * 2);
-    SelectObject(dc, old_brush);
-    SelectObject(dc, ob);
-    let _ = DeleteObject(p);
-}
-
 pub unsafe fn fill_rect_color(dc: HDC, r: &RECT, color: COLORREF) {
     let b = CreateSolidBrush(color);
     let _ = FillRect(dc, r, b);

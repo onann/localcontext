@@ -384,7 +384,9 @@ fn open_impl(owner: HWND, force_dpi: Option<u32>, offscreen: bool) {
         CHECK_GEN.set(CHECK_GEN.get().wrapping_add(1));
         let dpi = force_dpi.unwrap_or_else(system_dpi);
         let s = |v| scale(v, dpi);
-        let style = WS_CAPTION | WS_SYSMENU;
+        // WS_CLIPCHILDREN: el padre pinta barra y marcos sin dibujar
+        // encima de los hijos (evita fotogramas a medio pintar).
+        let style = WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
         let mut r = RECT { left: 0, top: 0, right: s(720), bottom: s(540) };
         let _ = AdjustWindowRect(&mut r, style, false);
         let (w, h) = (r.right - r.left, r.bottom - r.top);
@@ -475,25 +477,34 @@ fn open_impl(owner: HWND, force_dpi: Option<u32>, offscreen: bool) {
             (measured * 96 / dpi as i32 + 48).max(132)
         };
         let combo_w = 500 - 12 - reload_w_logical;
-        let model = child(w!("COMBOBOX"), "", tab | WS_VSCROLL.0 | (CBS_DROPDOWN | CBS_AUTOHSCROLL) as u32, 0, 0, 200, 230, combo_w, 32);
+        // Como los demás campos: el padre dibuja el marco de 32 px y el
+        // COMBOBOX va dentro, con altura de la fuente (texto centrado) y
+        // recortado con SetWindowRgn para ocultar su borde nativo.
+        let combo_h = edit_h + 6;
+        let combo_y = 230 + (32 - combo_h) / 2;
+        let model = child(w!("COMBOBOX"), "", tab | WS_VSCROLL.0 | (CBS_DROPDOWN | CBS_AUTOHSCROLL) as u32, 0, 0, 200, combo_y, combo_w, combo_h);
         m.push(model);
+        FRAMES.with_borrow_mut(|v| v.push((model, RECT { left: s(200), top: s(230), right: s(200 + combo_w), bottom: s(230 + 32) })));
         if SetWindowTheme(model, w!("DarkMode_CFD"), None).is_err() {
             let _ = SetWindowTheme(model, w!("DarkMode_Explorer"), None);
         }
-        // Índice -1: altura de la parte de edición y de todos los ítems.
-        // La ventana total es la de ítem más 6 px de borde (constante,
-        // no escalados): s(32) - 6 de ítem dan los 32 px de los demás.
-        let _ = send(model, CB_SETITEMHEIGHT, (-1i32) as usize, (s(32) - 6) as isize);
-        // Borde como el de los demás campos (BORDER, radio 6; ACCENT con
-        // foco), dibujado por la subclase tras el pintado por defecto.
-        let _ = SetWindowSubclass(model, Some(combo_proc), 1, 0);
+        // Índice -1: la parte de edición y los ítems miden tmHeight.
+        let _ = send(model, CB_SETITEMHEIGHT, (-1i32) as usize, s(edit_h) as isize);
+        let _ = SetWindowPos(model, None, s(200), s(combo_y), s(combo_w), s(combo_h), SWP_NOZORDER | SWP_NOACTIVATE);
+        // Recorta 2 px a cada lado: queda el marco del padre y el
+        // texto centrado. La región pasa a ser del sistema: no se
+        // libera tras la llamada.
+        let rgn = CreateRectRgn(2, 2, s(combo_w) - 2, s(combo_h) - 2);
+        if !rgn.0.is_null() {
+            let _ = SetWindowRgn(model, rgn, true);
+        }
         set_text(model, &cfg.model);
         let reload_b = child(w!("BUTTON"), "Actualizar lista", tab | BS_OWNERDRAW as u32, 0, ID_RELOAD, 200 + combo_w + 12, 230, reload_w_logical, 32);
         m.push(reload_b);
         // Tarjeta de visión (500×84) con «Comprobar» dentro, a la derecha.
         // La tarjeta y el botón son hermanos solapados: WS_CLIPSIBLINGS
-        // evita que uno pinte sobre el otro; el botón se crea después y
-        // queda encima en el orden Z sin tocar el orden de tabulación.
+        // evita que uno pinte sobre el otro; la tarjeta se manda al fondo
+        // tras crear el botón (ver abajo) para que quede encima.
         let t = wide("");
         let card = CreateWindowExW(WINDOW_EX_STYLE(0), CARD_CLASS, PCWSTR(t.as_ptr()), WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS, s(200), s(286), s(500), s(84), hwnd, None, instance(), None).unwrap_or_default();
         m.push(card);
@@ -503,6 +514,9 @@ fn open_impl(owner: HWND, force_dpi: Option<u32>, offscreen: bool) {
         let to_logical = |v: i32| v * 96 / dpi as i32;
         let check = child(w!("BUTTON"), "Comprobar", tab | BS_OWNERDRAW as u32 | WS_CLIPSIBLINGS.0, 0, ID_CHECK, to_logical(card_lay.check.left), to_logical(card_lay.check.top), to_logical(card_lay.check.right - card_lay.check.left), to_logical(card_lay.check.bottom - card_lay.check.top));
         m.push(check);
+        // Un hijo creado después queda DEBAJO en el orden Z: la tarjeta va
+        // al fondo para que «Comprobar» quede encima (sin tocar el tab).
+        let _ = SetWindowPos(card, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         // Sección Captura.
         let c = &mut secs[SECTION_CAPTURA];
         section_title(c, "Captura", 16);
@@ -534,7 +548,7 @@ fn open_impl(owner: HWND, force_dpi: Option<u32>, offscreen: bool) {
             b.push(h);
             h
         };
-        label(b, "Camofox", 298, 500);
+        label(b, "Camofox", 292, 500);
         let camofox_url = field(b, &cfg.camofox_url, tab | ES_AUTOHSCROLL as u32, 0, 200, 314, 240);
         let camofox_key = {
             let h = child(w!("EDIT"), &cfg.camofox_key(), tab | ES_AUTOHSCROLL as u32 | ES_PASSWORD as u32, 0, 0, 452 + 10, 314 + edit_y_off, 248 - 20, edit_h);
@@ -573,15 +587,22 @@ extern "system" fn button_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, u_id: 
     unsafe {
         match msg {
             WM_MOUSEMOVE => {
-                let mut tm = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE | TME_HOVER, hwndTrack: h, ..Default::default() };
+                let mut tm = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, ..Default::default() };
                 let _ = TrackMouseEvent(&mut tm);
-                HOVER.with_borrow_mut(|m| m.insert(h.0 as isize, true));
-                let _ = InvalidateRect(h, None, true);
+                // Solo repintar al entrar en el botón, no en cada movimiento.
+                let was = HOVER.with_borrow(|m| m.get(&(h.0 as isize)).copied().unwrap_or(false));
+                if !was {
+                    HOVER.with_borrow_mut(|m| m.insert(h.0 as isize, true));
+                    let _ = InvalidateRect(h, None, true);
+                }
                 DefSubclassProc(h, msg, wp, lp)
             }
             WM_MOUSELEAVE => {
-                HOVER.with_borrow_mut(|m| m.insert(h.0 as isize, false));
-                let _ = InvalidateRect(h, None, true);
+                let was = HOVER.with_borrow(|m| m.get(&(h.0 as isize)).copied().unwrap_or(false));
+                if was {
+                    HOVER.with_borrow_mut(|m| m.insert(h.0 as isize, false));
+                    let _ = InvalidateRect(h, None, true);
+                }
                 DefSubclassProc(h, msg, wp, lp)
             }
             WM_NCDESTROY => {
@@ -590,30 +611,6 @@ extern "system" fn button_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, u_id: 
             }
             _ => DefSubclassProc(h, msg, wp, lp),
         }
-    }
-}
-
-/// Borde del desplegable igual que el de los demás campos: tras el
-/// pintado por defecto se dibuja el contorno redondeado (radio 6) con
-/// `BORDER`, o con `ACCENT` si tiene el foco.
-extern "system" fn combo_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, u_id: usize, _: usize) -> LRESULT {
-    unsafe {
-        if msg == WM_PAINT {
-            let r = DefSubclassProc(h, msg, wp, lp);
-            let mut rc = RECT::default();
-            let _ = GetClientRect(h, &mut rc);
-            let dpi = if let Some(u) = ui() { u.dpi } else { GetDpiForWindow(h) };
-            let color = if GetFocus().0 == h.0 { theme::ACCENT } else { theme::BORDER };
-            let dc = GetDC(h);
-            theme::round_rect_outline(dc, &rc, color, scale(6, dpi));
-            let _ = ReleaseDC(h, dc);
-            return r;
-        }
-        if msg == WM_NCDESTROY {
-            let _ = RemoveWindowSubclass(h, Some(combo_proc), u_id);
-            return DefSubclassProc(h, msg, wp, lp);
-        }
-        DefSubclassProc(h, msg, wp, lp)
     }
 }
 
@@ -804,6 +801,10 @@ fn draw_button(d: &DRAWITEMSTRUCT) {
         } else {
             (theme::PANEL, theme::BORDER)
         };
+        // Relleno previo con el fondo que hay detrás: sin él, las esquinas
+        // fuera del redondeo quedan con marcas oscuras.
+        let behind = if (ID_NAV_MODELO..=ID_NAV_BUSQUEDA).contains(&id) { theme::PANEL } else { theme::BG };
+        theme::fill_rect_color(d.hDC, &d.rcItem, behind);
         theme::round_rect_bordered(d.hDC, &d.rcItem, back, border, s(6));
         if (ID_NAV_MODELO..=ID_NAV_BUSQUEDA).contains(&id) && CURRENT.get() == id - ID_NAV_MODELO {
             let bar = RECT { left: d.rcItem.left, top: d.rcItem.top, right: d.rcItem.left + s(3), bottom: d.rcItem.bottom };
@@ -1039,7 +1040,6 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     for h in [u.nav[0], u.nav[1], u.nav[2], u.reload_b, u.check, u.vision_on, u.web_on, u.save_b, u.cancel_b] {
                         let _ = RemoveWindowSubclass(h, Some(button_proc), 1);
                     }
-                    let _ = RemoveWindowSubclass(u.model, Some(combo_proc), 1);
                     for f in [u.font, u.small, u.bold, u.title_font, u.origin_font, u.section_font] {
                         let _ = DeleteObject(f);
                     }
@@ -1111,6 +1111,32 @@ mod tests {
         }
     }
 
+    /// Cada control visible con contenido debe tener algún píxel distinto
+    /// del fondo: detecta capturas a medio pintar sin mirar la imagen.
+    fn assert_children_painted(hwnd: HWND, bits: &[u8], w: i32) {
+        // BG (0x201c1b) en orden BGR de la captura.
+        let bg = [0x20u8, 0x1c, 0x1b];
+        for (h, _class, r) in visible_children(hwnd) {
+            if window_text(h).is_empty() {
+                continue;
+            }
+            let mut painted = false;
+            for y in r.top.max(0)..r.bottom.min(1 << 30) {
+                for x in r.left.max(0)..r.right.min(1 << 30) {
+                    let i = ((y * w + x) * 4) as usize;
+                    if i + 3 <= bits.len() && bits[i..i + 3] != bg {
+                        painted = true;
+                        break;
+                    }
+                }
+                if painted {
+                    break;
+                }
+            }
+            assert!(painted, "el control {h:?} {r:?} salió todo fondo (sin pintar)");
+        }
+    }
+
     fn capture_png(hwnd: HWND, path: &std::path::Path) {
         unsafe {
             let mut r = RECT::default();
@@ -1140,10 +1166,13 @@ mod tests {
                     RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
                 );
                 drain_queue();
+                // PW_CLIENTONLY solo: PW_RENDERFULLCONTENT depende de la
+                // composición y la ventana está fuera de pantalla; el
+                // pintado síncrono de PW_CLIENTONLY basta.
                 let ok = windows::Win32::Storage::Xps::PrintWindow(
                     hwnd,
                     dc,
-                    windows::Win32::Storage::Xps::PRINT_WINDOW_FLAGS(windows::Win32::Storage::Xps::PW_CLIENTONLY.0 | 2), // + PW_RENDERFULLCONTENT
+                    windows::Win32::Storage::Xps::PW_CLIENTONLY,
                 );
                 assert!(ok.as_bool(), "PrintWindow de Ajustes");
                 bits = std::slice::from_raw_parts(bits_ptr as *const u8, (w * h * 4) as usize).to_vec();
@@ -1152,6 +1181,7 @@ mod tests {
                 }
                 previous = Some(bits.clone());
             }
+            assert_children_painted(hwnd, &bits, w);
             SelectObject(dc, old);
             let _ = DeleteObject(bmp);
             let _ = DeleteDC(dc);
@@ -1283,7 +1313,10 @@ mod tests {
             );
             assert_eq!(check_r.right - check_r.left, s(104), "dpi {dpi}: Comprobar de 104");
             assert_eq!(check_r.bottom - check_r.top, s(32), "dpi {dpi}: Comprobar de 32");
+            // El punto central de Comprobar debe resolver al botón, no a la tarjeta.
+            let center = POINT { x: (check_r.left + check_r.right) / 2, y: (check_r.top + check_r.bottom) / 2 };
             unsafe {
+                assert_eq!(WindowFromPoint(center), u.check, "dpi {dpi}: el centro de Comprobar cae en otro control");
                 let _ = DestroyWindow(u.hwnd);
             }
         }
@@ -1341,7 +1374,17 @@ mod tests {
                         unsafe {
                             assert!(GetWindowRect(u.model, &mut mr).is_ok());
                         }
-                        assert_eq!(mr.bottom - mr.top, s(32), "dpi {dpi}: el desplegable mide 32");
+                        // Altura de la fuente + 6 de borde, dentro del marco de 32.
+                        let expected = {
+                            let dc = unsafe { CreateCompatibleDC(None) };
+                            let old = unsafe { SelectObject(dc, u.font) };
+                            let mut tm = TEXTMETRICW::default();
+                            let _ = unsafe { GetTextMetricsW(dc, &mut tm) };
+                            unsafe { SelectObject(dc, old); let _ = DeleteDC(dc); };
+                            (tm.tmHeight * 96 / dpi as i32).max(1) + 6
+                        };
+                        assert_eq!(mr.bottom - mr.top, s(expected), "dpi {dpi}: el desplegable mide la fuente + 6");
+                        assert!(mr.bottom - mr.top < s(32), "dpi {dpi}: el desplegable no llena el marco");
                     }
                     SECTION_CAPTURA => {
                         assert!(unsafe { IsWindowVisible(u.hotkey).as_bool() });
@@ -1379,6 +1422,26 @@ mod tests {
                         }
                     }
                 }
+                // Los marcos (los dibuja el padre) tampoco se solapan con
+                // ningún hijo visible salvo su propio control.
+                FRAMES.with_borrow(|frames| {
+                    for (fh, frame) in frames {
+                        if !unsafe { IsWindowVisible(*fh).as_bool() } {
+                            continue;
+                        }
+                        assert!(
+                            frame.left >= client.left && frame.top >= client.top && frame.right <= client.right && frame.bottom <= client.bottom,
+                            "dpi {dpi} sección {idx}: el marco {frame:?} sale del área cliente"
+                        );
+                        for (h, _c, r) in &kids {
+                            if h == fh {
+                                continue;
+                            }
+                            let overlap = frame.left < r.right && r.left < frame.right && frame.top < r.bottom && r.top < frame.bottom;
+                            assert!(!overlap, "dpi {dpi} sección {idx}: el marco de {fh:?} {frame:?} tapa a {h:?} {r:?}");
+                        }
+                    }
+                });
                 // Todo texto STATIC cabe en el ancho de su control.
                 let dc = unsafe { CreateCompatibleDC(None) };
                 for (h, class, r) in &kids {

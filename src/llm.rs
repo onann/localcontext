@@ -172,19 +172,37 @@ pub struct ModelInfo {
     /// Visión declarada por el servidor (`architecture.input_modalities`);
     /// `None` si el servidor no lo dice.
     pub vision: Option<bool>,
+    /// Alias declarados (`meta.llamaswap.aliases`): comparten la visión del `id`.
+    pub aliases: Vec<String>,
+}
+
+fn entry_vision(m: &Value) -> Option<bool> {
+    let mods = m["architecture"]["input_modalities"].as_array()?;
+    Some(mods.iter().any(|x| x == "image"))
+}
+
+fn model_aliases(m: &Value) -> Vec<String> {
+    m["meta"]["llamaswap"]["aliases"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|a| Some(a.as_str()?.to_string()))
+        .collect()
 }
 
 pub fn list_models_with_vision(cfg: &Config) -> Result<Vec<ModelInfo>, String> {
     let v = models_json(cfg)?;
-    let ids: Vec<String> = v["data"]
+    Ok(v["data"]
         .as_array()
         .into_iter()
         .flatten()
-        .filter_map(|m| Some(m["id"].as_str()?.to_string()))
-        .collect();
-    Ok(ids
-        .into_iter()
-        .map(|id| ModelInfo { vision: declared_vision(&v, &id), id })
+        .filter_map(|m| {
+            Some(ModelInfo {
+                id: m["id"].as_str()?.to_string(),
+                vision: entry_vision(m),
+                aliases: model_aliases(m),
+            })
+        })
         .collect())
 }
 
@@ -192,10 +210,24 @@ pub fn list_models_with_vision(cfg: &Config) -> Result<Vec<ModelInfo>, String> {
 fn declared_vision(models: &Value, model: &str) -> Option<bool> {
     let m = models["data"].as_array()?.iter().find(|m| {
         m["id"] == model
-            || m["meta"]["llamaswap"]["aliases"].as_array().is_some_and(|a| a.iter().any(|x| x == model))
+            || model_aliases(m).iter().any(|a| a == model)
     })?;
-    let mods = m["architecture"]["input_modalities"].as_array()?;
-    Some(mods.iter().any(|x| x == "image"))
+    entry_vision(m)
+}
+
+/// Actualiza la caché de visión con lo declarado al recargar la lista, para
+/// que un cambio en el servidor se note sin reiniciar. No pisa los modelos
+/// con resultado comprobado (`vision_checked`): lo comprobado manda.
+pub(crate) fn cache_declared_vision(endpoint: &str, checked: &HashMap<String, bool>, list: &[ModelInfo]) {
+    for m in list {
+        let Some(vision) = m.vision else { continue };
+        for name in std::iter::once(&m.id).chain(&m.aliases) {
+            let key = format!("{endpoint}|{name}");
+            if !checked.contains_key(&key) {
+                vision_set(&key, vision);
+            }
+        }
+    }
 }
 
 fn http_error(status: u16, body: &[u8]) -> String {
@@ -241,7 +273,8 @@ pub fn probe_vision(cfg: &Config) -> VisionCheck {
     let body = json!({
         "model": cfg.model,
         "stream": false,
-        "max_tokens": 24,
+        "max_tokens": 512,
+        "chat_template_kwargs": {"enable_thinking": false},
         "messages": [{"role": "user", "content": [
             {"type": "image_url", "image_url": {"url": url}},
             {"type": "text", "text": "¿Qué dos colores ves en esta imagen, de izquierda a derecha? Responde solo los dos colores."}
@@ -263,12 +296,18 @@ pub fn probe_vision(cfg: &Config) -> VisionCheck {
             VisionCheck::Error(http_error(status, &data))
         };
     }
-    let text = match serde_json::from_slice::<Value>(&data) {
-        Ok(v) => v["choices"][0]["message"]["content"]
-            .as_str()
-            .map(str::to_string)
-            .unwrap_or_default(),
-        Err(_) => String::new(),
+    let text = match serde_json::from_slice::<Value>(&data).ok().and_then(|v| {
+        v["choices"][0]["message"]["content"].as_str().map(str::to_string)
+    }) {
+        Some(text) if !text.trim().is_empty() => text,
+        // Sin texto no hay forma de saber si el modelo vio la imagen: un
+        // modelo que razona puede agotar `max_tokens` pensando. No es un
+        // «no»; se deja el estado como estaba.
+        _ => {
+            return VisionCheck::Error(
+                "Respuesta vacía o no reconocida; no se ha podido confirmar la visión.".into(),
+            );
+        }
     };
     if answer_is_red_then_blue(&text) {
         VisionCheck::Yes
@@ -859,6 +898,35 @@ mod tests {
     }
 
     #[test]
+    fn probe_vision_sends_enable_thinking_false() {
+        let fake = fake_server(vec![(200, probe_reply("rojo y azul"))]);
+        assert_eq!(probe_vision(&probe_cfg(&fake.base)), VisionCheck::Yes);
+        let req = fake.requests.lock().unwrap()[0].clone();
+        assert!(req.contains(r#""chat_template_kwargs""#), "{req}");
+        assert!(req.contains(r#""enable_thinking":false"#), "{req}");
+        assert!(req.contains(r#""max_tokens":512"#), "{req}");
+    }
+
+    #[test]
+    fn probe_vision_empty_or_invalid_json_is_error_not_no() {
+        for body in [
+            probe_reply(""),
+            probe_reply("   "),
+            r#"{"choices":[{"message":{}}]}"#.into(),
+            r#"{"choices":[]}"#.into(),
+            "esto no es json".into(),
+        ] {
+            let fake = fake_server(vec![(200, body)]);
+            match probe_vision(&probe_cfg(&fake.base)) {
+                VisionCheck::Error(e) => {
+                    assert!(e.to_lowercase().contains("respuesta vacía o no reconocida"), "{e}");
+                }
+                other => panic!("se esperaba Error, no {other:?}"),
+            }
+        }
+    }
+
+    #[test]
     fn probe_vision_image_rejection_is_no_but_auth_is_not() {
         let fake = fake_server(vec![(400, r#"{"error":{"message":"image input is not supported"}}"#.into())]);
         assert_eq!(probe_vision(&probe_cfg(&fake.base)), VisionCheck::No);
@@ -869,14 +937,43 @@ mod tests {
     #[test]
     fn declared_vision_from_models_list() {
         let fake = fake_server(vec![(200, r#"{"data":[
-            {"id":"with","architecture":{"input_modalities":["text","image"]}},
+            {"id":"with","architecture":{"input_modalities":["text","image"]},"meta":{"llamaswap":{"aliases":["glimmer"]}}},
             {"id":"without","architecture":{"input_modalities":["text"]}},
             {"id":"unknown"}]}"#.into())]);
         let cfg = probe_cfg(&format!("{}/v1", fake.base));
         let list = list_models_with_vision(&cfg).unwrap();
         assert_eq!(list[0].vision, Some(true));
+        assert_eq!(list[0].aliases, vec!["glimmer".to_string()]);
         assert_eq!(list[1].vision, Some(false));
         assert_eq!(list[2].vision, None);
+        // Un alias escrito a mano declara la misma visión que su id.
+        let v: Value = serde_json::from_str(r#"{"data":[
+            {"id":"with","architecture":{"input_modalities":["text","image"]},"meta":{"llamaswap":{"aliases":["glimmer"]}}}]}"#).unwrap();
+        assert_eq!(declared_vision(&v, "glimmer"), Some(true));
+        assert_eq!(declared_vision(&v, "with"), Some(true));
+    }
+
+    #[test]
+    fn cache_declared_vision_updates_without_overwriting_checked() {
+        let endpoint = "http://cache-test/v1";
+        let mut checked = HashMap::new();
+        checked.insert(format!("{endpoint}|checked"), true);
+        // Lo comprobado ya está en la caché: la recarga no debe pisarlo.
+        vision_set(&format!("{endpoint}|checked"), true);
+        let list = vec![
+            ModelInfo { id: "m".into(), vision: Some(true), aliases: vec!["alias".into()] },
+            ModelInfo { id: "checked".into(), vision: Some(false), aliases: vec![] },
+            ModelInfo { id: "unknown".into(), vision: None, aliases: vec![] },
+        ];
+        cache_declared_vision(endpoint, &checked, &list);
+        assert_eq!(vision_known(&format!("{endpoint}|m")), Some(true));
+        assert_eq!(vision_known(&format!("{endpoint}|alias")), Some(true));
+        assert_eq!(vision_known(&format!("{endpoint}|checked")), Some(true));
+        assert_eq!(vision_known(&format!("{endpoint}|unknown")), None);
+        // Si el servidor cambia lo declarado, la siguiente recarga lo refleja.
+        let changed = vec![ModelInfo { id: "m".into(), vision: Some(false), aliases: vec![] }];
+        cache_declared_vision(endpoint, &checked, &changed);
+        assert_eq!(vision_known(&format!("{endpoint}|m")), Some(false));
     }
 
     #[test]

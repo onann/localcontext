@@ -188,12 +188,25 @@ fn reload(announce: bool) {
     });
 }
 
-fn vision_key(u: &Ui) -> String {
-    format!("{}|{}", window_text(u.endpoint).trim(), window_text(u.model).trim())
+/// Texto de la entrada seleccionada en el combobox. En `CBN_SELCHANGE` el
+/// texto del control todavía es el modelo anterior, así que hay que pedir
+/// la entrada por su índice con `CB_GETCURSEL`.
+fn selected_model_text(h: HWND) -> String {
+    let idx = send(h, CB_GETCURSEL, 0, 0);
+    if idx < 0 {
+        return window_text(h);
+    }
+    let len = send(h, CB_GETLBTEXTLEN, idx as usize, 0);
+    if len < 0 {
+        return window_text(h);
+    }
+    let mut buf = vec![0u16; len as usize + 1];
+    send(h, CB_GETLBTEXT, idx as usize, buf.as_mut_ptr() as isize);
+    String::from_utf16_lossy(&buf[..len as usize])
 }
 
-fn vision_status_text(u: &Ui) -> String {
-    let key = vision_key(u);
+fn vision_status_text(u: &Ui, model: &str) -> String {
+    let key = format!("{}|{}", window_text(u.endpoint).trim(), model.trim());
     if let Some(checked) = Config::load().vision_checked.get(&key) {
         return if *checked {
             "Visión: sí, se enviará la imagen (comprobado)".into()
@@ -213,7 +226,15 @@ fn vision_status_text(u: &Ui) -> String {
 
 fn update_vision_status() {
     if let Some(u) = ui() {
-        set_text(u.vision_status, &vision_status_text(&u));
+        let model = window_text(u.model);
+        set_text(u.vision_status, &vision_status_text(&u, &model));
+    }
+}
+
+fn update_vision_status_selected() {
+    if let Some(u) = ui() {
+        let model = selected_model_text(u.model);
+        set_text(u.vision_status, &vision_status_text(&u, &model));
     }
 }
 
@@ -265,9 +286,15 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                         let endpoint = window_text(u.endpoint).trim().to_string();
                         DECLARED.with_borrow_mut(|d| {
                             for m in &list {
-                                d.insert(format!("{endpoint}|{}", m.id), m.vision);
+                                // También los alias: comparten la visión del id.
+                                for name in std::iter::once(&m.id).chain(&m.aliases) {
+                                    d.insert(format!("{endpoint}|{name}"), m.vision);
+                                }
                             }
                         });
+                        // Que un cambio en el servidor se note sin reiniciar:
+                        // lo declarado se cachea, salvo lo ya comprobado.
+                        llm::cache_declared_vision(&endpoint, &Config::load().vision_checked, &list);
                         set_text(u.note, &format!("Conectado: {} modelos disponibles.", list.len()));
                         update_vision_status();
                     }
@@ -320,10 +347,14 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                         }
                         _ => {}
                     }
-                } else if (notify == CBN_SELCHANGE || notify == CBN_EDITCHANGE) && lp.0 == u.model.0 as isize {
-                    // Cambio de modelo: se usa lo guardado al cargar la lista.
-                    update_vision_status();
-                } else if notify == EN_CHANGE && lp.0 == u.endpoint.0 as isize {
+                } else if notify == CBN_SELCHANGE && lp.0 == u.model.0 as isize {
+                    // Cambio de modelo: se usa lo guardado al cargar la lista,
+                    // leyendo la entrada nueva por su índice (el texto del
+                    // control aún es el anterior).
+                    update_vision_status_selected();
+                } else if (notify == CBN_EDITCHANGE && lp.0 == u.model.0 as isize)
+                    || (notify == EN_CHANGE && lp.0 == u.endpoint.0 as isize)
+                {
                     update_vision_status();
                 }
                 return LRESULT(0);

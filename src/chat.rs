@@ -39,8 +39,6 @@ const ID_SEL: usize = 13;
 const ID_MENU_SEARCH: usize = 100;
 const ID_MENU_COPY: usize = 101;
 const ID_MENU_ASK: usize = 102;
-/// `EN_SCROLL` (1790) no está en el crate `windows` 0.58.
-const EN_SCROLL: u32 = 1790;
 const TIMER_FLUSH: usize = 1;
 const TIMER_HIDE: usize = 2;
 const TIMER_TRIM: usize = 3;
@@ -423,7 +421,7 @@ fn make_thumb() {
 
 // ---------- Vista ----------
 
-fn text_end(view: HWND) -> i32 {
+fn text_end_raw(view: HWND) -> i32 {
     let mut cr = CHARRANGE::default();
     let all = CHARRANGE { cpMin: -1, cpMax: -1 };
     send(view, EM_EXSETSEL, 0, &all as *const _ as isize);
@@ -431,9 +429,23 @@ fn text_end(view: HWND) -> i32 {
     cr.cpMax
 }
 
+/// Sin `EN_SELCHANGE` mientras se mueve la selección por programa:
+/// si no, el botón parpadearía en cada repintado.
+fn text_end(view: HWND) -> i32 {
+    let mask = send(view, EM_GETEVENTMASK, 0, 0);
+    send(view, EM_SETEVENTMASK, 0, 0);
+    let end = text_end_raw(view);
+    send(view, EM_SETEVENTMASK, 0, mask);
+    end
+}
+
 /// Sustituye lo que hay desde `start` por `body` (RTF), sin mover al usuario si ha subido a leer.
+/// La máscara de eventos se suspende durante la sustitución y el botón
+/// de selección se actualiza una sola vez, al final, según la selección real.
 fn replace_from(view: HWND, start: i32, body: &str, force_end: bool) {
     unsafe {
+        let mask = send(view, EM_GETEVENTMASK, 0, 0);
+        send(view, EM_SETEVENTMASK, 0, 0);
         let mut si = SCROLLINFO { cbSize: size_of::<SCROLLINFO>() as u32, fMask: SIF_ALL, ..Default::default() };
         let has = GetScrollInfo(view, SB_VERT, &mut si).is_ok();
         let bottom = force_end || !has || si.nPos + si.nPage as i32 >= si.nMax - 60;
@@ -449,7 +461,7 @@ fn replace_from(view: HWND, start: i32, body: &str, force_end: bool) {
         send(view, EM_SETTEXTEX, &st as *const _ as usize, rtf.as_ptr() as isize);
 
         if sel.cpMax > start || sel.cpMin == sel.cpMax {
-            text_end(view);
+            text_end_raw(view);
         } else {
             send(view, EM_EXSETSEL, 0, &sel as *const _ as isize);
         }
@@ -459,8 +471,10 @@ fn replace_from(view: HWND, start: i32, body: &str, force_end: bool) {
             send(view, EM_SETSCROLLPOS, 0, &pos as *const _ as isize);
         }
         send(view, WM_SETREDRAW, 1, 0);
+        send(view, EM_SETEVENTMASK, 0, mask);
         let _ = InvalidateRect(view, None, true);
     }
+    update_selection_button();
 }
 
 fn append(view: HWND, body: &str, force_end: bool) {
@@ -672,6 +686,18 @@ extern "system" fn input_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _: usiz
     }
 }
 
+/// Punto de pantalla de `WM_CONTEXTMENU`: `None` si `lParam` es -1
+/// (teclado), para usar la posición de la selección en su lugar.
+fn context_menu_point(lp: isize) -> Option<POINT> {
+    if lp == -1 {
+        return None;
+    }
+    Some(POINT {
+        x: (lp as u32 & 0xffff) as i16 as i32,
+        y: ((lp >> 16) as u32 & 0xffff) as i16 as i32,
+    })
+}
+
 extern "system" fn view_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _: usize, _: usize) -> LRESULT {
     unsafe {
         match msg {
@@ -679,24 +705,33 @@ extern "system" fn view_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _: usize
                 show(false);
                 return LRESULT(0);
             }
-            WM_KEYDOWN if wp.0 as u16 == VK_APPS.0
-                || (wp.0 as u16 == VK_F10.0 && GetKeyState(VK_SHIFT.0 as i32) < 0)
+            // Copiar sin el U+200B ni la parte oculta: Ctrl+C, Ctrl+Insert
+            // y WM_COPY (también desde el menú contextual) se interceptan.
+            WM_KEYDOWN if (wp.0 as u16 == VK_C.0 || wp.0 as u16 == VK_INSERT.0)
+                && GetKeyState(VK_CONTROL.0 as i32) < 0
             => {
-                let mut range = CHARRANGE::default();
-                let _ = send(h, EM_EXGETSEL, 0, &mut range as *mut _ as isize);
-                let mut pt = POINT::default();
-                let _ = send(h, EM_POSFROMCHAR, range.cpMax as usize, &mut pt as *mut _ as isize);
-                let _ = ClientToScreen(h, &mut pt);
-                show_view_menu(h, pt);
+                copy_visible_selection(h);
+                return LRESULT(0);
+            }
+            WM_COPY => {
+                copy_visible_selection(h);
                 return LRESULT(0);
             }
             WM_CONTEXTMENU => {
-                let mut pt = POINT {
-                    x: (lp.0 as u32 & 0xffff) as i16 as i32,
-                    y: ((lp.0 >> 16) as u32 & 0xffff) as i16 as i32,
-                };
-                let _ = ClientToScreen(h, &mut pt);
-                show_view_menu(h, pt);
+                // `WM_CONTEXTMENU` ya trae coordenadas de pantalla; solo
+                // si `lParam` es -1 (teclado) se usa la posición de la
+                // selección. Mayús+F10 llega como `WM_SYSKEYDOWN`: no se
+                // maneja a mano para no abrir el menú dos veces.
+                if let Some(pt) = context_menu_point(lp.0) {
+                    show_view_menu(h, pt);
+                } else {
+                    let mut range = CHARRANGE::default();
+                    let _ = send(h, EM_EXGETSEL, 0, &mut range as *mut _ as isize);
+                    let mut pt = POINT::default();
+                    let _ = send(h, EM_POSFROMCHAR, range.cpMax as usize, &mut pt as *mut _ as isize);
+                    let _ = ClientToScreen(h, &mut pt);
+                    show_view_menu(h, pt);
+                }
                 return LRESULT(0);
             }
             WM_VSCROLL | WM_MOUSEWHEEL => {
@@ -796,15 +831,25 @@ extern "system" fn stream_out_callback(_cookie: usize, pbbuff: *mut u8, cb: i32,
 
 /// Destino del campo `HYPERLINK` de la selección, con `EM_STREAMOUT`:
 /// el texto visible no basta, porque el destino va en el grupo oculto.
+/// El destino ya va codificado en porcentaje en el campo: se devuelve
+/// tal cual, sin descodificarlo (descodificarlo rompería `?q=Visual%20Studio`
+/// o convertiría `C#` en un fragmento). La selección previa se restaura
+/// y `EN_SELCHANGE` se suprime mientras se cambia la selección.
 fn field_destination(view: HWND, range: CHARRANGE) -> Option<String> {
+    let mut prev_sel = CHARRANGE::default();
+    let _ = send(view, EM_EXGETSEL, 0, &mut prev_sel as *mut _ as isize);
+    let mask = send(view, EM_GETEVENTMASK, 0, 0);
+    send(view, EM_SETEVENTMASK, 0, 0);
     STREAM_OUT.with(|v| v.borrow_mut().clear());
     let mut es = EDITSTREAM { dwCookie: 0, dwError: 0, pfnCallback: Some(stream_out_callback) };
     let _ = send(view, EM_EXSETSEL, 0, &range as *const _ as isize);
     let _ = send(view, EM_STREAMOUT, SF_RTF as usize | SFF_SELECTION as usize, &mut es as *mut _ as isize);
+    let _ = send(view, EM_EXSETSEL, 0, &prev_sel as *const _ as isize);
+    send(view, EM_SETEVENTMASK, 0, mask);
     let rtf = STREAM_OUT.with(|v| String::from_utf8_lossy(&v.borrow()).into_owned());
     let start = rtf.find("HYPERLINK \"")? + "HYPERLINK \"".len();
     let end = rtf[start..].find('"')? + start;
-    let dest = links::percent_decode(&rtf[start..end]);
+    let dest = rtf[start..end].to_string();
     (!dest.is_empty()).then_some(dest)
 }
 
@@ -820,13 +865,32 @@ fn text_range(view: HWND, range: CHARRANGE) -> String {
     String::from_utf16_lossy(&buf[..end])
 }
 
+/// Solo el texto visible de la selección: `EM_GETTEXTEX` con
+/// `GT_SELECTION | GT_NOHIDDENTEXT` no devuelve la parte oculta de los
+/// campos (`HYPERLINK "…"`) ni el U+200B de los enlaces.
 fn selection_text(view: HWND) -> Option<(CHARRANGE, String)> {
     let mut range = CHARRANGE::default();
     send(view, EM_EXGETSEL, 0, &mut range as *mut _ as isize);
     if range.cpMax <= range.cpMin {
         return None;
     }
-    let text = text_range(view, range);
+    let n = ((range.cpMax - range.cpMin) + 1).max(2) as usize;
+    let mut buf = vec![0u16; n];
+    let gte = GETTEXTEX {
+        // `cb` es el tamaño del búfer en bytes y 1200 (UTF-16) devuelve
+        // los caracteres en UTF-16LE, no en el codepage ANSI por defecto.
+        cb: (buf.len() * 2) as u32,
+        flags: GETTEXTEX_FLAGS(GT_SELECTION.0 | GT_NOHIDDENTEXT.0),
+        codepage: 1200,
+        lpDefaultChar: windows::core::PCSTR::null(),
+        lpUsedDefChar: std::ptr::null_mut(),
+    };
+    send(view, EM_GETTEXTEX, &gte as *const _ as usize, buf.as_mut_ptr() as isize);
+    let end = buf.iter().position(|&u| u == 0).unwrap_or(buf.len());
+    let text: String = String::from_utf16_lossy(&buf[..end])
+        .chars()
+        .filter(|&c| c != '\u{200b}')
+        .collect();
     (!text.trim().is_empty()).then_some((range, text))
 }
 
@@ -841,6 +905,19 @@ fn hide_selection_button() {
     });
 }
 
+/// Rectángulo del botón flotante junto al ancla de la selección: centrado
+/// sobre ella, encima si cabe y si no debajo, sin salirse de la vista.
+fn selection_button_rect(anchor: POINT, view: RECT, bw: i32, bh: i32, gap: i32) -> RECT {
+    let left = (anchor.x - bw / 2).clamp(view.left, (view.right - bw).max(view.left));
+    let above = anchor.y - gap - bh;
+    let top = if above >= view.top {
+        above
+    } else {
+        (anchor.y + gap).min((view.bottom - bh).max(view.top))
+    };
+    RECT { left, top, right: left + bw, bottom: top + bh }
+}
+
 unsafe fn place_selection_button(hwnd: HWND, view: HWND, btn: HWND, range: CHARRANGE) {
     let dpi = GetDpiForWindow(hwnd);
     let (bw, bh) = (scale(200, dpi), scale(28, dpi));
@@ -848,17 +925,50 @@ unsafe fn place_selection_button(hwnd: HWND, view: HWND, btn: HWND, range: CHARR
     let cp = if range.cpMax > range.cpMin { range.cpMax - 1 } else { range.cpMin };
     let _ = send(view, EM_POSFROMCHAR, cp as usize, &mut pt as *mut _ as isize);
     let v = areas(hwnd).view;
-    let mut x = v.left + pt.x + bw + scale(6, dpi);
-    if x + bw > v.right {
-        x = v.left + pt.x - bw - scale(6, dpi);
+    let r = selection_button_rect(pt, v, bw, bh, scale(6, dpi));
+    let _ = SetWindowPos(btn, None, r.left, r.top, bw, bh, SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+}
+
+/// Texto que va al portapapeles: visible, sin el U+200B que se añade a
+/// los campos cuyo resultado es la propia URL.
+fn clipboard_text(text: &str) -> String {
+    text.chars().filter(|&c| c != '\u{200b}').collect()
+}
+
+/// Pone el texto visible (sin U+200B) en el portapapeles como
+/// `CF_UNICODETEXT` (13: la feature `Win32_System_Ole` no está cargada).
+fn copy_visible_selection(view: HWND) {
+    let Some((_, text)) = selection_text(view) else { return };
+    let clean = clipboard_text(&text);
+    let wide_text = crate::util::wide(&clean);
+    unsafe {
+        use windows::Win32::System::DataExchange::*;
+        use windows::Win32::System::Memory::*;
+        if OpenClipboard(HWND::default()).is_err() {
+            return;
+        }
+        let _ = EmptyClipboard();
+        if let Ok(handle) = GlobalAlloc(GMEM_MOVEABLE, (wide_text.len() * 2).max(2)) {
+            let ptr = GlobalLock(handle).cast::<u16>();
+            if !ptr.is_null() {
+                std::ptr::copy_nonoverlapping(wide_text.as_ptr(), ptr, wide_text.len());
+                let _ = GlobalUnlock(handle);
+                let _ = SetClipboardData(13, HANDLE(handle.0));
+            }
+        }
+        let _ = CloseClipboard();
     }
-    let x = x.clamp(v.left, (v.right - bw).max(v.left));
-    let mut y = v.top + pt.y - bh - 2;
-    if y < v.top {
-        y = v.top + pt.y + scale(16, dpi);
+}
+
+/// Contenido de la caja tras citar una selección: el EDIT clásico
+/// necesita `\r\n`, no `\n` solo.
+fn quote_text(text: &str, draft: &str) -> String {
+    let quoted = text.lines().map(|l| format!("> {l}")).collect::<Vec<_>>().join("\r\n");
+    if draft.trim().is_empty() {
+        quoted
+    } else {
+        format!("{draft}\r\n\r\n{quoted}")
     }
-    let y = y.clamp(v.top, (v.bottom - bh).max(v.top));
-    let _ = SetWindowPos(btn, None, x, y, bw, bh, SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
 }
 
 /// Muestra u oculta el botón según la selección actual, sin enviar
@@ -899,17 +1009,7 @@ fn on_selection_button_click() {
 
 fn ask_about(text: &str) {
     let Some(input) = with(|c| c.input) else { return };
-    let quoted = text
-        .lines()
-        .map(|l| format!("> {l}"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let draft = window_text(input);
-    let new = if draft.trim().is_empty() {
-        quoted
-    } else {
-        format!("{draft}\n\n{quoted}")
-    };
+    let new = quote_text(text, &window_text(input));
     set_text(input, &new);
     unsafe {
         let end = new.encode_utf16().count();
@@ -937,7 +1037,7 @@ fn show_view_menu(view: HWND, screen_pt: POINT) {
     if menu.0.is_null() {
         return;
     }
-    let f = |enabled: bool| MENU_ITEM_FLAGS(if enabled { MF_STRING.0 } else { MF_DISABLED.0 | MF_STRING.0 });
+    let f = |enabled: bool| MENU_ITEM_FLAGS(if enabled { MF_STRING.0 } else { MF_GRAYED.0 | MF_STRING.0 });
     append_menu(
         menu,
         f(has),
@@ -962,6 +1062,13 @@ fn show_view_menu(view: HWND, screen_pt: POINT) {
 
 unsafe fn open_link(view: HWND, l: &ENLINK) {
     if l.msg != WM_LBUTTONUP {
+        return;
+    }
+    // Arrastrando para seleccionar y soltando sobre un enlace: hay
+    // selección no vacía, no se abre nada.
+    let mut sel = CHARRANGE::default();
+    let _ = send(view, EM_EXGETSEL, 0, &mut sel as *mut _ as isize);
+    if sel.cpMax > sel.cpMin {
         return;
     }
     let range = l.chrg;
@@ -1060,12 +1167,17 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     open_link(h.hwndFrom, &*(lp.0 as *const ENLINK));
                 } else if h.code == EN_SELCHANGE {
                     update_selection_button();
-                } else if h.code == EN_SCROLL {
-                    hide_selection_button();
                 }
             }
             WM_COMMAND => {
                 let (id, code) = (wp.0 & 0xffff, (wp.0 >> 16) as u32);
+                // Los desplazamientos llegan por `WM_COMMAND` con el
+                // identificador de la vista: `EN_HSCROLL` / `EN_VSCROLL`
+                // (no hay un `EN_SCROLL` por `WM_NOTIFY`).
+                if HWND(lp.0 as *mut _) == with(|c| c.view).unwrap_or_default() && matches!(code, EN_HSCROLL | EN_VSCROLL) {
+                    hide_selection_button();
+                    return LRESULT(0);
+                }
                 match id {
                     ID_SEND if code == BN_CLICKED => {
                         if with(|c| c.cancel.is_some()) == Some(true) {
@@ -1119,6 +1231,60 @@ mod tests {
     }
 
     #[test]
+    fn selection_button_rect_stays_above_or_below_and_inside_view() {
+        // Centro de la vista (96 y 144 ppp): encima, pegado a la selección.
+        for dpi in [96u32, 144] {
+            let (bw, bh) = (scale(200, dpi), scale(28, dpi));
+            let r = selection_button_rect(POINT { x: 200, y: 200 }, rect(0, 0, 400, 300), bw, bh, scale(6, dpi));
+            assert_eq!(r.bottom, 200 - scale(6, dpi), "dpi {dpi}");
+            assert_eq!(r.left, 200 - bw / 2, "dpi {dpi}");
+            assert!(r.left >= 0 && r.right <= 400, "dpi {dpi}: {r:?}");
+        }
+        // Borde superior: debajo de la selección.
+        let r = selection_button_rect(POINT { x: 200, y: 10 }, rect(0, 0, 400, 300), 200, 28, 6);
+        assert!(r.top >= 10, "{r:?}");
+        // Borde izquierdo y derecho: el rectángulo no sale de la vista.
+        let r = selection_button_rect(POINT { x: 2, y: 200 }, rect(0, 0, 400, 300), 200, 28, 6);
+        assert_eq!(r.left, 0, "{r:?}");
+        let r = selection_button_rect(POINT { x: 398, y: 200 }, rect(0, 0, 400, 300), 200, 28, 6);
+        assert_eq!(r.right, 400, "{r:?}");
+        // Borde inferior: encima, dentro de la vista.
+        let r = selection_button_rect(POINT { x: 200, y: 298 }, rect(0, 0, 400, 300), 200, 28, 6);
+        assert!(r.bottom <= 300 && r.top >= 0, "{r:?}");
+    }
+
+    #[test]
+    fn quote_text_uses_crlf_for_the_classic_edit() {
+        assert_eq!(quote_text("uno\ndos", ""), "> uno\r\n> dos");
+        assert_eq!(quote_text("uno", "hola"), "hola\r\n\r\n> uno");
+    }
+
+    #[test]
+    fn context_menu_point_uses_screen_coords_or_keyboard() {
+        assert_eq!(context_menu_point(-1), None);
+        assert_eq!(context_menu_point(0x00020010), Some(POINT { x: 16, y: 2 }));
+    }
+
+    #[test]
+    fn field_destination_restores_previous_selection() {
+        let hidden = hidden_view();
+        let view = hidden.view;
+        replace_from(view, 0, &message_rtf(&Message { role: "assistant".into(), text: "**coche**".into(), auto: false }, "https://b.es/?q={q}", true), true);
+        let range = storage_range(view, "coche");
+        let _ = send(view, EM_EXSETSEL, 0, &CHARRANGE { cpMin: 0, cpMax: 2 } as *const _ as isize);
+        assert_eq!(field_destination(view, range).as_deref(), Some("https://b.es/?q=coche"));
+        let mut sel = CHARRANGE::default();
+        let _ = send(view, EM_EXGETSEL, 0, &mut sel as *mut _ as isize);
+        assert_eq!((sel.cpMin, sel.cpMax), (0, 2), "field_destination no debe mover la selección");
+    }
+
+    #[test]
+    fn clipboard_text_drops_zero_width_space() {
+        assert_eq!(clipboard_text("https://ejemplo.es/x\u{200b}"), "https://ejemplo.es/x");
+        assert_eq!(clipboard_text("a\u{200b}b"), "ab");
+    }
+
+    #[test]
     fn side_x_fits_right_and_left() {
         let work = rect(0, 0, 1920, 1040);
         assert_eq!(side_x(rect(100, 100, 200, 200), work, 480, 12), 212);
@@ -1139,27 +1305,22 @@ mod tests {
         assert_eq!(side_x(rect(-1800, -1000, -1700, -900), work, 1920, 12), -1920);
     }
 
-    /// RichEdit oculto (sin mostrar ni dar el foco) con el RTF real de una
-    /// respuesta: el texto visible no lleva el destino, `field_destination`
-    /// lo recupera, copiar no incluye la URL oculta y `replace_from` no
-    /// mueve una selección previa al inicio de la respuesta en curso.
-    #[test]
-    fn hidden_richedit_keeps_hyperlink_destinations_and_selection() {
-        use windows::Win32::System::{DataExchange::*, Memory::*};
-        // CF_TEXT (1) sin la feature Win32_System_Ole.
-        struct Hidden {
-            parent: HWND,
-            view: HWND,
-        }
-        impl Drop for Hidden {
-            fn drop(&mut self) {
-                unsafe {
-                    let _ = DestroyWindow(self.view);
-                    let _ = DestroyWindow(self.parent);
-                }
+    struct Hidden {
+        parent: HWND,
+        view: HWND,
+    }
+    impl Drop for Hidden {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = DestroyWindow(self.view);
+                let _ = DestroyWindow(self.parent);
             }
         }
-        let hidden = unsafe {
+    }
+
+    /// RichEdit oculto (sin mostrar ni dar el foco), listo para `replace_from`.
+    fn hidden_view() -> Hidden {
+        unsafe {
             let _ = LoadLibraryW(w!("msftedit.dll"));
             let parent = CreateWindowExW(
                 WINDOW_EX_STYLE(0), w!("STATIC"), w!(""), WS_POPUP, 0, 0, 10, 10,
@@ -1174,7 +1335,83 @@ mod tests {
             .expect("RichEdit oculto");
             send(view, EM_AUTOURLDETECT, 0, 0);
             Hidden { parent, view }
-        };
+        }
+    }
+
+    /// Texto del almacén (incluye la parte oculta de los campos).
+    fn storage_text(view: HWND) -> String {
+        let end = text_end(view);
+        text_range(view, CHARRANGE { cpMin: 0, cpMax: end })
+    }
+
+    fn storage_range(view: HWND, needle: &str) -> CHARRANGE {
+        let s = storage_text(view);
+        let at = s.find(needle).unwrap_or_else(|| panic!("{needle:?} no está en {s:?}"));
+        CHARRANGE {
+            cpMin: s[..at].encode_utf16().count() as i32,
+            cpMax: s[..at + needle.len()].encode_utf16().count() as i32,
+        }
+    }
+
+    /// El destino leído del campo debe ser idéntico al calculado (con la
+    /// codificación en porcentaje intacta) y seguro para abrir.
+    #[test]
+    fn field_destination_preserves_encoded_search_destinations() {
+        let hidden = hidden_view();
+        let view = hidden.view;
+        let template = "https://b.es/?q={q}";
+        for term in ["Visual Studio", "C#", "AT&T", "C++", "100 %", "café"] {
+            let body = message_rtf(
+                &Message { role: "assistant".into(), text: format!("**{term}**"), auto: false },
+                template, true,
+            );
+            replace_from(view, 0, &body, true);
+            let expected = links::search_destination(template, term);
+            let got = field_destination(view, storage_range(view, term));
+            assert_eq!(got.as_deref(), Some(expected.as_str()), "término {term:?}");
+            assert!(got.as_deref().is_some_and(links::is_safe_http_url), "destino inseguro para {term:?}: {got:?}");
+        }
+        // URL suelta con %20 ya codificado: destino idéntico, sin recodificar.
+        let body = message_rtf(
+            &Message { role: "assistant".into(), text: "Mira https://ejemplo.es/a%20b".into(), auto: false },
+            template, true,
+        );
+        replace_from(view, 0, &body, true);
+        assert_eq!(
+            field_destination(view, storage_range(view, "https://ejemplo.es/a%20b")).as_deref(),
+            Some("https://ejemplo.es/a%20b")
+        );
+    }
+
+    /// La selección devuelta es solo el texto visible, sin la parte oculta
+    /// de los campos ni el U+200B de los enlaces con resultado igual al destino.
+    #[test]
+    fn selection_text_returns_only_visible_text() {
+        let hidden = hidden_view();
+        let view = hidden.view;
+        let body = message_rtf(
+            &Message {
+                role: "assistant".into(),
+                text: "El **coche** y `Rust`, https://ejemplo.es/x".into(),
+                auto: false,
+            },
+            "https://b.es/?q={q}",
+            true,
+        );
+        replace_from(view, 0, &body, true);
+        // Desde «El» (tras la etiqueta «Companion\r») hasta el final.
+        let _ = send(view, EM_EXSETSEL, 0, &CHARRANGE { cpMin: 10, cpMax: -1 } as *const _ as isize);
+        let (_range, text) = selection_text(view).expect("hay selección");
+        assert_eq!(text.trim_end_matches('\r'), "El coche y Rust, https://ejemplo.es/x");
+    }
+
+    /// RichEdit oculto (sin mostrar ni dar el foco) con el RTF real de una
+    /// respuesta: el texto visible no lleva el destino, `field_destination`
+    /// lo recupera, copiar no incluye la URL oculta y `replace_from` no
+    /// mueve una selección previa al inicio de la respuesta en curso.
+    #[test]
+    fn hidden_richedit_keeps_hyperlink_destinations_and_selection() {
+        let hidden = hidden_view();
         let view = hidden.view;
         let template = "https://b.es/?q={q}";
         let body = message_rtf(
@@ -1205,21 +1442,12 @@ mod tests {
         let (min, max) = utf16(&visible, "https://ejemplo.es/x");
         assert_eq!(field_destination(view, CHARRANGE { cpMin: min, cpMax: max }).as_deref(), Some("https://ejemplo.es/x"));
 
-        // Copiar la palabra enlazada solo copia el texto visible.
+        // Copiar la palabra enlazada solo copia el texto visible: se
+        // prueba el texto que se copiaría, sin tocar el portapapeles real.
         let (min, max) = utf16(&visible, "coche");
         let _ = send(view, EM_EXSETSEL, 0, &CHARRANGE { cpMin: min, cpMax: max } as *const _ as isize);
-        let _ = send(view, WM_COPY, 0, 0);
-        let clip = unsafe {
-            OpenClipboard(HWND::default()).expect("abrir portapapeles");
-            let handle = HGLOBAL(GetClipboardData(1).expect("CF_TEXT").0);
-            let ptr = GlobalLock(handle).cast::<u8>();
-            let len = (0..1024).position(|i| *ptr.add(i) == 0).unwrap_or(0);
-            let text = String::from_utf8_lossy(std::slice::from_raw_parts(ptr, len)).into_owned();
-            let _ = GlobalUnlock(handle);
-            let _ = CloseClipboard();
-            text
-        };
-        assert_eq!(clip, "coche", "copiar no debe incluir la URL oculta");
+        let (_range, text) = selection_text(view).expect("hay selección");
+        assert_eq!(clipboard_text(&text), "coche", "copiar no debe incluir la URL oculta");
 
         // Streaming: la selección anterior al inicio de la respuesta queda
         // donde estaba al repintar la parcial.

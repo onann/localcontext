@@ -552,6 +552,22 @@ mod tests {
         }
     }
 
+    /// Medición de un repintado completo de 5120x1440. Solo con `-- --ignored`.
+    #[test]
+    #[ignore = "medición larga de 5120x1440"]
+    fn bench_full_5120x1440_repaint() {
+        let (w, h) = (5120i32, 1440i32);
+        let mut bright = vec![0u8; (w * h * 4) as usize];
+        for i in 0..(w * h) {
+            bright[(i * 4) as usize..(i * 4 + 3) as usize].copy_from_slice(&[(i % 251) as u8, ((i / 251) % 251) as u8, ((i / 631) % 251) as u8]);
+            bright[(i * 4 + 3) as usize] = 255;
+        }
+        let mut dst = vec![0u8; bright.len()];
+        let t = std::time::Instant::now();
+        compose_band(&bright, w, &mut dst, 0, 0, w, h, Some(r(100, 100, 900, 700)));
+        println!("5120x1440 compose_band: {:.1} ms", t.elapsed().as_secs_f64() * 1000.0);
+    }
+
     #[test]
     fn incremental_dirty_strips_match_full_repaint() {
         unsafe {

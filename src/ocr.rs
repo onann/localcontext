@@ -34,3 +34,23 @@ pub fn recognize_shot(shot: &Shot) -> Result<String> {
         .map_err(|_| windows::core::Error::new(windows::core::HRESULT::from_win32(87), "El PNG de la captura no se pudo decodificar"))?;
     recognize(&img)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn recognize_shot_decodes_png_after_release() {
+        // Sin la imagen a tamaño completo, el OCR debe seguir funcionando
+        // decodificando el PNG guardado (no un error de decodificación).
+        let mut px = Vec::new();
+        for i in 0..16u32 {
+            px.extend([(i % 5) as u8, (i % 7) as u8, 0, 255]);
+        }
+        let shot = Shot::new(Image { w: 4, h: 4, px: px.clone() });
+        shot.release_img();
+        assert!(shot.with_img(|_| ()).is_none());
+        let back = Image::from_png(shot.png()).unwrap();
+        assert_eq!((back.w, back.h, back.px), (4, 4, px));
+        assert_eq!(recognize_shot(&shot).map_err(|e| e.message()).unwrap(), "");
+    }
+}

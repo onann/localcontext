@@ -16,12 +16,19 @@ Cualquier servidor compatible con OpenAI (`/v1/chat/completions` con streaming),
 
 - Con modelos **con visión** se envía la imagen. En `llama-server` hay que arrancar el modelo con `--mmproj <fichero>`.
 - Con modelos **de solo texto** se envía el texto extraído con el OCR de Windows, en local. Sirve para errores, documentos o código, pero no para identificar objetos.
+- En Ajustes se indica si el modelo tiene visión (lo declarado por el servidor o, con el botón «Comprobar», una prueba real con una imagen de dos colores). Lo comprobado se guarda por endpoint y modelo y manda sobre lo declarado.
+
+## Búsqueda web
+
+Opcional, en Ajustes (sección «Búsqueda web»). Si se activa, el modelo puede llamar a la herramienta `buscar_web` para datos actuales o para verificar hechos, y cita las URLs de los resultados. Proveedores en este orden, probando el siguiente si uno falla: **Tavily**, **Firecrawl** y **Camofox** (servidor local). Se necesita al menos uno configurado.
+
+Privacidad: a internet solo sale el texto de la consulta (máximo 300 caracteres), nunca la imagen ni el OCR completo. Cada clave se envía únicamente a su propio proveedor y se guarda cifrada con DPAPI.
 
 ## Datos
 
 En `%LOCALAPPDATA%\LocalCompanion`:
 
-- `config.json`: ajustes, incluidos `auto_prompt` y `system_prompt`. La API key va cifrada con DPAPI.
+- `config.json`: ajustes, incluidos `auto_prompt` y `system_prompt`. La API key y las claves de búsqueda web van cifradas con DPAPI.
 - `history\`: conversaciones y capturas, sin cifrar. Se borran a los 7 días de la última actividad.
 
 `LOCALCOMPANION_DATA` cambia esa carpeta (útil para pruebas).

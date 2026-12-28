@@ -14,6 +14,7 @@ pub const WM_APP_SHOT: u32 = WM_APP + 3;
 pub const WM_APP_EVENT: u32 = WM_APP + 4;
 pub const WM_APP_CONFIG: u32 = WM_APP + 5;
 pub const WM_APP_MODELS: u32 = WM_APP + 6;
+pub const WM_APP_VISION: u32 = WM_APP + 7;
 
 // COLORREF es 0x00BBGGRR.
 pub const BG: COLORREF = COLORREF(0x201c1b);

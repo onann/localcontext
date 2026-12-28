@@ -618,6 +618,10 @@ pub(crate) fn answer_mode_search<'a>(
         let mut messages = build_messages_for(cfg, &conv, url.as_deref(), mode, &today, search_available);
         let mut tools_disabled = false;
         let mut round = 0usize;
+        // Búsquedas ya hechas en este turno, entre todas las rondas: el
+        // límite del modo se aplica también a varias `tool_calls` de una
+        // misma ronda, que se responden sin tocar la red.
+        let mut searches_done = 0usize;
         // Si la ronda anterior emitió texto y luego buscó, el siguiente texto
         // no debe quedar pegado al anterior.
         let mut separator_pending = false;
@@ -698,7 +702,10 @@ pub(crate) fn answer_mode_search<'a>(
                     }
                     let content = if call.name != "buscar_web" {
                         format!("Herramienta desconocida: {}", call.name)
+                    } else if searches_done >= spec.max_searches {
+                        "Límite de búsquedas alcanzado".to_string()
                     } else {
+                        searches_done += 1;
                         let consulta = serde_json::from_str::<Value>(&call.arguments)
                             .ok()
                             .and_then(|v| v["consulta"].as_str().map(str::to_string));
@@ -920,7 +927,11 @@ mod tests {
     }
 
     fn tool_delta(id: &str, name: &str, args: &str) -> Value {
-        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":id,"type":"function","function":{"name":name,"arguments":args}}]}}]})
+        tool_delta_idx(0, id, name, args)
+    }
+
+    fn tool_delta_idx(index: usize, id: &str, name: &str, args: &str) -> Value {
+        json!({"choices":[{"delta":{"tool_calls":[{"index":index,"id":id,"type":"function","function":{"name":name,"arguments":args}}]}}]})
     }
 
     fn content_delta(text: &str) -> Value {
@@ -1034,6 +1045,27 @@ mod tests {
         let reqs = chat.requests.lock().unwrap().clone();
         assert_eq!(reqs.len(), 2, "{reqs:?}");
         assert!(!reqs[1].contains(r#""tools""#));
+    }
+
+    #[test]
+    fn fast_limit_counts_every_tool_call_in_a_round() {
+        // Rápido: una sola búsqueda en todo el turno. Dos `buscar_web` en
+        // la misma ronda: la segunda recibe el límite sin tocar la red.
+        let chat = fake_server(vec![
+            (200, sse(vec![
+                tool_delta_idx(0, "c1", "buscar_web", r#"{"consulta":"uno"}"#),
+                tool_delta_idx(1, "c2", "buscar_web", r#"{"consulta":"dos"}"#),
+            ])),
+            (200, sse(vec![content_delta("Respuesta final")])),
+        ]);
+        let mut cfg = test_cfg(&format!("{}/v1", chat.base));
+        cfg.firecrawl_url = "http://127.0.0.1:9".into();
+        let events = run_answer_fast(cfg, &chat, None);
+        assert!(events.iter().any(|e| e == "done"), "{events:?}");
+        let reqs = chat.requests.lock().unwrap().clone();
+        assert_eq!(reqs.len(), 2, "{reqs:?}");
+        assert!(reqs[1].contains("Límite de búsquedas alcanzado"), "{reqs:?}");
+        assert!(reqs[1].contains("c2"), "{reqs:?}");
     }
 
     #[test]

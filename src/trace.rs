@@ -3,17 +3,16 @@
 //! Una línea JSON por turno en `harness-traces.jsonl`, dentro de la
 //! carpeta de datos: modo, consultas con proveedor y número de
 //! resultados, tiempos, citas válidas y eliminadas y motivo de parada.
-//! Nunca claves, cabeceras ni imágenes. El fichero se borra solo si
-//! lleva más de 7 días sin escribirse, y con «Borrar historial».
+//! Nunca claves, cabeceras ni imágenes. Las líneas con más de 7 días
+//! (por su `ts`, no por la fecha del fichero) se descartan al escribir
+//! o al purgar, y con «Borrar historial» se borra todo.
 //! Mejor esfuerzo: un fallo al escribir no interrumpe la respuesta.
 
 use crate::history::{now, RETENTION_SECS};
 use serde::Serialize;
 use std::{
-    fs::{self, OpenOptions},
-    io::Write,
-    path::{Path, PathBuf},
-    time::{Duration, UNIX_EPOCH},
+    fs,
+    path::PathBuf,
 };
 
 /// Una búsqueda realizada durante el turno.
@@ -44,8 +43,9 @@ fn trace_path() -> PathBuf {
 }
 
 /// Escribe `record` como una línea JSON si `harness_trace` está activo.
-/// Si el fichero anterior lleva más de 7 días sin tocarse, se descarta
-/// antes de añadir la nueva línea.
+/// Primero descarta las líneas anteriores con más de 7 días según su
+/// `ts`: con uso diario el fichero se toca a diario, así que mirar la
+/// fecha del fichero nunca haría caducar nada.
 pub fn write(cfg: &crate::config::Config, record: &Record<'_>) {
     if !cfg.harness_trace {
         return;
@@ -54,21 +54,24 @@ pub fn write(cfg: &crate::config::Config, record: &Record<'_>) {
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    if is_expired(&path, now()) {
-        let _ = fs::remove_file(&path);
-    }
     let Ok(line) = serde_json::to_string(record) else { return };
-    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path) {
-        let _ = writeln!(f, "{line}");
-    }
+    let content = fs::read_to_string(&path).unwrap_or_default();
+    let mut lines: Vec<String> = fresh_lines(&content, now()).into_iter().map(str::to_string).collect();
+    lines.push(line);
+    let _ = fs::write(&path, lines.iter().map(|l| format!("{l}\n")).collect::<String>());
 }
 
-/// Borra el fichero si su última modificación es anterior a 7 días.
-/// Lo llama `history::purge`, junto con la retención de conversaciones.
+/// Descarta las líneas con más de 7 días según su `ts`; si no queda
+/// ninguna, borra el fichero. Lo llama `history::purge`, junto con la
+/// retención de conversaciones.
 pub fn purge() {
     let path = trace_path();
-    if is_expired(&path, now()) {
+    let Ok(content) = fs::read_to_string(&path) else { return };
+    let fresh = fresh_lines(&content, now());
+    if fresh.is_empty() {
         let _ = fs::remove_file(&path);
+    } else {
+        let _ = fs::write(&path, fresh.iter().map(|l| format!("{l}\n")).collect::<String>());
     }
 }
 
@@ -77,11 +80,21 @@ pub fn clear() {
     let _ = fs::remove_file(trace_path());
 }
 
-fn is_expired(path: &Path, now_secs: u64) -> bool {
-    let Ok(meta) = fs::metadata(path) else { return false };
-    let Ok(modified) = meta.modified() else { return false };
-    let secs = modified.duration_since(UNIX_EPOCH).unwrap_or(Duration::ZERO).as_secs();
-    secs.saturating_add(RETENTION_SECS) < now_secs
+/// Marca de tiempo de una línea JSON, si se puede leer.
+fn line_ts(line: &str) -> Option<u64> {
+    let rest = line.split_once("\"ts\":")?.1;
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    digits.parse().ok()
+}
+
+/// Líneas que no han caducado: las de menos de 7 días según su `ts`,
+/// y las que no traen marca (no se puede saber su edad).
+fn fresh_lines<'a>(content: &'a str, now_secs: u64) -> Vec<&'a str> {
+    content
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .filter(|l| line_ts(l).is_none_or(|ts| ts.saturating_add(RETENTION_SECS) >= now_secs))
+        .collect()
 }
 
 #[cfg(test)]
@@ -96,12 +109,19 @@ mod tests {
     }
 
     #[test]
-    fn expired_only_after_seven_days() {
-        let p = dir("expired").join("harness-traces.jsonl");
-        fs::write(&p, "{}\n").unwrap();
-        assert!(!is_expired(&p, now()));
-        assert!(is_expired(&p, now() + RETENTION_SECS + 60));
-        assert!(!is_expired(&dir("missing").join("x.jsonl"), now()));
+    fn expired_lines_are_filtered_by_ts_not_file_date() {
+        // Aunque el fichero se acabe de escribir, las líneas de más de
+        // 7 días según su `ts` caducan; las recientes y sin marca quedan.
+        let t = 1_700_000_000u64;
+        let content = format!(
+            "{{\"ts\":{}}}\n{{\"ts\":{}}}\n{{\"sin_ts\":true}}\n",
+            t - RETENTION_SECS - 60,
+            t - RETENTION_SECS + 60
+        );
+        let fresh = fresh_lines(&content, t);
+        assert_eq!(fresh.len(), 2, "{fresh:?}");
+        assert!(fresh[0].contains(&format!("\"ts\":{}", t - RETENTION_SECS + 60)), "{fresh:?}");
+        assert_eq!(fresh[1], "{\"sin_ts\":true}");
     }
 
     #[test]

@@ -183,8 +183,12 @@ def set_model(st,name):
     check(f'ajustes: modelo {name} encontrado en la lista',idx>=0,str(idx))
     u.SendMessageW(model,CB_SETCURSEL,idx,0);time.sleep(.05)
     u.PostMessageW(st,WM_COMMAND,CBN_SELCHANGE<<16,model) # WM_COMMAND / CBN_SELCHANGE (settings.rs)
-def vision_line(st):
-    return next((c for c in children(st,'STATIC') if txt(c).startswith('Visión:')),None)
+def vision_card(st):
+    # La tarjeta de visión (clase LocalCompanionVisionCard): su texto es el
+    # título; el origen (comprobado/declarado) solo se dibuja, no es texto.
+    return next((c for c in children(st,'LocalCompanionVisionCard')),None)
+def card_title(st):
+    c=vision_card(st);return txt(c) if c else ''
 def read_cfg():return json.load(open(os.path.join(data,'config.json'),encoding='utf8'))
 convs=lambda:[json.load(open(f,encoding='utf8')) for f in sorted(glob.glob(data+'/history/*.json'))]
 try:
@@ -207,6 +211,8 @@ try:
     mem('con conversación')
     u.PostMessageW(chat(),WM_CLOSE,0,0);wait(lambda:not vis());time.sleep(3.1);mem('oculta tras 3 s')
     u.PostMessageW(main,WM_APP_TRAY,0,0x205);time.sleep(.6)
+    # Menú owner-draw: la cabecera no es seleccionable (id 0), así que la
+    # primera flecha cae en «Seleccionar zona», la segunda en «Historial».
     for key in(VK_DOWN,VK_DOWN,VK_RIGHT,VK_DOWN,VK_RETURN):u.PostMessageW(main,WM_KEYDOWN,key,0);time.sleep(.2)
     check('retomar desde historial',wait(vis) and 'Seat' in view());conf('vis');n=len(reqs);ask('sigue');check('continuar retomada',wait(lambda:len(reqs)>n and idle()) and isinstance(reqs[n]['messages'][1]['content'],list))
     subprocess.run([exe],env={**os.environ,'LOCALCOMPANION_DATA':data},timeout=5);check('segunda instancia captura',wait(ov));u.PostMessageW(ov(),WM_KEYDOWN,VK_ESCAPE,0);check('reaparece el chat al cancelar',wait(vis))
@@ -216,19 +222,22 @@ try:
     model=children(st,'COMBOBOX')[0]
     check('ajustes: lista de modelos cargada',wait(lambda:u.SendMessageW(model,CB_GETCOUNT,0,0)>=3))
     # Orden del servidor simulado: vis (text+image), txt (sin declarar nada),
-    # decl (solo text). txt -> sin confirmar; decl -> no (declarado).
-    for name,exp,extra in [('vis','sí, se enviará','declarado por el servidor'),('txt','sin confirmar',None),('decl','no, se usará','declarado por el servidor')]:
-        set_model(st,name);time.sleep(.05);line=txt(vision_line(st));check(f'ajustes: visión declarada de {name}',exp in line and (extra is None or extra in line),line)
+    # decl (solo text). vis -> Tiene visión; txt -> Visión sin confirmar;
+    # decl -> Sin visión (los tres por declaración del servidor).
+    for name,exp in [('vis','Tiene visión'),('txt','Visión sin confirmar'),('decl','Sin visión')]:
+        set_model(st,name)
+        check(f'ajustes: visión declarada de {name}',wait(lambda exp=exp:card_title(st)==exp),card_title(st))
     check_btn=by_text(st,'Button','Comprobar');before=read_cfg();set_model(st,'vis');u.PostMessageW(st,WM_COMMAND,ID_CHECK,check_btn)
-    check('ajustes: Comprobar vis = sí',wait(lambda:txt(vision_line(st)).endswith('(comprobado)') and 'sí' in txt(vision_line(st))),txt(vision_line(st)))
+    check('ajustes: Comprobar vis = sí',wait(lambda:card_title(st)=='Tiene visión'),card_title(st))
     after=read_cfg();ep=after.get('endpoint','')
     check('ajustes: Comprobar solo guarda vision_checked',all(after.get(k)==v for k,v in before.items() if k!='vision_checked') and after.get('vision_checked',{}).get(f'{ep}|vis') is True,f'{before} -> {after}')
     set_model(st,'txt');u.PostMessageW(st,WM_COMMAND,ID_CHECK,check_btn)
-    check('ajustes: Comprobar txt = no',wait(lambda:txt(vision_line(st)).endswith('(comprobado)') and 'no, se usará' in txt(vision_line(st))),txt(vision_line(st)))
+    check('ajustes: Comprobar txt = no',wait(lambda:card_title(st)=='Sin visión'),card_title(st))
     check('ajustes: Comprobar txt guarda no',read_cfg().get('vision_checked',{}).get(f'{ep}|txt') is False,read_cfg().get('vision_checked'))
     before=read_cfg();u.SendMessageW(model,WM_SETTEXT,0,C.create_unicode_buffer('locked'));time.sleep(.1);u.PostMessageW(st,WM_COMMAND,ID_CHECK,check_btn)
-    note=children(st,'STATIC')[-1]
-    check('ajustes: Comprobar locked 401 no cambia estado',wait(lambda:'API key' in txt(note)) and 'sin confirmar' in txt(vision_line(st)) and read_cfg().get('vision_checked',{}).get(f'{ep}|locked') is None,f"nota={txt(note)} línea={txt(vision_line(st))} cfg={read_cfg().get('vision_checked')}")
+    # El 401 se avisa en la nota (STATIC) y la tarjeta queda sin confirmar,
+    # sin escribir vision_checked para locked.
+    check('ajustes: Comprobar locked 401 no cambia estado',wait(lambda:any('API key' in txt(c) for c in children(st,'STATIC')) and card_title(st)=='Visión sin confirmar' and read_cfg().get('vision_checked',{}).get(f'{ep}|locked') is None),f"tarjeta={card_title(st)} cfg={read_cfg().get('vision_checked')}")
     check('ajustes: Comprobar locked no guarda otros campos',all(read_cfg().get(k)==v for k,v in before.items() if k!='vision_checked'),read_cfg())
 finally:
     app.kill();tk.kill();shutil.rmtree(data,ignore_errors=True)

@@ -77,8 +77,9 @@ pub fn send(h: HWND, msg: u32, w: usize, l: isize) -> isize {
     unsafe { SendMessageW(h, msg, WPARAM(w), LPARAM(l)).0 }
 }
 
-/// Devuelve al sistema las páginas que ya no se usan. Solo tras cerrar el
-/// selector o liberar la ventana: nunca en bucle ni con la ventana visible.
+/// Devuelve al sistema las páginas que ya no se usan. Solo al cancelar la
+/// captura sin restaurar el chat, o al ocultar/destruir su ventana: nunca
+/// en bucle ni con la ventana visible.
 pub fn trim_working_set() {
     unsafe {
         if let Ok(heap) = GetProcessHeap() {

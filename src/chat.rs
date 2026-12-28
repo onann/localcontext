@@ -8,7 +8,7 @@ use crate::{
     util::*,
 };
 use std::{
-    cell::{Cell, RefCell},
+    cell::RefCell,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
@@ -61,9 +61,8 @@ struct Chat {
 
 thread_local! {
     static CHAT: RefCell<Option<Chat>> = const { RefCell::new(None) };
-    static OWNER: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
-    /// Conversación guardada al destruir la ventana oculta, para recrearla.
-    static SAVED: RefCell<Option<(Conversation, Option<Arc<Shot>>)>> = const { RefCell::new(None) };
+    /// Rectángulo de la ventana al destruirla, para reaplicarlo al crearla.
+    static SAVED_RECT: RefCell<Option<RECT>> = const { RefCell::new(None) };
 }
 
 /// Secuencia global: ningún `gen` se repite, ni siquiera tras destruir y
@@ -97,25 +96,9 @@ fn show_chat() {
             let _ = ShowWindow(h, SW_SHOW);
         }
         make_thumb();
-        return;
     }
-    // La ventana se destruyó tras 60 s oculta: se recrea desde lo guardado.
-    let Some((conv, shot)) = SAVED.with(|s| s.borrow_mut().take()) else { return };
-    let owner = OWNER.get();
-    if owner.0.is_null() {
-        return;
-    }
-    match shot {
-        Some(s) => open(owner, conv, s, None),
-        None => {
-            let blank = Image { w: 1, h: 1, px: vec![0, 0, 0, 255] };
-            open(owner, conv, Arc::new(Shot::new(blank)), None);
-            with(|c| {
-                c.shot = None;
-                c.thumb = None;
-            });
-        }
-    }
+    // Sin ventana (destruida tras 60 s oculta) no hay nada que mostrar:
+    // la próxima captura o historial abrirá una nueva con `open`.
 }
 
 fn hide_chat() {
@@ -124,6 +107,7 @@ fn hide_chat() {
     unsafe {
         let _ = ShowWindow(hwnd, SW_HIDE);
     }
+    trim_working_set();
     if busy {
         return;
     }
@@ -158,9 +142,19 @@ fn hide_still_idle() -> bool {
 
 fn destroy_chat() {
     let Some(chat) = CHAT.with(|c| c.try_borrow_mut().ok()?.take()) else { return };
-    SAVED.with(|s| *s.borrow_mut() = Some((chat.conv.clone(), chat.shot.clone())));
     let (hwnd, fonts) = (chat.hwnd, [chat.font, chat.small]);
     unsafe {
+        let mut rect = RECT::default();
+        if GetWindowRect(hwnd, &mut rect).is_ok() && rect.right > rect.left && rect.bottom > rect.top {
+            SAVED_RECT.with(|s| *s.borrow_mut() = Some(rect));
+        }
+        let _ = KillTimer(hwnd, TIMER_HIDE);
+        let _ = KillTimer(hwnd, TIMER_FLUSH);
+        // Vaciar los WM_APP_EVENT en cola, liberando sus Box.
+        let mut m = MSG::default();
+        while PeekMessageW(&mut m, hwnd, WM_APP_EVENT, WM_APP_EVENT, PM_REMOVE).as_bool() {
+            drop(Box::from_raw(m.lParam.0 as *mut Event));
+        }
         let _ = DestroyWindow(hwnd);
         for f in fonts {
             if !f.0.is_null() {
@@ -197,10 +191,14 @@ pub fn resume(owner: HWND, conv: Conversation) {
 }
 
 fn open(owner: HWND, conv: Conversation, shot: Arc<Shot>, near: Option<RECT>) {
-    OWNER.set(owner);
     stop();
     if with(|_| ()).is_none() && create(owner, &conv).is_none() {
         return;
+    }
+    if let Some(h) = with(|c| c.hwnd) {
+        unsafe {
+            let _ = KillTimer(h, TIMER_HIDE);
+        }
     }
     let mut body = String::new();
     for m in conv.messages.iter().filter(|m| !m.auto) {
@@ -279,6 +277,15 @@ fn create(owner: HWND, conv: &Conversation) -> Option<()> {
             gen: next_gen(), cancel: None, partial: String::new(), start: 0, dirty: false,
         }));
         fonts();
+        if let Some(r) = SAVED_RECT.with(|s| s.borrow_mut().take()) {
+            let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+            if GetMonitorInfoW(MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool()
+                && r.left >= mi.rcWork.left && r.top >= mi.rcWork.top
+                && r.right <= mi.rcWork.right && r.bottom <= mi.rcWork.bottom
+            {
+                let _ = SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+        }
         Some(())
     }
 }
@@ -725,7 +732,11 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 return LRESULT(0);
             }
             WM_TIMER if wp.0 == TIMER_HIDE => {
-                if hide_still_idle() {
+                let _ = KillTimer(hwnd, TIMER_HIDE);
+                if crate::overlay::is_open() {
+                    // Con el selector abierto no se destruye: se reprograma.
+                    let _ = SetTimer(hwnd, TIMER_HIDE, 60_000, None);
+                } else if hide_still_idle() {
                     destroy_chat();
                 }
                 return LRESULT(0);

@@ -263,6 +263,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     chat::start(hwnd, img, rect);
                 } else if restore {
                     chat::show(true);
+                } else {
+                    // Cancelada y sin chat que restaurar: aquí sí se
+                    // devuelve el working set, una sola vez.
+                    trim_working_set();
                 }
                 return LRESULT(0);
             }

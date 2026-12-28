@@ -46,10 +46,13 @@ impl Drop for Dib {
     }
 }
 
+/// Altura de banda del búfer trasero: ancho de pantalla virtual por 128
+/// filas (~2,6 MB a 5120 px), reutilizado en cada repintado.
+const BAND_H: i32 = 128;
+
 struct State {
     bright: Dib,
-    /// Búfer trasero reutilizable, del tamaño del último rectángulo pintado
-    /// (no del escritorio completo): se agranda solo si hace falta.
+    /// Búfer trasero reutilizable de ancho de pantalla y `BAND_H` filas.
     back: Option<Dib>,
     font: HFONT,
     origin: POINT,
@@ -118,46 +121,169 @@ fn finish(result: Option<Box<(Image, RECT)>>) {
             drop(Box::from_raw(p));
         }
     }
-    // El selector ya está cerrado: una sola vez se devuelven las páginas.
-    trim_working_set();
+    // Sin trim aquí: justo después suele abrirse el chat. Solo `main`
+    // lo pide si la captura se cancela sin restaurar el chat.
 }
 
-/// Franjas que cambian entre la selección anterior y la nueva, infladas
-/// por el borde. Es la diferencia simétrica partida en franjas: un
-/// desplazamiento solo invalida los dos extremos, no la unión entera.
+fn rect_empty(r: RECT) -> bool {
+    r.right <= r.left || r.bottom <= r.top
+}
+
+/// Categoría de un píxel según la selección: 2 = borde, 1 = interior
+/// (brillante), 0 = exterior (oscurecido).
+fn category(r: RECT, gx: i32, gy: i32) -> u8 {
+    if !rect_empty(r)
+        && (1..=2).any(|i| (gx == r.left - i || gx == r.right + i - 1 || gy == r.top - i || gy == r.bottom + i - 1) && gx >= r.left - i && gx < r.right + i && gy >= r.top - i && gy < r.bottom + i)
+    {
+        return 2;
+    }
+    if !rect_empty(r) && gx >= r.left && gx < r.right && gy >= r.top && gy < r.bottom {
+        1
+    } else {
+        0
+    }
+}
+
+/// Franjas que cambian entre la selección anterior y la nueva. Se
+/// particiona por todas las coordenadas de borde de ambas (interior y
+/// borde a 1 y 2 px) y se invalida cada celda cuya categoría cambie,
+/// uniendo celdas horizontales y luego franjas verticales iguales. Así
+/// el borde que entra dentro de la otra selección —o el borde
+/// horizontal que se alarga dentro de su margen— también se invalida.
 fn dirty_strips(old: RECT, new: RECT) -> Vec<RECT> {
-    let grow = |r: RECT| RECT { left: r.left - 3, top: r.top - 3, right: r.right + 3, bottom: r.bottom + 3 };
-    let (a, b) = (grow(old), grow(new));
-    let empty = |r: RECT| r.right <= r.left || r.bottom <= r.top;
-    if empty(a) {
-        return if empty(b) { Vec::new() } else { vec![b] };
+    if rect_empty(old) && rect_empty(new) {
+        return Vec::new();
     }
-    if empty(b) {
-        return vec![a];
+    let mut xs: Vec<i32> = Vec::new();
+    let mut ys: Vec<i32> = Vec::new();
+    for r in [old, new] {
+        if rect_empty(r) {
+            continue;
+        }
+        xs.extend([r.left - 2, r.left, r.right, r.right + 2]);
+        ys.extend([r.top - 2, r.top, r.bottom, r.bottom + 2]);
     }
-    let inter = RECT {
-        left: a.left.max(b.left),
-        top: a.top.max(b.top),
-        right: a.right.min(b.right),
-        bottom: a.bottom.min(b.bottom),
-    };
-    if empty(inter) {
-        return vec![a, b];
+    xs.sort_unstable();
+    xs.dedup();
+    ys.sort_unstable();
+    ys.dedup();
+    let mut rows: Vec<RECT> = Vec::new();
+    for y in ys.windows(2) {
+        let mut x0: Option<i32> = None;
+        for x in xs.windows(2) {
+            if category(old, x[0], y[0]) != category(new, x[0], y[0]) {
+                x0.get_or_insert(x[0]);
+            } else if let Some(l) = x0.take() {
+                rows.push(RECT { left: l, top: y[0], right: x[0], bottom: y[1] });
+            }
+        }
+        if let Some(l) = x0 {
+            rows.push(RECT { left: l, top: y[0], right: xs[xs.len() - 1], bottom: y[1] });
+        }
     }
-    let (mut out, min_l, max_r) = (Vec::new(), a.left.min(b.left), a.right.max(b.right));
-    if inter.top > a.top.min(b.top) {
-        out.push(RECT { left: min_l, top: a.top.min(b.top), right: max_r, bottom: inter.top });
-    }
-    if inter.bottom < a.bottom.max(b.bottom) {
-        out.push(RECT { left: min_l, top: inter.bottom, right: max_r, bottom: a.bottom.max(b.bottom) });
-    }
-    if inter.left > min_l {
-        out.push(RECT { left: min_l, top: inter.top, right: inter.left, bottom: inter.bottom });
-    }
-    if inter.right < max_r {
-        out.push(RECT { left: inter.right, top: inter.top, right: max_r, bottom: inter.bottom });
+    let mut out: Vec<RECT> = Vec::new();
+    for u in rows {
+        if let Some(last) = out.last_mut().filter(|v| v.left == u.left && v.right == u.right && v.bottom == u.top) {
+            last.bottom = u.bottom;
+        } else {
+            out.push(u);
+        }
     }
     out
+}
+
+/// Copia la banda desde `bright` y oscurece por tramos de fila (izquierda,
+/// selección intacta, derecha) fuera de la selección. `band_left`/`band_top`
+/// son las coordenadas de la banda en la ventana; `sel` es la selección sin
+/// inflar, o `None` si aún no hay arrastre.
+#[allow(clippy::too_many_arguments)]
+fn dim_band(src: &[u8], src_w: i32, dst: &mut [u8], band_left: i32, band_top: i32, band_w: i32, band_h: i32, sel: Option<RECT>) {
+    for y in 0..band_h {
+        let gy = band_top + y;
+        let s0 = ((gy * src_w + band_left) * 4) as usize;
+        let d0 = (y * band_w * 4) as usize;
+        let d1 = ((y + 1) * band_w * 4) as usize;
+        dst[d0..d1].copy_from_slice(&src[s0..s0 + (band_w * 4) as usize]);
+        let segments: [(i32, i32); 2] = if let Some(s) = sel.filter(|s| !rect_empty(*s) && gy >= s.top && gy < s.bottom) {
+            let l = s.left.clamp(band_left, band_left + band_w) - band_left;
+            let r = s.right.clamp(band_left, band_left + band_w) - band_left;
+            [(0, l), (r, band_w)]
+        } else {
+            [(0, band_w), (0, 0)]
+        };
+        for (a, b) in segments {
+            if b <= a {
+                continue;
+            }
+            for p in dst[d0 + (a * 4) as usize..d0 + (b * 4) as usize].as_chunks_mut::<4>().0.iter_mut() {
+                for c in &mut p[..3] {
+                    *c = ((*c as u16 * 115) >> 8) as u8;
+                }
+                p[3] = 255;
+            }
+        }
+    }
+}
+
+/// Restaura la selección sin oscurecer y dibuja el borde (dos perímetros
+/// a 1 y 2 px de la selección), solo en la banda.
+#[allow(clippy::too_many_arguments)]
+fn paint_selection_band(src: &[u8], src_w: i32, dst: &mut [u8], band_left: i32, band_top: i32, band_w: i32, band_h: i32, sel: RECT) {
+    if rect_empty(sel) {
+        return;
+    }
+    for y in 0..band_h {
+        let gy = band_top + y;
+        if gy < sel.top || gy >= sel.bottom {
+            continue;
+        }
+        let (a, b) = (sel.left.clamp(band_left, band_left + band_w) - band_left, sel.right.clamp(band_left, band_left + band_w) - band_left);
+        if b > a {
+            let s0 = ((gy * src_w + band_left + a) * 4) as usize;
+            let d0 = ((y * band_w + a) * 4) as usize;
+            dst[d0..d0 + ((b - a) * 4) as usize].copy_from_slice(&src[s0..s0 + ((b - a) * 4) as usize]);
+        }
+    }
+    for i in 1..=2i32 {
+        let (l, t, r, b) = (sel.left - i, sel.top - i, sel.right + i, sel.bottom + i);
+        for gy in t..b {
+            if gy < band_top || gy >= band_top + band_h {
+                continue;
+            }
+            let y = (gy - band_top) * band_w;
+            if gy == t || gy == b - 1 {
+                let (a, e) = (l.clamp(band_left, band_left + band_w) - band_left, r.clamp(band_left, band_left + band_w) - band_left);
+                for x in a..e {
+                    dst[((y + x) * 4) as usize..((y + x) * 4 + 3) as usize].copy_from_slice( &[(ACCENT.0 >> 16) as u8, (ACCENT.0 >> 8) as u8, ACCENT.0 as u8]);
+                    dst[((y + x) * 4 + 3) as usize] = 255;
+                }
+            } else {
+                for x in [l, r - 1] {
+                    if x < band_left || x >= band_left + band_w {
+                        continue;
+                    }
+                    let p = ((y + x - band_left) * 4) as usize;
+                    dst[p..p + 3].copy_from_slice( &[(ACCENT.0 >> 16) as u8, (ACCENT.0 >> 8) as u8, ACCENT.0 as u8]);
+                    dst[p + 3] = 255;
+                }
+            }
+        }
+    }
+}
+
+/// Composición completa de una banda: oscurecer y, si hay selección,
+/// restaurarla con su borde. Es lo que pinta `WM_PAINT`, sin ventana.
+/// Solo la usan las pruebas: el repintado real intercala el texto.
+#[allow(clippy::too_many_arguments, dead_code)]
+fn compose_band(src: &[u8], src_w: i32, dst: &mut [u8], band_left: i32, band_top: i32, band_w: i32, band_h: i32, sel: Option<RECT>) {
+    dim_band(src, src_w, dst, band_left, band_top, band_w, band_h, sel);
+    if let Some(s) = sel.filter(|s| !rect_empty(*s)) {
+        paint_selection_band(src, src_w, dst, band_left, band_top, band_w, band_h, s);
+    }
+}
+
+pub fn is_open() -> bool {
+    STATE.with_borrow(|s| s.is_some())
 }
 
 fn normalized(a: POINT, b: POINT) -> RECT {
@@ -208,64 +334,41 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                         return;
                     }
                     let (start, sel, origin) = (s.start.is_some(), s.sel, s.origin);
+                    let sel = if start && !rect_empty(sel) { Some(sel) } else { None };
                     let bw = s.bright.w;
-                    if s.back.as_ref().is_none_or(|b| b.w < w || b.h < h) {
-                        s.back = Dib::new(w, h);
+                    if s.back.as_ref().is_none_or(|b| b.w != bw || b.h != BAND_H) {
+                        s.back = Dib::new(bw, BAND_H);
                     }
                     let Some(back) = s.back.as_mut() else { return };
-                    {
-                        // Copia de la captura y oscurecimiento (*115>>8, el
-                        // mismo que antes) fuera de la selección, por filas.
-                        let src = s.bright.bytes();
-                        let dst = back.bytes();
-                        for y in 0..h {
-                            let a = ((r.top + y) * bw + r.left) * 4;
-                            dst[(y * w * 4) as usize..((y + 1) * w * 4) as usize].copy_from_slice(&src[a as usize..a as usize + (w * 4) as usize]);
-                        }
-                        for y in 0..h {
-                            for x in 0..w {
-                                let inside = start
-                                    && sel.right > sel.left
-                                    && sel.bottom > sel.top
-                                    && r.left + x >= sel.left
-                                    && r.left + x < sel.right
-                                    && r.top + y >= sel.top
-                                    && r.top + y < sel.bottom;
-                                if !inside {
-                                    let p = &mut dst[((y * w + x) * 4) as usize..((y * w + x) * 4 + 3) as usize];
-                                    for c in p.iter_mut() {
-                                        *c = ((*c as u16 * 115) >> 8) as u8;
-                                    }
-                                    dst[((y * w + x) * 4 + 3) as usize] = 255;
-                                }
-                            }
-                        }
-                    }
-                    if start && sel.right > sel.left && sel.bottom > sel.top {
-                        let br = CreateSolidBrush(ACCENT);
-                        for i in 1..=2 {
-                            FrameRect(
-                                back.dc,
-                                &RECT { left: sel.left - i - r.left, top: sel.top - i - r.top, right: sel.right + i - r.left, bottom: sel.bottom + i - r.top },
-                                br,
-                            );
-                        }
-                        let _ = DeleteObject(br);
-                    }
-                    // Texto de ayuda: misma posición que antes, relativa al búfer.
                     let dpi = system_dpi();
-                    let top = -origin.y + scale(28, dpi);
-                    let mut rc = RECT { left: -origin.x - r.left, top: top - r.top, right: -origin.x + GetSystemMetrics(SM_CXSCREEN) - r.left, bottom: top + scale(40, dpi) - r.top };
-                    if rc.right > 0 && rc.bottom > 0 && rc.left < w && rc.top < h {
-                        let old = SelectObject(back.dc, s.font);
-                        SetBkMode(back.dc, TRANSPARENT);
-                        SetTextColor(back.dc, COLORREF(0xffffff));
-                        let mut t = wide("Arrastra para seleccionar   ·   Esc para cancelar");
-                        t.pop();
-                        DrawTextW(back.dc, &mut t, &mut rc, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
-                        SelectObject(back.dc, old);
+                    let text_top = -origin.y + scale(28, dpi);
+                    let text = RECT { left: -origin.x, top: text_top, right: -origin.x + GetSystemMetrics(SM_CXSCREEN), bottom: text_top + scale(40, dpi) };
+                    let mut y0 = 0i32;
+                    while y0 < h {
+                        let band_h = (h - y0).min(BAND_H);
+                        let band_top = r.top + y0;
+                        let band_rect = RECT { left: r.left, top: band_top, right: r.right, bottom: band_top + band_h };
+                        if RectVisible(dc, &band_rect).as_bool() {
+                            // Orden: oscurecer, texto, selección sin
+                            // oscurecer y borde.
+                            dim_band(s.bright.bytes(), bw, back.bytes(), r.left, band_top, w, band_h, sel);
+                            let mut rc = RECT { left: text.left - r.left, top: text.top - band_top, right: text.right - r.left, bottom: text.bottom - band_top };
+                            if rc.right > 0 && rc.bottom > 0 && rc.left < w && rc.top < band_h {
+                                let old = SelectObject(back.dc, s.font);
+                                SetBkMode(back.dc, TRANSPARENT);
+                                SetTextColor(back.dc, COLORREF(0xffffff));
+                                let mut t = wide("Arrastra para seleccionar   ·   Esc para cancelar");
+                                t.pop();
+                                DrawTextW(back.dc, &mut t, &mut rc, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+                                SelectObject(back.dc, old);
+                            }
+                            if let Some(s2) = sel {
+                                paint_selection_band(s.bright.bytes(), bw, back.bytes(), r.left, band_top, w, band_h, s2);
+                            }
+                            let _ = BitBlt(dc, r.left, band_top, w, band_h, back.dc, 0, 0, SRCCOPY);
+                        }
+                        y0 += band_h;
                     }
-                    let _ = BitBlt(dc, r.left, r.top, w, h, back.dc, 0, 0, SRCCOPY);
                 });
                 let _ = EndPaint(hwnd, &ps);
                 return LRESULT(0);
@@ -341,19 +444,154 @@ mod tests {
         assert!(dirty_strips(r(10, 10, 100, 100), r(10, 10, 100, 100)).is_empty());
     }
     #[test]
-    fn dirty_strips_shift_right_only_ends() {
+    fn dirty_strips_shift_right_covers_borders_inside_other() {
+        // El borde viejo x=100..102 y el nuevo x=28..29 caen dentro de la
+        // intersección inflada: hay que invalidarlos igualmente.
         let v = dirty_strips(r(10, 10, 100, 100), r(30, 10, 120, 100));
-        assert_eq!(v, vec![r(7, 7, 27, 103), r(103, 7, 123, 103)]);
+        assert!(v.iter().any(|u| u.left <= 100 && u.right >= 103 && u.top <= 10 && u.bottom >= 100));
+        assert!(v.iter().any(|u| u.left <= 28 && u.right >= 30 && u.top <= 10 && u.bottom >= 100));
+        assert!(v.iter().all(|u| u.left >= 7 && u.right <= 123 && u.top >= 7 && u.bottom <= 103));
     }
     #[test]
     fn dirty_strips_disjoint_returns_both() {
-        assert_eq!(dirty_strips(r(0, 0, 10, 10), r(50, 50, 60, 60)), vec![r(-3, -3, 13, 13), r(47, 47, 63, 63)]);
+        assert_eq!(dirty_strips(r(0, 0, 10, 10), r(50, 50, 60, 60)), vec![r(-2, -2, 12, 12), r(48, 48, 62, 62)]);
     }
     #[test]
-    fn dirty_strips_contained_is_a_frame() {
+    fn dirty_strips_contained_covers_frame_and_interior() {
         let v = dirty_strips(r(10, 10, 100, 100), r(30, 30, 80, 80));
-        assert_eq!(v.len(), 4);
-        assert!(v.contains(&r(7, 7, 103, 27)));
-        assert!(v.contains(&r(7, 83, 103, 103)));
+        let covers = |x: i32, y: i32| v.iter().any(|u| x >= u.left && x < u.right && y >= u.top && y < u.bottom);
+        // Borde viejo y nuevo, y el interior que pasa a oscurecido.
+        for (x, y) in [(8, 8), (50, 8), (101, 8), (50, 101), (8, 50), (101, 50), (50, 15), (15, 50), (85, 50), (28, 28), (81, 81)] {
+            assert!(covers(x, y), "({x},{y}) no invalidado en {v:?}");
+        }
+        // El interior común sigue brillante: no hace falta invalidarlo.
+        assert!(!covers(50, 50));
+    }
+    #[test]
+    fn dirty_strips_edge_of_screen() {
+        let v = dirty_strips(r(0, 0, 50, 50), r(0, 0, 80, 50));
+        // El interior nuevo (sin inflar) y el borde nuevo (inflado) son
+        // franjas distintas cuya unión cubre x=50..83.
+        assert!(v.iter().any(|u| u.left <= 50 && u.right >= 82 && u.top <= 0 && u.bottom >= 50));
+        assert!(v.iter().all(|u| u.left >= -2 && u.right <= 82 && u.top >= -2 && u.bottom <= 52));
+    }
+
+    // --- Composición de bandas con Dib fuera de pantalla ---
+
+    fn pattern(w: i32, h: i32) -> Vec<u8> {
+        let mut px = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let p = ((y * w + x) * 4) as usize;
+                px[p..p + 4].copy_from_slice(&[((x * 7 + y * 3) % 256) as u8, ((x + y * 11) % 256) as u8, ((x * y) % 256) as u8, 255]);
+            }
+        }
+        px
+    }
+
+    /// Referencia sencilla píxel a píxel de la fórmula antigua.
+    fn reference(bright: &[u8], bw: i32, rect: RECT, sel: Option<RECT>) -> Vec<u8> {
+        let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
+        let mut out = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let (gx, gy) = (rect.left + x, rect.top + y);
+                let mut p = [0u8; 4];
+                p.copy_from_slice(&bright[((gy * bw + gx) * 4) as usize..((gy * bw + gx) * 4 + 4) as usize]);
+                let inside = sel.is_some_and(|s| gx >= s.left && gx < s.right && gy >= s.top && gy < s.bottom);
+                let on_border = sel.is_some_and(|s| (1..=2).any(|i| (gx == s.left - i || gx == s.right + i - 1 || gy == s.top - i || gy == s.bottom + i - 1) && gx >= s.left - i && gx < s.right + i && gy >= s.top - i && gy < s.bottom + i));
+                if on_border {
+                    p = [(ACCENT.0 >> 16) as u8, (ACCENT.0 >> 8) as u8, ACCENT.0 as u8, 255];
+                } else if !inside {
+                    for c in &mut p[..3] {
+                        *c = ((*c as u16 * 115) >> 8) as u8;
+                    }
+                    p[3] = 255;
+                }
+                out[((y * w + x) * 4) as usize..((y * w + x) * 4 + 4) as usize].copy_from_slice(&p);
+            }
+        }
+        out
+    }
+
+    fn compose_rect_via_dib(bright: &[u8], bw: i32, rect: RECT, sel: Option<RECT>) -> Vec<u8> {
+        let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
+        unsafe {
+            let mut band = Dib::new(w, h).expect("Dib de banda");
+            compose_band(bright, bw, band.bytes(), rect.left, rect.top, w, h, sel);
+            band.bytes().to_vec()
+        }
+    }
+
+    fn repaint_into(screen: &mut [u8], sw: i32, bright: &[u8], bw: i32, rect: RECT, sel: Option<RECT>) {
+        let band = compose_rect_via_dib(bright, bw, rect, sel);
+        for y in 0..(rect.bottom - rect.top) {
+            let d0 = (((rect.top + y) * sw + rect.left) * 4) as usize;
+            screen[d0..d0 + ((rect.right - rect.left) * 4) as usize].copy_from_slice(&band[(y * (rect.right - rect.left) * 4) as usize..((y + 1) * (rect.right - rect.left) * 4) as usize]);
+        }
+    }
+
+    #[test]
+    fn full_repaint_matches_reference() {
+        unsafe {
+            let (w, h) = (160i32, 100i32);
+            let mut bright = Dib::new(w, h).expect("Dib");
+            bright.bytes().copy_from_slice(&pattern(w, h));
+            let bright_px = bright.bytes().to_vec();
+            let rect = RECT { left: 0, top: 0, right: w, bottom: h };
+            for sel in [None, Some(r(10, 10, 100, 60)), Some(r(0, 0, w, h)), Some(r(155, 95, w, h)), Some(r(20, 90, 40, 100))] {
+                let (a, b) = (compose_rect_via_dib(&bright_px, w, rect, sel), reference(&bright_px, w, rect, sel));
+                if let Some(i) = a.iter().zip(&b).position(|(x, y)| x != y) {
+                    panic!("sel={sel:?} primer distinto en byte {i} (x={}, y={}): {a:?} vs {b:?}", i / 4 % w as usize, i / 4 / w as usize);
+                }
+                assert_eq!(a.len(), b.len());
+            }
+            // Rectángulo parcial también.
+            let rect = r(13, 7, 121, 88);
+            assert_eq!(compose_rect_via_dib(&bright_px, w, rect, Some(r(10, 10, 100, 60))), reference(&bright_px, w, rect, Some(r(10, 10, 100, 60))));
+        }
+    }
+
+    #[test]
+    fn incremental_dirty_strips_match_full_repaint() {
+        unsafe {
+            let (w, h) = (200i32, 120i32);
+            let mut bright = Dib::new(w, h).expect("Dib");
+            bright.bytes().copy_from_slice(&pattern(w, h));
+            let bright_px = bright.bytes().to_vec();
+            let full = RECT { left: 0, top: 0, right: w, bottom: h };
+            let mut screen = reference(&bright_px, w, full, None);
+            let mut prev = r(0, 0, 0, 0);
+            let seq = [
+                r(10, 10, 60, 50),      // ampliar desde un punto
+                r(10, 10, 90, 70),      // ampliar
+                r(20, 20, 70, 55),      // reducir
+                r(150, 10, 190, 60),    // desplazar, cruzar el punto inicial
+                r(150, 10, 190, 60),    // sin cambio
+                r(0, 0, 200, 120),      // toda la pantalla
+                r(185, 105, 200, 120),  // esquina inferior derecha
+                r(0, 0, 5, 5),          // esquina superior izquierda
+                r(90, 40, 110, 60),     // separada
+            ];
+            for next in seq {
+                for strip in dirty_strips(prev, next) {
+                    let clipped = RECT {
+                        left: strip.left.max(0),
+                        top: strip.top.max(0),
+                        right: strip.right.min(w),
+                        bottom: strip.bottom.min(h),
+                    };
+                    if !rect_empty(clipped) {
+                        repaint_into(&mut screen, w, &bright_px, w, clipped, Some(next));
+                    }
+                }
+                let expected = reference(&bright_px, w, full, Some(next));
+                if let Some(i) = screen.iter().zip(&expected).position(|(x, y)| x != y) {
+                    panic!("tras {next:?} primer distinto en byte {i} (x={}, y={}): {screen:?} vs {expected:?}", i / 4 % w as usize, i / 4 / w as usize);
+                }
+                assert_eq!(screen.len(), expected.len());
+                prev = next;
+            }
+        }
     }
 }

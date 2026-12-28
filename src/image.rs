@@ -1,4 +1,4 @@
-use std::{borrow::Cow, io, sync::{Mutex, OnceLock}};
+use std::{borrow::Cow, io, sync::{Arc, Mutex, OnceLock}};
 
 /// Lado máximo de la imagen que se envía al modelo y se guarda.
 const MAX_SEND: u32 = 1568;
@@ -94,17 +94,20 @@ impl Image {
 /// tamaño completo: en cuanto existe el PNG (y el OCR, si hizo falta) se
 /// libera y todo lo demás trabaja desde el PNG.
 pub struct Shot {
-    img: Mutex<Option<Image>>,
+    img: Mutex<Option<Arc<Image>>>,
     png: OnceLock<Vec<u8>>,
 }
 
 impl Shot {
     pub fn new(img: Image) -> Self {
-        Self { img: Mutex::new(Some(img)), png: OnceLock::new() }
+        Self { img: Mutex::new(Some(Arc::new(img))), png: OnceLock::new() }
     }
     /// Ejecuta `f` sobre la captura si aún se conserva a tamaño completo.
+    /// Clona el `Arc` y suelta el candado antes de trabajar: el OCR o un
+    /// redimensionado no bloquean al hilo de interfaz.
     pub fn with_img<R>(&self, f: impl FnOnce(&Image) -> R) -> Option<R> {
-        Some(f(self.img.lock().ok()?.as_ref()?))
+        let img = { self.img.lock().ok()?.clone()? };
+        Some(f(&img))
     }
     pub fn png(&self) -> &[u8] {
         if let Some(p) = self.png.get() {

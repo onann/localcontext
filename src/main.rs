@@ -2,6 +2,7 @@
 
 mod chat;
 mod config;
+mod harness;
 mod history;
 mod hotkey;
 mod image;

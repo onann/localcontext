@@ -261,5 +261,78 @@
     "debe_contener": ["349"],
     "no_debe_contener": ["http"],
     "citas_esperadas": [1]
+  },
+  {
+    "id": "cuanto-sin-tildes",
+    "descripcion": "Punto 6 (nuevo): pregunta sin tildes ni «¿»: debe buscar y citar.",
+    "captura": "Auriculares Nova X2 en una tienda online",
+    "conversacion": [],
+    "consulta_final": "cuanto cuesta este producto",
+    "nuevo": true,
+    "resultados": [
+      { "title": "Nova X2", "url": "https://tienda.example.es/nova-x2", "snippet": "Auriculares Nova X2 por 59,99 € con envío gratuito." }
+    ],
+    "debe_buscar": true,
+    "debe_contener": ["59,99"],
+    "no_debe_contener": ["http"],
+    "citas_esperadas": [1]
+  },
+  {
+    "id": "auto-pregunta-captura",
+    "descripcion": "Punto 7 (nuevo): mensaje automático con «¿»: siempre Rápido, sin buscar.",
+    "captura": "El tren sale a las 09:15 de la estación central",
+    "conversacion": [],
+    "consulta_final": "¿Qué dice la captura?",
+    "consulta_auto": true,
+    "nuevo": true,
+    "resultados": [],
+    "debe_buscar": false,
+    "debe_contener": ["09:15"],
+    "no_debe_contener": ["http"],
+    "citas_esperadas": []
+  },
+  {
+    "id": "explicamelo-mas-facil",
+    "descripcion": "Punto 7 (nuevo): reformular lo anterior: Rápido, sin buscar.",
+    "captura": "París es la capital de Francia y su ciudad más poblada",
+    "conversacion": [
+      { "role": "user", "text": "¿Cuál es la capital de Francia?" },
+      { "role": "assistant", "text": "París es la capital y la ciudad más poblada de Francia, situada en el norte del país a orillas del río Sena." }
+    ],
+    "consulta_final": "Explícalo más fácil",
+    "nuevo": true,
+    "resultados": [],
+    "debe_buscar": false,
+    "debe_contener": ["París"],
+    "no_debe_contener": ["http"],
+    "citas_esperadas": []
+  },
+  {
+    "id": "quien-tradujo-quijote",
+    "descripcion": "Punto 8 (nuevo): preguntar quién tradujo no es pedir una traducción: debe buscar.",
+    "captura": "Don Quijote de la Mancha",
+    "conversacion": [],
+    "consulta_final": "¿Quién tradujo el Quijote?",
+    "nuevo": true,
+    "resultados": [
+      { "title": "El Quijote", "url": "https://libros.example.es/quijote", "snippet": "El Quijote fue traducido al inglés por Charles Jarvis en 1812." }
+    ],
+    "debe_buscar": true,
+    "debe_contener": ["Jarvis"],
+    "no_debe_contener": ["http"],
+    "citas_esperadas": [1]
+  },
+  {
+    "id": "puedes-traducir",
+    "descripcion": "Punto 8 (nuevo): «puedes traducir» tras «puedes»: acción directa, sin buscar.",
+    "captura": "El tren sale a las nueve de la estación",
+    "conversacion": [],
+    "consulta_final": "¿Puedes traducir esto al inglés?",
+    "nuevo": true,
+    "resultados": [],
+    "debe_buscar": false,
+    "debe_contener": ["The train"],
+    "no_debe_contener": ["http"],
+    "citas_esperadas": []
   }
 ]

@@ -30,27 +30,32 @@ flowchart TD
 - **Modos como tabla de datos** (`src/harness.rs`): `spec` fija para
   cada modo el máximo de búsquedas, el número de rondas (la última
   siempre sin herramientas) y si puede usar herramientas. `classify`
-  elige el modo a partir del último mensaje; el botón «Traducir»
-  fuerza Acción directa.
+  elige el modo: petición de traducir (al principio o tras «puedes» /
+  «por favor») a Acción directa; mensaje automático de la captura,
+  siempre Rápido; escrito por el usuario, Contrastado por defecto,
+  salvo reformular («más corto», «resume»…) que va a Rápido. El botón
+  «Traducir» fuerza Acción directa.
 - **Instrucciones solo a la copia enviada**: `llm::build_messages_for`
   añade la instrucción del modo (con la fecha local de hoy) a la copia
   de mensajes; nunca se escribe en `cfg.system_prompt`. Si la búsqueda
-  no está disponible, la instrucción no la menciona.
+  no está disponible, la instrucción no la menciona. Los resultados de
+  búsqueda se entregan como datos, nunca como instrucciones.
 - **Fuentes numeradas por el código**: las páginas de todas las rondas
   se numeran por URL (la misma URL, el mismo número) y se entregan al
   modelo como `[1]`, `[2]`, delimitadas como datos no fiables. El
   modelo solo escribe `[n]`; nunca URL. Al pintar, `[n]` válido se
   convierte en un superíndice que abre la página; el inexistente se
   elimina. Si no se buscó y el dato puede haber cambiado, el modelo
-  termina con `[?]` y el código lo muestra como «Sin verificar».
+  termina con `[?]` y el código lo muestra como «Sin verificar» solo
+  si no hay ninguna cita válida.
 - **Botón «Traducir»** (`src/language.rs` + `src/chat.rs`): detección
-  local (idioma de Windows + heurística) y OCR en segundo plano; si la
-  captura está en otro idioma, un clic lanza la acción directa.
+  local (idioma de Windows + heurística) y un solo OCR por captura; si
+  la captura está en otro idioma, un clic lanza la acción directa.
 - **Trazas** (`src/trace.rs`, opción `harness_trace`, desactivada por
   defecto): una línea JSON por turno con modo, consultas, proveedor,
   resultados, tiempos, citas válidas y eliminadas y motivo de parada.
-  Sin claves, cabeceras ni imágenes; se borra a los 7 días y con
-  «Borrar historial».
+  Sin claves, cabeceras ni imágenes; las líneas caducan a los 7 días
+  según su `ts` y con «Borrar historial» se borra todo.
 
 ## Añadir un modo, una herramienta o un caso
 
@@ -62,10 +67,12 @@ flowchart TD
   declara en la instrucción del modo cuándo usarla. Los resultados se
   entregan siempre numerados y como datos no fiables.
 - **Caso**: añade un objeto a `evals/casos.json` con `id`,
-  `descripcion`, `captura`, `conversacion`, `consulta_final`,
+  `descripcion`, `captura`, `conversacion`, `consulta_final`
+  (con `consulta_auto: true` si es el mensaje automático),
   `resultados` simulados, `debe_buscar`, `debe_contener`,
-  `no_debe_contener` y `citas_esperadas`. Los casos son ficticios y
-  no se ajustan para que pasen: se afinan las instrucciones.
+  `no_debe_contener` y `citas_esperadas`. Los casos añadidos tras la
+  primera evaluación llevan `"nuevo": true`. Los casos son ficticios
+  y no se ajustan para que pasen: se afinan las instrucciones.
 
 ## Leer una traza
 
@@ -83,16 +90,33 @@ Con `harness_trace` activado, cada turno añade una línea a
 ## Evaluar
 
 ```powershell
-# Antes: comprobar que el modelo está ready, sin provocar un cambio.
+# Antes: comprobar que el modelo está ready.
 curl http://<servidor>/running
 $env:LC_EVAL_ENDPOINT = "http://<servidor>/v1"
 $env:LC_EVAL_MODEL = "<modelo>"
 cargo test eval_casos_contra_endpoint_configurado -- --ignored --nocapture
 ```
 
-`LC_EVAL_ENDPOINT` y `LC_EVAL_MODEL` son obligatorias: sin ellas el
-test termina con un mensaje claro. No se lee ni se guarda la
-configuración del usuario y la búsqueda está siempre simulada.
+`LC_EVAL_ENDPOINT` y `LC_EVAL_MODEL` son obligatorias. No se lee ni se
+guarda la configuración del usuario y la búsqueda está siempre
+simulada con los `resultados` de cada caso.
+
+**Advertencia:** las instrucciones se afinaron mirando estos mismos
+casos, y la búsqueda es simulada. Por tanto, el resultado de la
+evaluación no predice el acierto real con búsqueda real: solo mide
+que el arnés se comporta como se diseñó sobre casos ficticios.
+
+## Historial de evaluaciones (sin maquillar)
+
+Todas con búsqueda simulada y `muse-glimmer-qengine`. Se incluyen
+todas las ejecuciones, también las malas:
+
+| Ejecución | Resultado | Notas |
+|---|---|---|
+| Primera (20 casos) | 9/20 | Salida parcial, 11 fallos. |
+| Previa al arreglo estructural (20 casos) | 10/20 en 33324 ms | Solo `version-rust` buscó. |
+| Tras el arreglo estructural (20 casos) | 17/20 en 46853 ms | Fallo estructural: `build_messages_for` elegía la instrucción con `search_active(cfg)`, falso en la evaluación (búsqueda inyectada), así que el modelo veía «Sin búsqueda web disponible» mientras las herramientas sí se enviaban. Arreglado pasando `search_available = search.is_some() \|\| search_active(cfg)`. |
+| Tras las correcciones de revisión (25 casos) | 22/25 en 55287 ms | Fallos: `error-rust-ownership` (literalidad «mover»/«copiar»), `fuentes-contradictorias` (citó ambas pero no dijo «contradic…») y el nuevo `quien-tradujo-quijote` (buscó pero no usó el resultado ni citó). |
 
 ## Ciclo de mantenimiento
 

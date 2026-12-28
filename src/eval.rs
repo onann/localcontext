@@ -32,6 +32,13 @@ struct Case {
     #[serde(default)]
     conversacion: Vec<CaseMessage>,
     consulta_final: String,
+    /// `true` si la consulta final es el mensaje automático de la captura
+    /// (arnés 7: siempre Rápido).
+    #[serde(default)]
+    consulta_auto: bool,
+    /// `true` en los casos añadidos tras la primera evaluación.
+    #[serde(default)]
+    nuevo: bool,
     #[serde(default)]
     resultados: Vec<CaseResult>,
     debe_buscar: bool,
@@ -125,7 +132,7 @@ fn run_case(cfg: &Config, case: &Case, index: usize) -> (bool, bool, Vec<usize>,
     messages.push(Message {
         role: "user".into(),
         text: case.consulta_final.clone(),
-        auto: false,
+        auto: case.consulta_auto,
         sources: Vec::new(),
         ..Default::default()
     });

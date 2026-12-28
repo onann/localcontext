@@ -101,13 +101,6 @@ fn fresh_lines<'a>(content: &'a str, now_secs: u64) -> Vec<&'a str> {
 mod tests {
     use super::*;
 
-    fn dir(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("lc-trace-{name}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&d);
-        fs::create_dir_all(&d).unwrap();
-        d
-    }
-
     #[test]
     fn expired_lines_are_filtered_by_ts_not_file_date() {
         // Aunque el fichero se acabe de escribir, las líneas de más de

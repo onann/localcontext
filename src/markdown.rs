@@ -74,11 +74,11 @@ pub fn label(text: &str) -> String {
 /// [`links::url_for_field`], para que ni comillas ni llaves del texto
 /// puedan romper el campo ni inyectar otro.
 fn hyperlink(out: &mut String, dest: &str, result: &str) {
-    out.push_str("{\\field{\\*\\fldinst HYPERLINK \"");
+    out.push_str("{\\field{\\*\\fldinst{HYPERLINK \"");
     out.push_str(&links::url_for_field(dest));
-    out.push_str("\"}{\\fldrslt");
+    out.push_str("\"}}{\\fldrslt{");
     out.push_str(result);
-    out.push_str("}}");
+    out.push_str("}}}");
 }
 
 struct Ctx<'a> {
@@ -122,9 +122,11 @@ fn inline(out: &mut String, s: &str, ctx: &Ctx) {
                 Some(end) => {
                     let term: String = c[i + 1..end].iter().collect();
                     if ctx.enabled && links::is_safe_http_url(&term) {
+                        // `\u8203?` (ZWJ invisible): si el resultado es
+                        // idéntico al destino, RichEdit descarta el campo.
                         let mut result = format!("\\f1\\cf{ACCENT}\\ul ");
                         result += &escaped(&term);
-                        result += "\\ul0";
+                        result += "\\u8203?\\ul0";
                         hyperlink(out, &term, &result);
                     } else if ctx.enabled && links::is_keyword_linkable(&term) {
                         let mut result = format!("\\f1\\cf{ACCENT}\\ul ");
@@ -154,7 +156,7 @@ fn inline(out: &mut String, s: &str, ctx: &Ctx) {
                         };
                         let mut result = format!("\\cf{ACCENT}\\ul ");
                         result += &escaped(&shown);
-                        result += "\\ul0";
+                        result += if visible == dest { "\\u8203?\\ul0" } else { "\\ul0" };
                         hyperlink(out, &dest, &result);
                     } else {
                         // Esquema no seguro: el texto visible, sin enlace.
@@ -184,7 +186,7 @@ fn inline(out: &mut String, s: &str, ctx: &Ctx) {
             if links::is_safe_http_url(&url) && (ctx.final_text || j < c.len() || end < j) {
                 let mut result = format!("\\cf{ACCENT}\\ul ");
                 result += &escaped(&url);
-                result += "\\ul0";
+                result += "\\u8203?\\ul0";
                 hyperlink(out, &url, &result);
             } else {
                 out.push_str(&escaped_chars(&c[i..j]));
@@ -224,10 +226,6 @@ fn markdown_link(c: &[char], start: usize) -> Option<(String, String, usize)> {
         return None;
     }
     Some((visible, dest, end + 1))
-}
-
-pub fn render(md: &str) -> String {
-    render_with(md, links::DEFAULT_BROWSER_SEARCH_URL, true)
 }
 
 pub fn render_with(md: &str, template: &str, final_text: bool) -> String {
@@ -281,7 +279,7 @@ mod tests {
 
     #[test]
     fn inline_styles() {
-        let r = render("Un **coche** `x{}` y 2 * 3 * 4, *sí*");
+        let r = render_with("Un **coche** `x{}` y 2 * 3 * 4, *sí*", T, true);
         assert!(r.contains("HYPERLINK"), "{r}");
         assert!(r.contains("x\\{\\}"), "{r}");
         assert!(r.contains("2 * 3 * 4"));
@@ -324,6 +322,9 @@ mod tests {
     fn bare_url_and_markdown_link_open_directly() {
         let r = render_with("Mira https://ejemplo.es/a?x=1&y=2. Y [el sitio](https://ejemplo.es/b)", T, true);
         assert!(r.contains(r#"HYPERLINK "https://ejemplo.es/a?x=1&y=2""#), "{r}");
+        // Resultado idéntico al destino: ZWJ invisible para que el campo
+        // no se descarte al importarlo.
+        assert!(r.contains("https://ejemplo.es/a?x=1&y=2\\u8203?"), "{r}");
         assert!(r.contains(r#"HYPERLINK "https://ejemplo.es/b""#), "{r}");
         assert!(r.contains("el sitio"), "{r}");
     }

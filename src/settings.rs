@@ -1786,6 +1786,7 @@ mod tests {
     /// y `WindowFromPoint` resolvería a la de otro proceso.
     struct TestGuard {
         _inner: std::sync::MutexGuard<'static, ()>,
+        _data: std::sync::MutexGuard<'static, ()>,
         handle: HANDLE,
     }
     impl Drop for TestGuard {
@@ -1802,7 +1803,11 @@ mod tests {
             if !handle.0.is_null() {
                 let _ = windows::Win32::System::Threading::WaitForSingleObject(handle, windows::Win32::System::Threading::INFINITE);
             }
-            TestGuard { _inner: DATA_LOCK.lock().unwrap(), handle }
+            TestGuard {
+                _inner: DATA_LOCK.lock().unwrap(),
+                _data: crate::config::TEST_DATA_LOCK.lock().unwrap_or_else(|e| e.into_inner()),
+                handle,
+            }
         }
     }
 

@@ -731,11 +731,28 @@ pub(crate) fn answer_mode_search<'a>(
         v
     } else if declared_vision_for(cfg, true) == Some(false) {
         if cancel.load(Ordering::Relaxed) {
+            let _ = shot.preserve_full(&crate::history::full_path(&conv.id));
             write_turn_trace(cfg, trace_started, mode, &[], "", &[], "cancelled");
             return;
         }
         let lock = probe_lock(&vkey);
-        let _guard = lock.lock().unwrap();
+        // Con `try_lock`: una segunda captura que espera a la sonda de la
+        // primera debe atender a «Parar» sin esperar a que acabe (hasta
+        // ~1 min si el modelo está frío).
+        let _guard = loop {
+            match lock.try_lock() {
+                Ok(guard) => break guard,
+                Err(std::sync::TryLockError::Poisoned(e)) => break e.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    if cancel.load(Ordering::Relaxed) {
+                        let _ = shot.preserve_full(&crate::history::full_path(&conv.id));
+                        write_turn_trace(cfg, trace_started, mode, &[], "", &[], "cancelled");
+                        return;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+            }
+        };
         // Otra captura pudo comprobarlo mientras esperábamos el cerrojo.
         if let Some(v) = checked_vision(cfg, &vkey) {
             v
@@ -755,6 +772,7 @@ pub(crate) fn answer_mode_search<'a>(
                 // del servidor se vea, no un «no admite imágenes».
                 VisionCheck::Error(_) => true,
                 VisionCheck::Cancelled => {
+                    let _ = shot.preserve_full(&crate::history::full_path(&conv.id));
                     write_turn_trace(cfg, trace_started, mode, &[], "", &[], "cancelled");
                     return;
                 }
@@ -1174,7 +1192,7 @@ mod tests {
         // `LOCALCOMPANION_DATA` es global al proceso: sin este cerrojo,
         // una comprobación automática podría guardar en el directorio
         // de otro test en paralelo.
-        let _guard = ANSWER_LOCK.lock().unwrap();
+        let _guards = answer_guard();
         let data = std::env::temp_dir().join(format!("lc-llm-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&data);
         std::env::set_var("LOCALCOMPANION_DATA", &data);
@@ -1247,6 +1265,9 @@ mod tests {
 
     #[test]
     fn bgra_se_suelta_antes_de_que_responda_el_servidor() {
+        // `LOCALCOMPANION_DATA` es global: sin este cerrojo, otro test
+        // puede cambiarlo a mitad de esta captura.
+        let _guards = answer_guard();
         for (w, h) in [(100u32, 100u32), (1600, 1000)] {
             let (base, received) = slow_server();
             let data = std::env::temp_dir().join(format!("lc-llm-slow-{w}-{h}-{}", std::process::id()));
@@ -1637,16 +1658,30 @@ mod tests {
     // --- Comprobación automática de visión declarada solo texto ---
 
     static ANSWER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// ANSWER_LOCK (serializa LOCALCOMPANION_DATA dentro de llm)
+    /// más el cerrojo común de config: Ajustes fija la misma variable
+    /// global y no debe hacerlo a mitad de una captura de estos tests.
+    fn answer_guard() -> (std::sync::MutexGuard<'static, ()>, std::sync::MutexGuard<'static, ()>) {
+        (
+            ANSWER_LOCK.lock().unwrap_or_else(|e| e.into_inner()),
+            crate::config::TEST_DATA_LOCK.lock().unwrap_or_else(|e| e.into_inner()),
+        )
+    }
     static DATA_COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
     fn do_answer(cfg: Config, _chat: &Fake, forced: Option<harness::Mode>, text: &str, cancel: &AtomicBool) -> Vec<String> {
+        do_answer_shot(cfg, _chat, forced, text, cancel, crate::image::Image { w: 1, h: 1, px: vec![0, 0, 0, 255] })
+    }
+
+    fn do_answer_shot(cfg: Config, _chat: &Fake, forced: Option<harness::Mode>, text: &str, cancel: &AtomicBool, img: crate::image::Image) -> Vec<String> {
         let conv = Conversation {
             id: "llm-cycle".into(),
             updated: 0,
             ocr: Some("captura".into()),
             messages: vec![crate::history::Message { role: "user".into(), text: text.into(), auto: false, ..Default::default() }],
         };
-        let shot = crate::image::Shot::new(crate::image::Image { w: 1, h: 1, px: vec![0, 0, 0, 255] });
+        let shot = crate::image::Shot::new(img);
         let events: std::sync::Mutex<Vec<String>> = Default::default();
         let emit = |e: Event| {
             let s = match e {
@@ -1678,14 +1713,14 @@ mod tests {
     }
 
     fn run_in_unique_dir(cfg: Config, chat: &Fake, forced: Option<harness::Mode>, text: &str) -> (Vec<String>, std::path::PathBuf) {
-        let _guard = ANSWER_LOCK.lock().unwrap();
+        let _guards = answer_guard();
         let data = unique_data_dir();
         let events = run_in_dir(cfg, chat, forced, text, &data);
         (events, data)
     }
 
     fn run_in_unique_dir_prepped<F: Fn(&std::path::Path)>(cfg: Config, chat: &Fake, forced: Option<harness::Mode>, text: &str, prep: F) -> (Vec<String>, std::path::PathBuf) {
-        let _guard = ANSWER_LOCK.lock().unwrap();
+        let _guards = answer_guard();
         let data = unique_data_dir();
         prep(&data);
         let events = run_in_dir(cfg, chat, forced, text, &data);
@@ -1831,7 +1866,7 @@ mod tests {
         assert_eq!(chat.requests.lock().unwrap().len(), 3);
         // Segunda captura con la misma configuración en memoria (sin
         // vision_checked): la caché de sesión comprobada evita sonda y lista.
-        let _guard = ANSWER_LOCK.lock().unwrap();
+        let _guards = answer_guard();
         let events2 = run_in_dir(cfg, &chat, None, "¿Y esto?", &data);
         assert!(events2.iter().any(|e| e == "done"), "{events2:?}");
         let reqs = chat.requests.lock().unwrap().clone();
@@ -1911,7 +1946,7 @@ mod tests {
                 let _ = stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes());
             }
         });
-        let _guard = ANSWER_LOCK.lock().unwrap();
+        let _guards = answer_guard();
         let data = unique_data_dir();
         std::env::set_var("LOCALCOMPANION_DATA", &data);
         let mut cfg = test_cfg(&format!("{base}/v1"));
@@ -1932,6 +1967,201 @@ mod tests {
         assert!(!events.iter().any(|e| e == "done" || e.starts_with("error:")), "{events:?}");
         assert!(requests.lock().unwrap().len() <= 2, "{:?}", requests.lock().unwrap());
         assert_eq!(read_saved_checked(&data, &cfg.endpoint, "test"), None);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn wide_capture_cancelled_during_probe_preserves_full_original() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let requests: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+        let seen = requests.clone();
+        std::thread::spawn(move || {
+            for i in 0..3usize {
+                let Ok((mut stream, _)) = listener.accept() else { break };
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                let mut raw = Vec::new();
+                let mut byte = [0u8; 1];
+                let mut content_len = 0usize;
+                loop {
+                    if stream.read(&mut byte).unwrap_or(0) == 0 { break; }
+                    raw.push(byte[0]);
+                    if raw.ends_with(b"\r\n\r\n") {
+                        for line in String::from_utf8_lossy(&raw).lines() {
+                            if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                        break;
+                    }
+                }
+                let mut body_bytes = vec![0u8; content_len];
+                if content_len > 0 { let _ = stream.read_exact(&mut body_bytes); }
+                raw.extend(body_bytes);
+                seen.lock().unwrap().push(String::from_utf8_lossy(&raw).into_owned());
+                let body = if i == 0 {
+                    text_only_models("test")
+                } else if i == 1 {
+                    std::thread::sleep(std::time::Duration::from_millis(1500));
+                    probe_reply("rojo y azul")
+                } else {
+                    sse(vec![content_delta("hola")])
+                };
+                let _ = stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes());
+            }
+        });
+        let _guards = answer_guard();
+        let data = unique_data_dir();
+        std::env::set_var("LOCALCOMPANION_DATA", &data);
+        let mut cfg = test_cfg(&format!("{base}/v1"));
+        cfg.use_vision = true;
+        cfg.web_search = false;
+        let cancel = AtomicBool::new(false);
+        let (events, elapsed) = std::thread::scope(|scope| {
+            let handle = scope.spawn(|| {
+                let started = std::time::Instant::now();
+                let ev = do_answer_shot(
+                    cfg.clone(),
+                    &Fake { base: base.clone(), requests: requests.clone() },
+                    None,
+                    "¿Qué es esto?",
+                    &cancel,
+                    crate::image::Image { w: 2000, h: 100, px: vec![0u8; 2000 * 100 * 4] },
+                );
+                (ev, started.elapsed())
+            });
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            cancel.store(true, Ordering::Relaxed);
+            handle.join().unwrap()
+        });
+        assert!(elapsed < std::time::Duration::from_millis(1000), "la cancelación tardó {elapsed:?}");
+        assert!(!events.iter().any(|e| e == "done" || e.starts_with("error:")), "{events:?}");
+        assert!(requests.lock().unwrap().len() <= 2, "{:?}", requests.lock().unwrap());
+        assert_eq!(read_saved_checked(&data, &cfg.endpoint, "test"), None);
+        // Cancelada durante la sonda, el original >1568 px debe quedar
+        // en el historial a su ancho original, no solo reducido.
+        let full = data.join("history").join("llm-cycle-full.png");
+        let img = crate::image::Image::from_png(&std::fs::read(&full).unwrap_or_else(|e| panic!("falta {full:?}: {e}"))).unwrap();
+        assert_eq!(img.w, 2000);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn wide_capture_cancelled_before_lock_preserves_full_original() {
+        let fake = fake_server(vec![(200, text_only_models("test"))]);
+        let mut cfg = test_cfg(&format!("{}/v1", fake.base));
+        cfg.use_vision = true;
+        cfg.web_search = false;
+        let _guards = answer_guard();
+        let data = unique_data_dir();
+        std::env::set_var("LOCALCOMPANION_DATA", &data);
+        let cancel = AtomicBool::new(true);
+        let events = do_answer_shot(
+            cfg.clone(),
+            &fake,
+            None,
+            "¿Qué es esto?",
+            &cancel,
+            crate::image::Image { w: 2000, h: 100, px: vec![0u8; 2000 * 100 * 4] },
+        );
+        assert!(!events.iter().any(|e| e == "done" || e.starts_with("error:")), "{events:?}");
+        let full = data.join("history").join("llm-cycle-full.png");
+        let img = crate::image::Image::from_png(&std::fs::read(&full).unwrap_or_else(|e| panic!("falta {full:?}: {e}"))).unwrap();
+        assert_eq!(img.w, 2000);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn second_capture_waiting_for_probe_lock_answers_cancel_promptly() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let requests: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+        let seen = requests.clone();
+        let probe_started: std::sync::Arc<AtomicBool> = Default::default();
+        let probe_started_seen = probe_started.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let seen = seen.clone();
+                let probe_started = probe_started_seen.clone();
+                std::thread::spawn(move || {
+                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                    let mut raw = Vec::new();
+                    let mut byte = [0u8; 1];
+                    let mut content_len = 0usize;
+                    loop {
+                        if stream.read(&mut byte).unwrap_or(0) == 0 { return; }
+                        raw.push(byte[0]);
+                        if raw.ends_with(b"\r\n\r\n") {
+                            for line in String::from_utf8_lossy(&raw).lines() {
+                                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                                    content_len = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                            break;
+                        }
+                    }
+                    let mut body_bytes = vec![0u8; content_len];
+                    if content_len > 0 && stream.read_exact(&mut body_bytes).is_err() { return; }
+                    raw.extend(body_bytes);
+                    let text = String::from_utf8_lossy(&raw).into_owned();
+                    seen.lock().unwrap().push(text.clone());
+                    let body = if text.contains("/models") {
+                        text_only_models("test")
+                    } else if text.contains("¿Qué dos colores") {
+                        probe_started.store(true, Ordering::Relaxed);
+                        std::thread::sleep(std::time::Duration::from_millis(1500));
+                        probe_reply("rojo y azul")
+                    } else {
+                        sse(vec![content_delta("hola")])
+                    };
+                    let _ = stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes());
+                });
+            }
+        });
+        let _guards = answer_guard();
+        let data = unique_data_dir();
+        std::env::set_var("LOCALCOMPANION_DATA", &data);
+        let mut cfg = test_cfg(&format!("{base}/v1"));
+        cfg.use_vision = true;
+        cfg.web_search = false;
+        let first_cancel = AtomicBool::new(false);
+        let second_cancel = AtomicBool::new(false);
+        let dummy = Fake { base: base.clone(), requests: requests.clone() };
+        let (first_events, second_events, second_elapsed) = std::thread::scope(|scope| {
+            let first = scope.spawn(|| {
+                do_answer(cfg.clone(), &dummy, None, "¿Qué es esto?", &first_cancel)
+            });
+            // Esperar a que la primera captura esté dentro de la sonda
+            // lenta (ya tiene el cerrojo de la sonda).
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !probe_started.load(Ordering::Relaxed) {
+                assert!(std::time::Instant::now() < deadline, "la primera captura no llegó a la sonda");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            let second = scope.spawn(|| {
+                let started = std::time::Instant::now();
+                let ev = do_answer(cfg.clone(), &dummy, None, "¿Y esto?", &second_cancel);
+                (ev, started.elapsed())
+            });
+            // La segunda debe estar ya esperando el cerrojo cuando se
+            // pulsa «Parar»: no debe esperar a que acabe la sonda.
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            second_cancel.store(true, Ordering::Relaxed);
+            let (second_events, second_elapsed) = second.join().unwrap();
+            (first.join().unwrap(), second_events, second_elapsed)
+        });
+        assert!(second_elapsed < std::time::Duration::from_millis(1000), "la segunda captura tardó en responder a «Parar»: {second_elapsed:?}");
+        assert!(!second_events.iter().any(|e| e == "done" || e.starts_with("error:")), "{second_events:?}");
+        assert!(first_events.iter().any(|e| e == "done"), "{first_events:?}");
+        let reqs = requests.lock().unwrap().clone();
+        let probes = reqs.iter().filter(|r| r.contains("¿Qué dos colores")).count();
+        let chats = reqs.iter().filter(|r| r.contains("chat/completions") && !r.contains("¿Qué dos colores")).count();
+        assert_eq!(probes, 1, "{reqs:?}");
+        assert_eq!(chats, 1, "{reqs:?}");
+        assert_eq!(read_saved_checked(&data, &cfg.endpoint, "test"), Some(true));
         let _ = std::fs::remove_dir_all(&data);
     }
 }

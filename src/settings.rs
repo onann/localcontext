@@ -5,7 +5,7 @@ use windows::{
     Win32::{
         Foundation::*,
         Graphics::Gdi::*,
-        UI::{Controls::*, HiDpi::GetDpiForWindow, Input::KeyboardAndMouse::*, Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass}, WindowsAndMessaging::*},
+        UI::{Controls::*, HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow}, Input::KeyboardAndMouse::*, Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass}, WindowsAndMessaging::*},
     },
 };
 
@@ -303,6 +303,19 @@ fn layout_providers() {
     refresh_provider_statuses();
 }
 
+/// Rectángulo exterior para que el cliente mida 720×600 a 96 ppp escalados
+/// a `dpi`. Los bordes no escalan en proporción al cliente, así que usar
+/// el tamaño exterior sugerido (o `AdjustWindowRect`, que usa el dpi del
+/// sistema) dejaba el cliente 2–14 px más pequeño y Guardar/Cancelar
+/// tocando el borde inferior. Función pura: no depende del dpi real de la
+/// ventana ni de ningún estado.
+fn window_rect_for_dpi(dpi: u32) -> RECT {
+    let mut r = RECT { left: 0, top: 0, right: scale(720, dpi), bottom: scale(600, dpi) };
+    let style = WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
+    let _ = unsafe { AdjustWindowRectExForDpi(&mut r, style, false, WINDOW_EX_STYLE(0), dpi) };
+    r
+}
+
 /// Reescala la ventana y todos sus hijos de `old_dpi` a `new_dpi`,
 /// siguiendo el rectángulo sugerido `rect`. Se usa desde `WM_DPICHANGED`
 /// (con el rectángulo y el dpi reales) y desde las pruebas (simulados):
@@ -330,9 +343,12 @@ fn rescale_to_dpi(hwnd: HWND, new_dpi: u32, rect: RECT) {
         }
         (fields, owned)
     });
-    // (1) Ventana al rectángulo sugerido y `Ui` a las fuentes nuevas,
-    //     sin borrar las antiguas todavía.
-    let _ = unsafe { SetWindowPos(hwnd, None, rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top, SWP_NOZORDER | SWP_NOACTIVATE) };
+    // (1) Ventana: `left`/`top` del rectángulo sugerido, pero ancho y
+    //     alto recalculados desde el cliente de diseño (720×600) con el
+    //     dpi nuevo: el tamaño exterior sugerido no conserva el cliente.
+    //     `Ui` pasa a las fuentes nuevas, sin borrar las antiguas todavía.
+    let outer = window_rect_for_dpi(new_dpi);
+    let _ = unsafe { SetWindowPos(hwnd, None, rect.left, rect.top, outer.right - outer.left, outer.bottom - outer.top, SWP_NOZORDER | SWP_NOACTIVATE) };
     UI.with_borrow_mut(|state| {
         if let Some(u) = state.as_mut() {
             u.dpi = new_dpi;
@@ -904,8 +920,9 @@ fn open_impl(owner: HWND, force_dpi: Option<u32>, offscreen: bool) {
         // 600 lógicos: las tres tarjetas de proveedor caben en Búsqueda
         // web (172 + 3×122) y en 1080p al 150 % hay margen tras la barra
         // de título y la de tareas (1080·1,5 = 1620 > 600·1,5 + título).
-        let mut r = RECT { left: 0, top: 0, right: s(720), bottom: s(600) };
-        let _ = AdjustWindowRect(&mut r, style, false);
+        // Exterior desde el cliente de diseño con este dpi, no con el del
+        // sistema: en pruebas se crea a 96/144 con cualquier dpi real.
+        let r = window_rect_for_dpi(dpi);
         let (w, h) = (r.right - r.left, r.bottom - r.top);
         let (x, y) = if offscreen {
             (-s(2000), -s(2000))
@@ -2002,6 +2019,20 @@ mod tests {
         assert!((a - b).abs() <= 2, "{what}: {a} frente a {b} (tolerancia 2 px)");
     }
 
+    /// Margen inferior de Guardar contra el cliente real tras el
+    /// reescalado: en simulación el marco es el del sistema (no cambia
+    /// con `new_dpi`), así que se exige el margen de diseño (8 px
+    /// lógicos) frente al cliente que de verdad hay, no un alto exacto.
+    fn assert_guardar_margen(hwnd: HWND, dpi: u32) {
+        let mut c = RECT::default();
+        unsafe { assert!(GetClientRect(hwnd, &mut c).is_ok()) };
+        let save = client_rect(hwnd, ui().unwrap().save_b);
+        assert!(
+            save.bottom <= c.bottom - scale(8, dpi) + 1,
+            "dpi {dpi}: Guardar {save:?} pierde el margen inferior del cliente {c:?}"
+        );
+    }
+
     fn assert_equivalent(from: u32, to: u32, reorder: bool) {
         write_fictional_config(None);
         open_impl(HWND::default(), Some(from), true);
@@ -2011,6 +2042,7 @@ mod tests {
             layout_providers();
         }
         rescale_to_dpi(hwnd, to, suggested_rect(to));
+        assert_guardar_margen(hwnd, to);
         let after = snapshot(hwnd);
         for (i, s) in after.iter().enumerate() {
             assert!(s.font_ok, "tras {from}->{to} (reordenar={reorder}) el hijo {i} devuelve una fuente borrada");
@@ -2022,6 +2054,7 @@ mod tests {
             PROVIDERS.with_borrow_mut(|v| v.swap(0, 2));
             layout_providers();
         }
+        assert_guardar_margen(window(), to);
         let reference = snapshot(window());
         unsafe { let _ = DestroyWindow(window()); };
         assert_eq!(after.len(), reference.len(), "{from}->{to} (reordenar={reorder}): distinto número de hijos");
@@ -2032,6 +2065,22 @@ mod tests {
             assert_close(a.rect.right, r.rect.right, &format!("{from}->{to} (reordenar={reorder}) hijo {i} right"));
             assert_close(a.rect.bottom, r.rect.bottom, &format!("{from}->{to} (reordenar={reorder}) hijo {i} bottom"));
             assert_close(a.font_h, r.font_h, &format!("{from}->{to} (reordenar={reorder}) hijo {i} altura de fuente"));
+        }
+    }
+
+    /// El rectángulo exterior calculado a mano para cada dpi debe
+    /// devolver, al restar los bordes (medidos con cliente 0), el
+    /// cliente de diseño escalado: sin depender del dpi del sistema.
+    #[test]
+    fn rectangulo_exterior_devuelve_el_cliente_de_diseno() {
+        for dpi in [96u32, 120, 144, 192] {
+            let outer = window_rect_for_dpi(dpi);
+            let mut zero = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+            let style = WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
+            let _ = unsafe { AdjustWindowRectExForDpi(&mut zero, style, false, WINDOW_EX_STYLE(0), dpi) };
+            assert_eq!(outer.right - outer.left - (zero.right - zero.left), scale(720, dpi), "dpi {dpi}: ancho de cliente");
+            assert_eq!(outer.bottom - outer.top - (zero.bottom - zero.top), scale(600, dpi), "dpi {dpi}: alto de cliente");
+            assert!(outer.left <= 0 && outer.top <= 0, "dpi {dpi}: {outer:?} no incluye bordes");
         }
     }
 

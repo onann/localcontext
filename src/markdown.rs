@@ -367,7 +367,11 @@ fn citation(out: &mut String, nums: &[usize], sources: &[Source]) {
         if !links::is_safe_http_url(&src.url) {
             continue;
         }
-        let result = format!("\\super\\cf{ACCENT} {n}\\super0");
+        // Azul explícito (`\cf2`, el mismo color de los enlaces) y tamaño
+        // fijado: `\super` solo reduce el tamaño por defecto y RichEdit
+        // lo dejaba pequeño y gris. El grupo del campo restaura el
+        // formato tras el número, así que no altera la altura de línea.
+        let result = format!("\\super\\fs18\\cf2 {n}\\super0");
         hyperlink(out, &src.url, &result);
     }
 }
@@ -504,6 +508,11 @@ fn inline(out: &mut String, s: &str, ctx: &Ctx) {
                 if ctx.literal {
                     out.push_str(&escaped_chars(&c[i..i + 3]));
                 } else if !ctx.any_valid {
+                    // Pegado a una palabra («estoSin verificar») si el
+                    // carácter anterior no es un espacio: separarlo.
+                    if i > 0 && !c[i - 1].is_whitespace() {
+                        out.push(' ');
+                    }
                     out.push_str(&format!("{{\\fs16\\cf{MUTED} Sin verificar}}"));
                 }
                 i += 3;
@@ -833,6 +842,10 @@ mod tests {
         assert!(r.contains(r#"HYPERLINK "https://uno.es""#), "{r}");
         assert!(r.contains(r#"HYPERLINK "https://dos.es""#), "{r}");
         assert!(r.contains("\\super"), "{r}");
+        // Azul explícito y tamaño fijado dentro del resultado del campo,
+        // con el destino conservado y solo el número pulsable.
+        assert!(r.contains(r"{\fldrslt{\super\fs18\cf2 1\super0}}"), "{r}");
+        assert!(r.contains(r#"HYPERLINK "https://uno.es""#), "{r}");
         assert!(!r.contains("[1]") && !r.contains("[2]"), "{r}");
         // Varias en una cita y adyacentes: mismo tratamiento.
         let r = render_with("Dato[1, 2] y otro[1][2].", T, true, &fuentes());
@@ -851,6 +864,14 @@ mod tests {
         // viéndose: solo se oculta cuando hay al menos una cita válida.
         let r = render_with("Probablemente sí[?].", T, true, &fuentes());
         assert!(r.contains("Sin verificar") && !r.contains("[?]"), "{r}");
+        // Pegado a una palabra se separa con un espacio; con espacio
+        // previo no se duplica. `strip` y `count` no cambian.
+        let r = render_with("Probablemente es esto[?].", T, true, &[]);
+        assert!(r.contains(r"esto {\fs16\cf6 Sin verificar}") && !r.contains(r"esto{\fs16"), "{r}");
+        let r = render_with("Probablemente si [?].", T, true, &[]);
+        assert!(r.contains(r"si {\fs16\cf6 Sin verificar}") && !r.contains(r"si  {"), "{r}");
+        assert_eq!(strip_citations("Probablemente es esto[?].", &[], false), "Probablemente es esto.");
+        assert_eq!(count_citations("Probablemente es esto[?].", &[], false), (0, 0));
     }
 
     #[test]

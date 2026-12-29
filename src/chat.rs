@@ -83,8 +83,6 @@ struct Chat {
     translate_text: String,
     sel_range: CHARRANGE,
     sel_text: String,
-    /// PPP adoptado al crear la ventana (solo de tests puede forzar otro).
-    dpi: u32,
 }
 
 thread_local! {
@@ -96,6 +94,10 @@ thread_local! {
     static CHAT: RefCell<Option<Chat>> = const { RefCell::new(None) };
     /// Rectángulo de la ventana al destruirla, para reaplicarlo al crearla.
     static SAVED_RECT: RefCell<Option<RECT>> = const { RefCell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
     /// PPP forzado solo por las capturas de prueba (`#[ignore]`).
     static TEST_DPI: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
@@ -105,10 +107,24 @@ fn set_test_dpi(dpi: Option<u32>) {
     TEST_DPI.with(|c| c.set(dpi));
 }
 
-/// PPP de la ventana: el guardado al crearla (o el del sistema si no hay
-/// ventana). Las capturas de prueba fuerzan 96/144 sin mover la ventana.
+/// PPP de la ventana, siempre el actual: así `WM_DPICHANGED` (que solo
+/// recrea las fuentes y reposiciona) ya ve la escala nueva en `fonts()`
+/// y `areas()` sin tener que guardar nada al crearla.
 fn dpi_of(hwnd: HWND) -> u32 {
-    with(|c| c.dpi).unwrap_or_else(|| unsafe { GetDpiForWindow(hwnd) })
+    unsafe { GetDpiForWindow(hwnd) }
+}
+
+/// PPP para crear la ventana: el del sistema, salvo que las capturas de
+/// prueba fuerzan 96/144 (solo compilado en tests).
+fn create_dpi() -> u32 {
+    #[cfg(test)]
+    {
+        TEST_DPI.with(|c| c.get()).unwrap_or_else(system_dpi)
+    }
+    #[cfg(not(test))]
+    {
+        system_dpi()
+    }
 }
 
 /// Secuencia global: ningún `gen` se repite, ni siquiera tras destruir y
@@ -357,7 +373,7 @@ fn message_rtf(m: &Message, template: &str, final_text: bool) -> String {
 fn create(owner: HWND, conv: &Conversation) -> Option<()> {
     unsafe {
         ensure_richedit();
-        let dpi = TEST_DPI.with(|c| c.get()).unwrap_or_else(system_dpi);
+        let dpi = create_dpi();
         let hwnd = CreateWindowExW(
             WS_EX_APPWINDOW, CLASS, w!("LocalCompanion"), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             CW_USEDEFAULT, CW_USEDEFAULT, scale(480, dpi), scale(680, dpi), None, None, instance(), None,
@@ -401,7 +417,7 @@ fn create(owner: HWND, conv: &Conversation) -> Option<()> {
             conv: conv.clone(), shot: None, thumb: None, status: String::new(),
             gen: next_gen(), cancel: None, partial: String::new(), pending_sources: Vec::new(), pending_direct: false, start: 0, dirty: false,
             search_template: Config::load().browser_search_url,
-            sel_range: CHARRANGE::default(), sel_text: String::new(), dpi,
+            sel_range: CHARRANGE::default(), sel_text: String::new(),
         }));
         fonts();
         if let Some(r) = SAVED_RECT.with(|s| s.borrow_mut().take()) {

@@ -324,7 +324,7 @@ try:
     # (c) Captura con texto inglés claro: aparece «Traducir»; al
     # pulsarlo, la petición sale sin tools y con el texto de
     # traducción, y el botón desaparece.
-    tk2=subprocess.Popen([sys.executable,'-c',"import ctypes;ctypes.windll.shcore.SetProcessDpiAwareness(2)\nimport tkinter as t;r=t.Tk();r.title('LCTestEnglish');r.geometry('560x220+900+300');r.attributes('-topmost',1)\nt.Label(r,text='The price is not the same and you have to pay for it, because the delivery and the service are not included',font=('Segoe UI',16),bg='white').pack(expand=1,fill='both');r.mainloop()"])
+    tk2=subprocess.Popen([sys.executable,'-c',"import ctypes;ctypes.windll.shcore.SetProcessDpiAwareness(2)\nimport tkinter as t;r=t.Tk();r.title('LCTestEnglish');r.geometry('560x220+900+300');r.attributes('-topmost',1)\nt.Label(r,text='The price is not the same and you have to pay for it, because the delivery and the service are not included',font=('Segoe UI',16),bg='white',wraplength=520).pack(expand=1,fill='both');r.mainloop()"])
     try:
         tg2=wait(lambda:u.FindWindowW(None,'LCTestEnglish'));time.sleep(.5)
         r2=W.RECT();u.GetWindowRect(tg2,C.byref(r2));R2=(r2.left+10-vx,r2.top+35-vy,r2.right-10-vx,r2.bottom-10-vy)

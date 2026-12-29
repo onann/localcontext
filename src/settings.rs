@@ -81,6 +81,9 @@ thread_local! {
     static HOVER: RefCell<HashMap<isize, bool>> = RefCell::new(HashMap::new());
     /// La nota inferior es un error (rojo suave) o información (gris).
     static NOTE_ERROR: Cell<bool> = const { Cell::new(false) };
+    /// Al cambiar de escala, (fuente base vieja, fuente base nueva) para
+    /// reaplicarla solo a los hijos que la tenían en `WM_DPICHANGED`.
+    static FONT_SWAP: Cell<(isize, isize)> = const { Cell::new((0, 0)) };
     /// Tarjetas de proveedor de la sección de búsqueda, en el orden del
     /// borrador: nada se guarda hasta pulsar «Guardar».
     static PROVIDERS: RefCell<Vec<ProviderUi>> = const { RefCell::new(Vec::new()) };
@@ -303,6 +306,17 @@ fn layout_providers() {
 
 fn set_font(h: HWND, f: HFONT) {
     send(h, WM_SETFONT, f.0 as usize, 1);
+}
+
+/// Al cambiar de escala: los hijos con la fuente base vieja reciben la
+/// nueva; los que la sobreescribieron (títulos, ayudas…) conservan la
+/// suya hasta que se recrea la ventana.
+extern "system" fn swap_base_font(child: HWND, _: LPARAM) -> BOOL {
+    let (old, new) = FONT_SWAP.with(|c| c.get());
+    if send(child, WM_GETFONT, 0, 0) == old {
+        send(child, WM_SETFONT, new as usize, 1);
+    }
+    BOOL(1)
 }
 
 fn apply_dark(hwnd: HWND) {
@@ -1529,6 +1543,44 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     && PROVIDERS.with_borrow(|v| v.iter().any(|p| p.fields.iter().any(|h| h.0 as isize == lp.0)))
                 {
                     refresh_provider_statuses();
+                }
+                return LRESULT(0);
+            }
+            WM_DPICHANGED => {
+                // Sin esto `Ui.dpi` quedaba fijado al abrir y las
+                // fuentes y el dibujo se quedaban con la escala vieja.
+                let r = &*(lp.0 as *const RECT);
+                let _ = SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+                if let Some(u) = ui() {
+                    let new_dpi = GetDpiForWindow(hwnd);
+                    if new_dpi != u.dpi {
+                        let fonts = (
+                            make_font(13, new_dpi, false),
+                            make_font(12, new_dpi, false),
+                            make_font(13, new_dpi, true),
+                            make_font(15, new_dpi, true),
+                            make_font(11, new_dpi, false),
+                            make_font(20, new_dpi, true),
+                        );
+                        let old = (u.font, u.small, u.bold, u.title_font, u.origin_font, u.section_font);
+                        UI.with_borrow_mut(|ui| {
+                            if let Some(u) = ui {
+                                u.dpi = new_dpi;
+                                u.font = fonts.0;
+                                u.small = fonts.1;
+                                u.bold = fonts.2;
+                                u.title_font = fonts.3;
+                                u.origin_font = fonts.4;
+                                u.section_font = fonts.5;
+                            }
+                        });
+                        for f in [old.0, old.1, old.2, old.3, old.4, old.5] {
+                            let _ = DeleteObject(f);
+                        }
+                        FONT_SWAP.with(|c| c.set((old.0.0 as isize, fonts.0.0 as isize)));
+                        let _ = EnumChildWindows(hwnd, Some(swap_base_font), LPARAM(0));
+                        let _ = InvalidateRect(hwnd, None, true);
+                    }
                 }
                 return LRESULT(0);
             }

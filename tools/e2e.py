@@ -502,3 +502,4 @@ finally:
             except Exception:pass
     shutil.rmtree(data,ignore_errors=True)
 print('TODO OK' if ok else 'HAY FALLOS')
+sys.exit(0 if ok else 1)

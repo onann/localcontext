@@ -83,6 +83,8 @@ struct Chat {
     translate_text: String,
     sel_range: CHARRANGE,
     sel_text: String,
+    /// PPP adoptado al crear la ventana (solo de tests puede forzar otro).
+    dpi: u32,
 }
 
 thread_local! {
@@ -94,6 +96,19 @@ thread_local! {
     static CHAT: RefCell<Option<Chat>> = const { RefCell::new(None) };
     /// Rectángulo de la ventana al destruirla, para reaplicarlo al crearla.
     static SAVED_RECT: RefCell<Option<RECT>> = const { RefCell::new(None) };
+    /// PPP forzado solo por las capturas de prueba (`#[ignore]`).
+    static TEST_DPI: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn set_test_dpi(dpi: Option<u32>) {
+    TEST_DPI.with(|c| c.set(dpi));
+}
+
+/// PPP de la ventana: el guardado al crearla (o el del sistema si no hay
+/// ventana). Las capturas de prueba fuerzan 96/144 sin mover la ventana.
+fn dpi_of(hwnd: HWND) -> u32 {
+    with(|c| c.dpi).unwrap_or_else(|| unsafe { GetDpiForWindow(hwnd) })
 }
 
 /// Secuencia global: ningún `gen` se repite, ni siquiera tras destruir y
@@ -342,7 +357,7 @@ fn message_rtf(m: &Message, template: &str, final_text: bool) -> String {
 fn create(owner: HWND, conv: &Conversation) -> Option<()> {
     unsafe {
         ensure_richedit();
-        let dpi = system_dpi();
+        let dpi = TEST_DPI.with(|c| c.get()).unwrap_or_else(system_dpi);
         let hwnd = CreateWindowExW(
             WS_EX_APPWINDOW, CLASS, w!("LocalCompanion"), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             CW_USEDEFAULT, CW_USEDEFAULT, scale(480, dpi), scale(680, dpi), None, None, instance(), None,
@@ -386,7 +401,7 @@ fn create(owner: HWND, conv: &Conversation) -> Option<()> {
             conv: conv.clone(), shot: None, thumb: None, status: String::new(),
             gen: next_gen(), cancel: None, partial: String::new(), pending_sources: Vec::new(), pending_direct: false, start: 0, dirty: false,
             search_template: Config::load().browser_search_url,
-            sel_range: CHARRANGE::default(), sel_text: String::new(),
+            sel_range: CHARRANGE::default(), sel_text: String::new(), dpi,
         }));
         fonts();
         if let Some(r) = SAVED_RECT.with(|s| s.borrow_mut().take()) {
@@ -404,7 +419,7 @@ fn create(owner: HWND, conv: &Conversation) -> Option<()> {
 
 fn fonts() {
     let Some((hwnd, input, old)) = with(|c| (c.hwnd, c.input, [c.font, c.small])) else { return };
-    let dpi = unsafe { GetDpiForWindow(hwnd) };
+    let dpi = dpi_of(hwnd);
     let (font, small) = (make_font(14, dpi, false), make_font(12, dpi, false));
     with(|c| (c.font, c.small) = (font, small));
     send(input, WM_SETFONT, font.0 as usize, 1);
@@ -438,7 +453,7 @@ fn place(hwnd: HWND, r: RECT) {
         let mut wr = RECT::default();
         let _ = GetWindowRect(hwnd, &mut wr);
         let (w, h) = ((wr.right - wr.left).min(a.right - a.left), (wr.bottom - wr.top).min(a.bottom - a.top));
-        let gap = scale(12, GetDpiForWindow(hwnd));
+        let gap = scale(12, dpi_of(hwnd));
         let x = side_x(r, a, w, gap);
         let y = r.top.min(a.bottom - h - gap).max(a.top);
         let _ = SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
@@ -461,7 +476,7 @@ fn areas(hwnd: HWND) -> Areas {
     unsafe {
         let _ = GetClientRect(hwnd, &mut c);
     }
-    let dpi = unsafe { GetDpiForWindow(hwnd) };
+    let dpi = dpi_of(hwnd);
     let s = |v| scale(v, dpi);
     let (l, r) = (s(14), c.right - s(14));
     let panel = RECT { left: l, top: c.bottom - s(14) - s(68), right: r, bottom: c.bottom - s(14) };
@@ -907,7 +922,7 @@ unsafe fn paint(hwnd: HWND) {
     let mut ps = PAINTSTRUCT::default();
     let dc = BeginPaint(hwnd, &mut ps);
     let a = areas(hwnd);
-    let dpi = GetDpiForWindow(hwnd);
+    let dpi = dpi_of(hwnd);
     round_rect(dc, &a.panel, PANEL, scale(14, dpi));
     with(|c| {
         if let Some(t) = &c.thumb {
@@ -932,7 +947,7 @@ unsafe fn paint(hwnd: HWND) {
 
 unsafe fn draw_button(d: &DRAWITEMSTRUCT) {
     let primary = d.CtlID as usize == ID_SEND;
-    let dpi = GetDpiForWindow(d.hwndItem);
+    let dpi = dpi_of(d.hwndItem);
     let back = CreateSolidBrush(if primary { PANEL } else { BG });
     FillRect(d.hDC, &d.rcItem, back);
     let _ = DeleteObject(back);
@@ -1107,7 +1122,7 @@ fn selection_button_rect(anchor: POINT, line_bottom: i32, view: RECT, bw: i32, b
 }
 
 unsafe fn place_selection_button(hwnd: HWND, view: HWND, btn: HWND, range: CHARRANGE) -> bool {
-    let dpi = GetDpiForWindow(hwnd);
+    let dpi = dpi_of(hwnd);
     let (bw, bh) = (scale(200, dpi), scale(28, dpi));
     let mut pt = POINT::default();
     let cp = if range.cpMax > range.cpMin { range.cpMax - 1 } else { range.cpMin };
@@ -1363,7 +1378,7 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             WM_GETMINMAXINFO => {
                 let m = &mut *(lp.0 as *mut MINMAXINFO);
-                let dpi = GetDpiForWindow(hwnd);
+                let dpi = dpi_of(hwnd);
                 m.ptMinTrackSize = POINT { x: scale(360, dpi), y: scale(420, dpi) };
                 return LRESULT(0);
             }
@@ -1857,5 +1872,166 @@ mod tests {
             all.extend(h.join().unwrap());
         }
         assert!(all.is_empty(), "fallos: {all:?}");
+    }
+
+    /// Vacía la cola de mensajes (pintados y notificaciones pendientes).
+    fn drain_queue() {
+        unsafe {
+            let mut m = MSG::default();
+            while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
+                let _ = TranslateMessage(&m);
+                let _ = DispatchMessageW(&m);
+            }
+        }
+    }
+
+    /// Captura el área cliente en píxeles BGRA top-down, repitiendo hasta
+    /// dos capturas idénticas (misma técnica que `settings::tests`).
+    fn capture_bits(hwnd: HWND) -> (Vec<u8>, i32, i32) {
+        unsafe {
+            let mut r = RECT::default();
+            let _ = GetClientRect(hwnd, &mut r);
+            let (w, h) = (r.right - r.left, r.bottom - r.top);
+            let info = crate::util::bitmap_info(w, h);
+            let mut bits_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+            let bmp = CreateDIBSection(HDC::default(), &info, DIB_RGB_COLORS, &mut bits_ptr, HANDLE::default(), 0).expect("sección DIB del chat");
+            let dc = CreateCompatibleDC(HDC::default());
+            let old = SelectObject(dc, bmp);
+            let mut bits = Vec::new();
+            let mut previous: Option<Vec<u8>> = None;
+            for _ in 0..5 {
+                let _ = RedrawWindow(
+                    hwnd,
+                    None,
+                    HRGN::default(),
+                    RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+                );
+                drain_queue();
+                let ok = windows::Win32::Storage::Xps::PrintWindow(
+                    hwnd,
+                    dc,
+                    windows::Win32::Storage::Xps::PW_CLIENTONLY,
+                );
+                assert!(ok.as_bool(), "PrintWindow del chat");
+                bits = std::slice::from_raw_parts(bits_ptr as *const u8, (w * h * 4) as usize).to_vec();
+                if previous.as_ref() == Some(&bits) {
+                    break;
+                }
+                previous = Some(bits.clone());
+            }
+            SelectObject(dc, old);
+            let _ = DeleteObject(bmp);
+            let _ = DeleteDC(dc);
+            (bits, w, h)
+        }
+    }
+
+    fn capture_png(hwnd: HWND, path: &std::path::Path) {
+        let (mut bits, w, h) = capture_bits(hwnd);
+        for px in bits.as_chunks_mut::<4>().0 {
+            px.swap(0, 2);
+            px[3] = 255;
+        }
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let mut f = std::fs::File::create(path).expect("PNG del chat");
+        let mut enc = png::Encoder::new(&mut f, w as u32, h as u32);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut wr = enc.write_header().expect("cabecera PNG del chat");
+        wr.write_image_data(&bits).expect("datos PNG del chat");
+    }
+
+    fn msg(role: &str, text: &str, sources: Vec<crate::history::Source>) -> Message {
+        Message { role: role.into(), text: text.into(), sources, ..Message::default() }
+    }
+
+    fn close_chat() {
+        // `destroy_chat` vacía `CHAT` y destruye la ventana: sin él,
+        // `open` reutilizaría el `hwnd` muerto de la captura anterior.
+        destroy_chat();
+        drain_queue();
+    }
+
+    #[ignore = "genera PNG de las capturas de interfaz en target/ui"]
+    #[test]
+    fn chat_screenshots() {
+        use crate::history::Source;
+        // Datos ficticios y temporales: nunca la carpeta real del usuario.
+        // La clase solo se registra en `main()`: aquí, una vez, como allí.
+        unsafe {
+            let _ = RegisterClassW(&WNDCLASSW {
+                lpfnWndProc: Some(wndproc),
+                hInstance: instance(),
+                hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+                lpszClassName: CLASS,
+                ..Default::default()
+            });
+        }
+        let data_dir = std::env::temp_dir().join(format!("localcompanion-chat-screenshots-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&data_dir);
+        std::env::set_var("LOCALCOMPANION_DATA", &data_dir);
+        let dir = std::path::Path::new("target/ui");
+        for (name, dpi) in [("96", 96u32), ("144", 144)] {
+            // (a) Cita válida: el número se pinta como superíndice.
+            let mut conv = Conversation::new();
+            conv.ocr = Some("El precio es el mismo y no tienes que pagar por eso".into());
+            conv.messages = vec![
+                msg("user", "¿Qué es París?", Vec::new()),
+                msg(
+                    "assistant",
+                    "París es la capital de Francia[1].",
+                    vec![Source { number: 1, title: "París — ejemplo".into(), url: "https://ejemplo.test/paris".into() }],
+                ),
+            ];
+            set_test_dpi(Some(dpi));
+            open(HWND::default(), conv, Arc::new(Shot::new(Image { w: 1, h: 1, px: vec![0, 0, 0, 255] })), None);
+            let hwnd = with(|c| c.hwnd).expect("ventana de chat con cita");
+            unsafe {
+                let _ = SetWindowPos(hwnd, None, -2000, -2000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+            drain_queue();
+            capture_png(hwnd, &dir.join(format!("chat-cita-{name}dpi.png")));
+            close_chat();
+
+            // (b) «[?]» sin fuentes válidas: «Sin verificar».
+            let mut conv = Conversation::new();
+            conv.ocr = Some("El precio es el mismo y no tienes que pagar por eso".into());
+            conv.messages = vec![
+                msg("user", "¿Seguro que es verdad?", Vec::new()),
+                msg("assistant", "Probablemente es esto[?].", Vec::new()),
+            ];
+            set_test_dpi(Some(dpi));
+            open(HWND::default(), conv, Arc::new(Shot::new(Image { w: 1, h: 1, px: vec![0, 0, 0, 255] })), None);
+            let hwnd = with(|c| c.hwnd).expect("ventana de chat sin verificar");
+            unsafe {
+                let _ = SetWindowPos(hwnd, None, -2000, -2000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+            drain_queue();
+            capture_png(hwnd, &dir.join(format!("chat-sinverificar-{name}dpi.png")));
+            close_chat();
+
+            // (c) OCR en inglés claro: aparece el botón «Traducir».
+            let mut conv = Conversation::new();
+            conv.ocr = Some(
+                "The price is not the same and you have to pay for it, because the delivery and the service are not included".into(),
+            );
+            conv.messages = vec![
+                msg("user", "¿Qué pone?", Vec::new()),
+                msg("assistant", "Es un texto en inglés.", Vec::new()),
+            ];
+            set_test_dpi(Some(dpi));
+            open(HWND::default(), conv, Arc::new(Shot::new(Image { w: 1, h: 1, px: vec![0, 0, 0, 255] })), None);
+            let hwnd = with(|c| c.hwnd).expect("ventana de chat con botón Traducir");
+            unsafe {
+                let _ = SetWindowPos(hwnd, None, -2000, -2000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+            drain_queue();
+            capture_png(hwnd, &dir.join(format!("chat-traducir-{name}dpi.png")));
+            close_chat();
+        }
+        set_test_dpi(None);
+        let _ = std::fs::remove_dir_all(&data_dir);
     }
 }

@@ -10,7 +10,7 @@ Uso: python tools\\e2e.py target\\release\\localcompanion.exe
 Aviso: abre ventanas y toma el foco durante menos de un minuto.
 """
 
-import ctypes as C,ctypes.wintypes as W,json,os,sys,time,threading,subprocess,struct,zlib,shutil,base64,glob
+import ctypes as C,ctypes.wintypes as W,json,os,sys,time,threading,subprocess,struct,zlib,shutil,base64,glob,re
 from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 u=C.WinDLL('user32',use_last_error=True);g=C.WinDLL('gdi32');k=C.WinDLL('kernel32')
 u.SetProcessDpiAwarenessContext.argtypes=[C.c_void_p];u.SetProcessDpiAwarenessContext(C.c_void_p(-4))
@@ -55,7 +55,7 @@ BM_GETCHECK=240;BM_SETCHECK=241
 PW_RENDERFULLCONTENT=2
 VK_DOWN=40;VK_ESCAPE=27;VK_LEFT=37;VK_RETURN=13;VK_RIGHT=39;VK_SHIFT=16;VK_UP=38
 SM_CXSCREEN=0;SM_CYSCREEN=1;SM_CXVIRTUALSCREEN=78;SM_CYVIRTUALSCREEN=79;SM_XVIRTUALSCREEN=76;SM_YVIRTUALSCREEN=77
-ID_CHECK=21;ID_SEND=10
+ID_CHECK=21;ID_SEND=10;ID_TRANSLATE=14
 def desktop_name(desktop):
     # Nombre de un escritorio abierto (UOI_NAME = 2, no 4). No cierra el
     # handle: lo hace quien lo abrió. Devuelve None si no se puede leer.
@@ -124,13 +124,13 @@ def shot(h,name):
     rgb=bytearray(w*hh*3);rgb[0::3]=p[2::4];rgb[1::3]=p[1::4];rgb[2::3]=p[0::4]
     c=lambda t,x:struct.pack('>I',len(x))+t+x+struct.pack('>I',zlib.crc32(t+x))
     open(os.path.join(out,name),'wb').write(b'\x89PNG\r\n\x1a\n'+c(b'IHDR',struct.pack('>IIBBBBB',w,hh,8,2,0,0,0))+c(b'IDAT',zlib.compress(b''.join(b'\0'+bytes(rgb[i*w*3:(i+1)*w*3]) for i in range(hh))))+c(b'IEND',b''))
-reqs=[];search_reqs=[];ANS="## Seat Ibiza (2021)\nEs un **Seat Ibiza** de quinta generación, acabado `FR`.\n\n- Motor probable: **1.0 TSI** de 110 CV\n- Precio de segunda mano: 14.000–17.000 €\n\n1. Mira la matrícula\n2. Consulta https://www.seat.es para más datos 🚗\n";SEARCH_ANS="Respuesta tras buscar: la capital de Francia es París.\n";VS_ANS="El editor es **Visual Studio** y sirve para programar.\n"
+reqs=[];search_reqs=[];ANS="## Seat Ibiza (2021)\nEs un **Seat Ibiza** de quinta generación, acabado `FR`.\n\n- Motor probable: **1.0 TSI** de 110 CV\n- Precio de segunda mano: 14.000–17.000 €\n\n1. Mira la matrícula\n2. Consulta https://www.seat.es para más datos 🚗\n";SEARCH_ANS="Respuesta tras buscar: la capital de Francia es París[1].\n";VS_ANS="El editor es **Visual Studio** y sirve para programar.\n";UNV_ANS="Probablemente es esto[?].\n"
 class Hd(BaseHTTPRequestHandler):
     protocol_version='HTTP/1.1'
     def log_message(s,*a):pass
     def js(s,c,o):
         b=json.dumps(o).encode();s.send_response(c);s.send_header('Content-Length',str(len(b)));s.end_headers();s.wfile.write(b)
-    def do_GET(s):s.js(200,{"data":[{"id":"vis","architecture":{"input_modalities":["text","image"]}},{"id":"txt"},{"id":"decl","architecture":{"input_modalities":["text"]}}]})
+    def do_GET(s):s.js(200,{"data":[{"id":"vis","architecture":{"input_modalities":["text","image"]}},{"id":"txt"},{"id":"decl","architecture":{"input_modalities":["text"]}},{"id":"unv","architecture":{"input_modalities":["text","image"]}}]})
     def do_POST(s):
         b=json.loads(s.rfile.read(int(s.headers['Content-Length'])));b['_auth']=s.headers.get('Authorization')
         if s.path.rstrip('/').endswith('/v2/search'):
@@ -142,7 +142,7 @@ class Hd(BaseHTTPRequestHandler):
             # probe_vision (llm.rs): sin streaming, con imagen. Solo vis la ve.
             if m=='vis':return s.js(200,{"choices":[{"message":{"content":"rojo y azul"}}]})
             return s.js(500,{"error":{"message":"image input is not supported - hint: you may need to provide the mmproj"}})
-        if m not in('vis','slow','vs') and img:return s.js(500,{"error":{"message":"image input is not supported - hint: you may need to provide the mmproj"}})
+        if m not in('vis','slow','vs','unv') and img:return s.js(500,{"error":{"message":"image input is not supported - hint: you may need to provide the mmproj"}})
         if b.get('tools') and not any(m2.get('role')=='tool' for m2 in b['messages']):
             s.send_response(200);s.send_header('Transfer-Encoding','chunked');s.end_headers()
             def w(x):s.wfile.write(b'%x\r\n'%len(x)+x+b'\r\n');s.wfile.flush()
@@ -151,7 +151,7 @@ class Hd(BaseHTTPRequestHandler):
                 w(b'data: [DONE]\n\n');s.wfile.write(b'0\r\n\r\n')
             except OSError:reqs.append('closed')
             return
-        text=SEARCH_ANS if b.get('tools') else (VS_ANS if m=='vs' else ANS)
+        text=SEARCH_ANS if b.get('tools') else (VS_ANS if m=='vs' else (UNV_ANS if m=='unv' else ANS))
         s.send_response(200);s.send_header('Transfer-Encoding','chunked');s.end_headers()
         def w(x):s.wfile.write(b'%x\r\n'%len(x)+x+b'\r\n');s.wfile.flush()
         n=600 if m=='slow' else 1
@@ -213,14 +213,15 @@ def outside_diff(before,after,sel,infl=3):
                     n+=1
                     if first is None:first=(x,y)
     return n,first
-def capture(cancel=False,drag=False):
+def capture(cancel=False,drag=False,rect=None):
     check_fullscreen()
     if time.time()>DEADLINE:sys.exit('TIEMPO AGOTADO: límite global de 100 s alcanzado; cerrando todo')
     t=time.time();u.PostMessageW(main,WM_APP_CAPTURE,0,0);o=wait(ov);ms=round((time.time()-t)*1000)
     if cancel:u.PostMessageW(o,WM_KEYDOWN,VK_ESCAPE,0);return wait(lambda:not ov())
+    if rect is None:rect=R
     if drag:
         u.UpdateWindow(o);before=grab(o);mem('selector abierto')
-        pts=[(R[0],R[1]),(R[0]+30,R[1]+20),(R[2]-25,R[3]-20),(R[0]-25,R[1]-15),(R[2],R[3])]
+        pts=[(rect[0],rect[1]),(rect[0]+30,rect[1]+20),(rect[2]-25,rect[3]-20),(rect[0]-25,rect[1]-15),(rect[2],rect[3])]
         u.PostMessageW(o,WM_LBUTTONDOWN,1,L(*pts[0]));time.sleep(.08)
         u.PostMessageW(o,WM_MOUSEMOVE,1,L(*pts[1]));time.sleep(.08);u.UpdateWindow(o);mid=grab(o)
         nd,first=outside_diff(before,mid,norm(pts[0],pts[1]))
@@ -232,8 +233,8 @@ def capture(cancel=False,drag=False):
         inside=((R[0]+R[2])//2,(R[1]+R[3])//2);fb,fa=px(before,*inside),px(after,*inside)
         check('selector: dentro sin oscurecer',sum(fa[:3])>=sum(fb[:3]) and (sum(fa[:3])>sum(fb[:3]) or fb[:3]==b'\x00\x00\x00'),f'{fb} vs {fa}')
     else:
-        u.PostMessageW(o,WM_LBUTTONDOWN,1,L(R[0],R[1]));u.PostMessageW(o,WM_MOUSEMOVE,1,L(R[2],R[3]))
-    u.PostMessageW(o,WM_LBUTTONUP,0,L(R[2],R[3]));wait(lambda:not ov());wait(vis);return ms
+        u.PostMessageW(o,WM_LBUTTONDOWN,1,L(rect[0],rect[1]));u.PostMessageW(o,WM_MOUSEMOVE,1,L(rect[2],rect[3]))
+    u.PostMessageW(o,WM_LBUTTONUP,0,L(rect[2],rect[3]));wait(lambda:not ov());wait(vis);return ms
 def txt(h):
     n=u.SendMessageW(h,WM_GETTEXTLENGTH,0,None);b=C.create_unicode_buffer(n+1);u.SendMessageW(h,WM_GETTEXT,n+1,b);return b.value
 view=lambda:txt(u.FindWindowExW(chat(),None,'RICHEDIT50W',None));inp=lambda:u.FindWindowExW(chat(),None,'Edit',None)
@@ -276,6 +277,10 @@ EM_SETSEL=177
 u.GetDlgCtrlID.argtypes=[C.c_void_p];u.GetDlgCtrlID.restype=C.c_uint
 def sel_btn_hwnd():
     return by_text(chat(),'Button','Buscar en el navegador')
+# Botón «Traducir» (ID_TRANSLATE=14, src/chat.rs): sin WS_VISIBLE al
+# crear; layout() lo muestra solo cuando el OCR detecta otro idioma.
+tr_btn=lambda:by_text(chat(),'Button','Traducir')
+tr_visible=lambda:bool(tr_btn()) and u.IsWindowVisible(tr_btn())
 def set_selection(cpmin,cpmax):
     return u.SendMessageW(u.FindWindowExW(chat(),None,'RICHEDIT50W',None),EM_SETSEL,cpmin,cpmax)
 class MENUITEMINFOW(C.Structure):
@@ -310,7 +315,28 @@ try:
     conf('vis',web_search=True,firecrawl_url=f'http://127.0.0.1:{srv.server_port}',search_providers=[{'id':'firecrawl','enabled':True},{'id':'tavily','enabled':False},{'id':'camofox','enabled':False}]);n=len(reqs);capture();check('búsqueda: ciclo completo',wait(lambda:len(search_reqs)>=1 and len(reqs)>=n+2 and 'París' in view() and idle()),f'reqs={reqs[n:]} search={search_reqs}')
     check('búsqueda: consulta sin imagen ni OCR',bool(search_reqs) and search_reqs[-1].get('query')=='capital de Francia' and set(search_reqs[-1])=={'query','limit','_auth'} and 'data:image' not in json.dumps(search_reqs[-1]) and 'E0599' not in json.dumps(search_reqs[-1]) and '<captura>' not in json.dumps(search_reqs[-1]),search_reqs[-1:] if search_reqs else '')
     check('búsqueda: resultado vuelve al modelo',len(reqs)>n+1 and any(m.get('role')=='tool' and 'ejemplo.test/paris' in str(m.get('content','')) for m in reqs[n+1].get('messages',[])),reqs[n+1:] if len(reqs)>n+1 else '')
+    # (a) La respuesta tras buscar cita «[1]»: en la vista se ve el
+    # número como superíndice, sin corchetes y sin la URL escrita.
+    check('cita [1]: número visible sin corchetes ni URL',wait(lambda:re.search(r'París\s*1',view()) and idle()) and '[1]' not in view() and 'ejemplo.test' not in view() and 'https://' not in view(),view())
     conf('vis',web_search=False);n2=len(reqs);capture();check('sin búsqueda no hay tools',wait(lambda:len(reqs)>n2 and idle()) and 'tools' not in reqs[-1] and 'buscar_web' not in reqs[-1]['messages'][0]['content'],reqs[-1:] if reqs else '')
+    # (b) «[?]» sin buscar ni fuentes: se ve «Sin verificar».
+    conf('unv',web_search=False);capture();check('[?] sin buscar muestra «Sin verificar»',wait(lambda:'Sin verificar' in view() and idle()) and '[?]' not in view(),view())
+    # (c) Captura con texto inglés claro: aparece «Traducir»; al
+    # pulsarlo, la petición sale sin tools y con el texto de
+    # traducción, y el botón desaparece.
+    tk2=subprocess.Popen([sys.executable,'-c',"import ctypes;ctypes.windll.shcore.SetProcessDpiAwareness(2)\nimport tkinter as t;r=t.Tk();r.title('LCTestEnglish');r.geometry('560x220+900+300');r.attributes('-topmost',1)\nt.Label(r,text='The price is not the same and you have to pay for it, because the delivery and the service are not included',font=('Segoe UI',16),bg='white').pack(expand=1,fill='both');r.mainloop()"])
+    try:
+        tg2=wait(lambda:u.FindWindowW(None,'LCTestEnglish'));time.sleep(.5)
+        r2=W.RECT();u.GetWindowRect(tg2,C.byref(r2));R2=(r2.left+10-vx,r2.top+35-vy,r2.right-10-vx,r2.bottom-10-vy)
+        conf('vis',web_search=False);capture(rect=R2)
+        check('inglés: aparece el botón «Traducir»',wait(lambda:tr_visible() and idle()))
+        n3=len(reqs);u.PostMessageW(chat(),WM_COMMAND,BN_CLICKED<<16|ID_TRANSLATE,tr_btn())
+        check('«Traducir»: petición sin tools y con el texto de traducción',wait(lambda:len(reqs)>n3 and idle()) and 'tools' not in reqs[-1] and any('Tradúcelo al' in str(m.get('content','')) for m in reqs[-1].get('messages',[]) if m.get('role')=='user'),reqs[-1:] if reqs else '')
+        check('«Traducir»: el botón desaparece',not tr_visible())
+    finally:
+        tk2.kill()
+    # (d) Texto español: el botón no aparece.
+    conf('vis');capture();check('español: no aparece «Traducir»',wait(lambda:idle() and not tr_visible()) and not tr_visible(),view())
     conf('vs');capture();check('respuesta con enlace de palabra clave',wait(lambda:'Visual Studio' in view() and idle()),view())
     # El destino del enlace «Visual Studio» no se lee aquí (callback
     # EDITSTREAM entre procesos); lo cubre el test de Rust citado arriba.

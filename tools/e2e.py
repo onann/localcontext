@@ -208,17 +208,39 @@ def wait(f,t=8):
         if r:return r
         time.sleep(.03)
     return None
+def window_pid(h):
+    p=C.c_uint();u.GetWindowThreadProcessId(h,C.byref(p));return p.value
+def app_pid():
+    # PID de la app de prueba *actual*: `app` se reasigna al reiniciarla.
+    a=globals().get('app')
+    return a.pid if a is not None else None
+def find_top(cls=None,title=None,pid=None):
+    # Única búsqueda de nivel superior: recorre con FindWindowExW y
+    # acepta solo ventanas del PID pedido (por defecto, el de la app
+    # de prueba actual). Nunca una ventana del usuario ni de otra
+    # instancia, aunque la clase o el título coincidan.
+    if pid is None:pid=app_pid()
+    out=[];prev=None
+    while True:
+        nxt=u.FindWindowExW(None,prev,cls,title)
+        if not nxt:return out
+        prev=nxt
+        if pid is not None and window_pid(nxt)!=pid:continue
+        out.append(nxt)
+    return out
+def find_one(cls=None,title=None,pid=None):
+    r=find_top(cls,title,pid);return r[0] if r else None
 if '--selftest-dialogo' not in sys.argv[1:]:
     tk=subprocess.Popen([sys.executable,'-c',"import ctypes;ctypes.windll.shcore.SetProcessDpiAwareness(2)\nimport tkinter as t;r=t.Tk();r.title('LCTestTarget');r.geometry('520x220+300+300');r.attributes('-topmost',1)\nt.Label(r,text='Error E0599: metodo no encontrado\\nFactura 48213  Total 129,95',font=('Segoe UI',16),bg='white').pack(expand=1,fill='both');r.mainloop()"])
-    conf('vis');t0=time.time();app=subprocess.Popen([exe],env={**os.environ,'LOCALCOMPANION_DATA':data});APP_PID=app.pid
-    main=wait(lambda:u.FindWindowW('LocalCompanionMain','LocalCompanion-test'));print('arranque ms',round((time.time()-t0)*1000))
-    tg=wait(lambda:u.FindWindowW(None,'LCTestTarget'));time.sleep(.5)
+    conf('vis');t0=time.time();app=subprocess.Popen([exe],env={**os.environ,'LOCALCOMPANION_DATA':data})
+    main=wait(lambda:find_one('LocalCompanionMain','LocalCompanion-test'));print('arranque ms',round((time.time()-t0)*1000))
+    tg=wait(lambda:find_one(title='LCTestTarget',pid=tk.pid));time.sleep(.5)
     vx,vy=u.GetSystemMetrics(SM_XVIRTUALSCREEN),u.GetSystemMetrics(SM_YVIRTUALSCREEN);r=W.RECT();u.GetWindowRect(tg,C.byref(r));R=(r.left+10-vx,r.top+35-vy,r.right-10-vx,r.bottom-10-vy)
     class MC(C.Structure):_fields_=[('cb',C.c_uint),('f',C.c_uint)]+[(f'x{i}',C.c_size_t) for i in range(8)]+[('priv',C.c_size_t)]
     def mem(tag):
         m=MC();m.cb=C.sizeof(m);C.WinDLL('psapi').GetProcessMemoryInfo(C.c_void_p(int(app._handle)),C.byref(m),m.cb);print(f'memoria {tag}: WS {m.x1/1048576:.1f} MB, privada {m.priv/1048576:.1f} MB, pico privada {m.x7/1048576:.1f} MB (PeakPagefileUsage)')
     mem('reposo')
-ov=lambda:u.FindWindowW('LocalCompanionOverlay',None);chat=lambda:u.FindWindowW('LocalCompanionChat',None);vis=lambda:chat() and u.IsWindowVisible(chat())
+ov=lambda:find_one('LocalCompanionOverlay');chat=lambda:find_one('LocalCompanionChat');vis=lambda:chat() and u.IsWindowVisible(chat())
 L=lambda x,y:(y&0xffff)<<16|(x&0xffff)
 def norm(a,b):return (min(a[0],b[0]),min(a[1],b[1]),max(a[0],b[0]),max(a[1],b[1]))
 def outside_diff(before,after,sel,infl=3):
@@ -282,8 +304,6 @@ def children(h,cls):
         if not nxt:return out
         out.append(nxt);prev=nxt
 def by_text(h,cls,text):return next((c for c in children(h,cls) if txt(c)==text),None)
-def window_pid(h):
-    p=C.c_uint();u.GetWindowThreadProcessId(h,C.byref(p));return p.value
 def window_owner(h):return u.GetWindow(h,GW_OWNER)
 def class_of(h):
     buf=C.create_unicode_buffer(256);u.GetClassNameW(h,buf,256);return buf.value
@@ -296,19 +316,12 @@ def descendants(h):
         out.append(c);out.extend(descendants(c))
     return out
 def find_file_dialog(owner=None,pid=None):
-    # Solo diálogos visibles de clase `#32770` de ESTE proceso y con el
-    # chat como propietario: nunca el Explorador (`CabinetWClass`) ni un
-    # diálogo de otra aplicación. Al no encontrar uno, se sigue mirando
-    # el resto de clases/ventanas: no se sale en la primera.
-    prev=None
-    while True:
-        nxt=u.FindWindowExW(None,prev,'#32770',None)
-        if not nxt:return None
-        prev=nxt
-        if not u.IsWindowVisible(nxt):continue
-        if owner is not None and window_owner(nxt)!=owner:continue
-        if pid is not None and window_pid(nxt)!=pid:continue
-        return nxt
+    # Solo diálogos visibles de clase `#32770` de ESTE proceso (el PID
+    # actual de la app de prueba si no se da) y con el chat como
+    # propietario: nunca el Explorador (`CabinetWClass`) ni un diálogo
+    # de otra aplicación o de otra instancia. Se revisan todos los
+    # candidatos: no se sale en el primero que no sirva.
+    return next((h for h in find_top('#32770',pid=pid) if u.IsWindowVisible(h) and (owner is None or window_owner(h)==owner)),None)
 def filename_edit(dlg):
     # El Edit del nombre vive dentro de su ComboBox; la barra de
     # dirección y el buscador son ComboBox anteriores. Se elige el
@@ -456,12 +469,7 @@ def press_and_highlight(hwin,hmenu,target,max_press):
         if wait_highlighted(hmenu,target,timeout=.6):return True
         u.PostMessageW(hwin,WM_KEYDOWN,VK_DOWN,0);time.sleep(.25)
     return wait_highlighted(hmenu,target,timeout=.6)
-def menu_windows():
-    out=[];prev=None
-    while True:
-        nxt=u.FindWindowExW(None,prev,'#32768',None)
-        if not nxt:return out
-        out.append(nxt);prev=nxt
+def menu_windows():return find_top('#32768')
 def card_title(st):
     c=vision_card(st);return txt(c) if c else ''
 def read_cfg():return json.load(open(os.path.join(data,'config.json'),encoding='utf8'))
@@ -475,7 +483,7 @@ def selftest_dialog_search():
         h=u.CreateWindowExW(0,cls,text,style,-2000,-2000,100,30,parent,None,None,None)
         if id_:u.SetWindowLongPtrW(h,GWLP_ID,id_)
         return h
-    owner=mk(None,'Static','propietario',WS_POPUP);other=mk(None,'Static','otro',WS_POPUP)
+    owner=mk(None,'Static','propietario',WS_POPUP|WS_VISIBLE);other=mk(None,'Static','otro',WS_POPUP|WS_VISIBLE)
     other_dlg=mk(other,'#32770','otro diálogo',WS_POPUP|WS_VISIBLE)
     dlg=mk(owner,'#32770','diálogo propio',WS_POPUP|WS_VISIBLE)
     addr=mk(dlg,'ComboBox','',WS_CHILD|WS_VISIBLE|WS_VSCROLL|2);addr_edit=children(addr,'Edit')[0]
@@ -497,6 +505,19 @@ def selftest_dialog_search():
         assert dialog_checkboxes(dlg)==[box], 'la casilla anidada no se encuentra'
         assert box in descendants(dlg) and name_edit in descendants(dlg), 'descendants no es recursivo'
         assert press_dialog_id(dlg,IDOK) and not press_dialog_id(dlg,99), 'pulsar por ID no localiza los botones'
+        # Señuelo de la misma clase `#32770` en otro proceso, con el
+        # mismo propietario: el filtro de PID debe excluirlo aunque
+        # clase, título y propietario no lo distingan.
+        decoy=subprocess.Popen([sys.executable,'-c',f"import ctypes,time;u=ctypes.windll.user32;u.CreateWindowExW.argtypes=[ctypes.c_uint,ctypes.c_wchar_p,ctypes.c_wchar_p,ctypes.c_uint,ctypes.c_int,ctypes.c_int,ctypes.c_int,ctypes.c_int,ctypes.c_void_p,ctypes.c_void_p,ctypes.c_void_p,ctypes.c_void_p];u.CreateWindowExW.restype=ctypes.c_void_p\nu.ShowWindow.argtypes=[ctypes.c_void_p,ctypes.c_int];h=u.CreateWindowExW(0,'#32770','diálogo señuelo',0x80000000|0x10000000,-2000,-2000,100,30,{owner},None,None,None)\nu.ShowWindow(h,5)\ntime.sleep(10)"])
+        try:
+            d=wait(lambda:find_one('#32770',pid=decoy.pid),t=5)
+            assert d, 'no se localiza el señuelo por PID'
+            assert d not in find_top('#32770',pid=os.getpid()), 'find_top no filtra por PID'
+            # Windows oculta el popup ajeno hasta que el propietario se
+            # activa, así que aquí solo se exige que no se confunda
+            # con el diálogo propio (la visibilidad no se puede forzar).
+            assert find_file_dialog(owner,os.getpid())==dlg, 'find_file_dialog acepta el señuelo de otro proceso'
+        finally:decoy.kill()
         print('selftest diálogo OK')
     finally:
         for h in (dlg,other_dlg,owner,other):u.DestroyWindow(h)
@@ -525,6 +546,7 @@ try:
     def saved_pngs():return sorted(glob.glob(guardados+'/Captura *.png'))
     u.PostMessageW(chat(),WM_COMMAND,BN_CLICKED<<16|ID_SAVE,save_btns()['Guardar'])
     check('Guardar escribe PNG en save_dir',wait(lambda:len(saved_pngs())==1 and open(saved_pngs()[0],'rb').read(8)==b'\x89PNG\r\n\x1a\n'),str(saved_pngs()))
+    shot(chat(),'guardada.png') # Con el aviso «Guardada en …» en la barra de estado.
     primero=open(saved_pngs()[0],'rb').read() if saved_pngs() else b''
     u.PostMessageW(chat(),WM_COMMAND,BN_CLICKED<<16|ID_SAVE,save_btns()['Guardar'])
     check('Guardar sin sobrescribir: segundo fichero distinto',wait(lambda:len(saved_pngs())==2 and open(saved_pngs()[0],'rb').read()==primero),str(saved_pngs()))
@@ -535,7 +557,7 @@ try:
         dlg=None
         try:
             u.PostMessageW(chat(),WM_COMMAND,BN_CLICKED<<16|ID_SAVE_AS,save_btns()['Guardar como…'])
-            dlg=wait(lambda:find_file_dialog(chat(),APP_PID),t=6)
+            dlg=wait(lambda:find_file_dialog(chat()),t=6)
             if not dlg:return False,'sin diálogo de nuestro chat (filtro PID/propietario)'
             edit=filename_edit(dlg)
             if not edit:return False,'Edit del nombre no localizado: '+diagnose_dialog(dlg)
@@ -562,8 +584,8 @@ try:
     check('«Guardar como…» con casilla fija save_dir',ok_casilla and read_cfg().get('save_dir')==as_dir,diag_casilla or str(read_cfg().get('save_dir')))
     n_as=len(glob.glob(as_dir+'/*.png'))
     u.PostMessageW(chat(),WM_COMMAND,BN_CLICKED<<16|ID_SAVE_AS,save_btns()['Guardar como…'])
-    dlg=wait(lambda:find_file_dialog(chat(),APP_PID),t=6)
-    check('«Guardar como…» cancelar no escribe',bool(dlg) and press_dialog_id(dlg,IDCANCEL) and wait(lambda:not find_file_dialog(chat(),APP_PID) and vis(),t=6) and len(glob.glob(as_dir+'/*.png'))==n_as)
+    dlg=wait(lambda:find_file_dialog(chat()),t=6)
+    check('«Guardar como…» cancelar no escribe',bool(dlg) and press_dialog_id(dlg,IDCANCEL) and wait(lambda:not find_file_dialog(chat()) and vis(),t=6) and len(glob.glob(as_dir+'/*.png'))==n_as)
     if CLIPBOARD:
         u.PostMessageW(chat(),WM_COMMAND,BN_CLICKED<<16|ID_COPY_CAPTURE,save_btns()['Copiar'])
         ok_clip=wait(lambda:(clipboard_corners() or (False,))[0],t=6)
@@ -577,7 +599,7 @@ try:
         w3=min(1800,u.GetSystemMetrics(SM_CXVIRTUALSCREEN)-20)
         tk3=subprocess.Popen([sys.executable,'-c',f"import ctypes;ctypes.windll.shcore.SetProcessDpiAwareness(2)\nimport tkinter as t;r=t.Tk();r.title('LCTestWide');r.geometry('{w3}x260+10+10');r.attributes('-topmost',1)\nt.Label(r,text='Factura 48213',font=('Segoe UI',16),bg='white').pack(expand=1,fill='both');r.mainloop()"])
         try:
-            tg3=wait(lambda:u.FindWindowW(None,'LCTestWide'));time.sleep(.5)
+            tg3=wait(lambda:find_one(title='LCTestWide',pid=tk3.pid));time.sleep(.5)
             r3=W.RECT();u.GetWindowRect(tg3,C.byref(r3));R3=(r3.left+10-vx,r3.top+35-vy,r3.right-10-vx,r3.bottom-10-vy)
             conf('vis',save_dir=as_dir);capture(rect=R3)
             check('captura ancha responde',wait(lambda:'para más datos' in view() and idle()),view())
@@ -624,7 +646,7 @@ try:
     # traducción, y el botón desaparece.
     tk2=subprocess.Popen([sys.executable,'-c',"import ctypes;ctypes.windll.shcore.SetProcessDpiAwareness(2)\nimport tkinter as t;r=t.Tk();r.title('LCTestEnglish');r.geometry('560x220+900+300');r.attributes('-topmost',1)\nt.Label(r,text='The price is not the same and you have to pay for it, because the delivery and the service are not included',font=('Segoe UI',16),bg='white',wraplength=520).pack(expand=1,fill='both');r.mainloop()"])
     try:
-        tg2=wait(lambda:u.FindWindowW(None,'LCTestEnglish'));time.sleep(.5)
+        tg2=wait(lambda:find_one(title='LCTestEnglish',pid=tk2.pid));time.sleep(.5)
         r2=W.RECT();u.GetWindowRect(tg2,C.byref(r2));R2=(r2.left+10-vx,r2.top+35-vy,r2.right-10-vx,r2.bottom-10-vy)
         conf('vis',web_search=False);capture(rect=R2)
         check('inglés: aparece el botón «Traducir»',wait(lambda:tr_visible() and idle()))
@@ -697,7 +719,7 @@ try:
     check('reaparece el chat al cancelar',ov_ok and wait(vis))
     check('sigue viva',app.poll() is None)
     p=C.POINTER(C.c_char);u.PostMessageW(main,WM_DESTROY,0,0);check('sale limpia',wait(lambda:app.poll()==0))
-    conf('');app=subprocess.Popen([exe],env={**os.environ,'LOCALCOMPANION_DATA':data});st=wait(lambda:u.FindWindowW('LocalCompanionSettings',None));check('sin modelo abre Ajustes',st);time.sleep(.8);shot(st,'settings.png')
+    conf('');app=subprocess.Popen([exe],env={**os.environ,'LOCALCOMPANION_DATA':data});st=wait(lambda:find_one('LocalCompanionSettings'));check('sin modelo abre Ajustes',st);time.sleep(.8);shot(st,'settings.png')
     model=children(st,'COMBOBOX')[0]
     check('ajustes: lista de modelos cargada',wait(lambda:u.SendMessageW(model,CB_GETCOUNT,0,0)>=3))
     # Orden del servidor simulado: vis (text+image), txt (sin declarar nada),
@@ -726,12 +748,12 @@ try:
     if up_btn:u.PostMessageW(st,WM_COMMAND,107,up_btn)
     time.sleep(.3)
     u.PostMessageW(st,WM_COMMAND,1,by_text(st,'Button','Guardar'))
-    check('ajustes: Guardar cierra Ajustes tras reordenar',wait(lambda:not u.FindWindowW('LocalCompanionSettings',None)))
+    check('ajustes: Guardar cierra Ajustes tras reordenar',wait(lambda:not find_one('LocalCompanionSettings')))
     check('ajustes: reordenar guarda search_providers',[p['id'] for p in read_cfg().get('search_providers',[])]==['tavily','camofox','firecrawl'],str(read_cfg().get('search_providers')))
     saved_provs=read_cfg()['search_providers']
     app.kill();wait(lambda:app.poll() is not None)
     conf('',search_providers=saved_provs);app=subprocess.Popen([exe],env={**os.environ,'LOCALCOMPANION_DATA':data})
-    st=wait(lambda:u.FindWindowW('LocalCompanionSettings',None));check('sin modelo reabre Ajustes tras reordenar',st);time.sleep(.5)
+    st=wait(lambda:find_one('LocalCompanionSettings'));check('sin modelo reabre Ajustes tras reordenar',st);time.sleep(.5)
     nav_b=by_text(st,'Button','Búsqueda web');u.PostMessageW(st,WM_COMMAND,32,nav_b);time.sleep(.3)
     def top_of(h):
         r=W.RECT();u.GetWindowRect(h,C.byref(r));return r.top

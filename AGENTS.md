@@ -12,12 +12,13 @@ Rust y Win32 nativo (crate `windows` 0.58).
 - `src/main.rs`: ventana oculta, bandeja, mensajes, hotkey, temporizadores e inicio con Windows.
 - `src/menu.rs`: menú de la bandeja owner-drawn (`MF_OWNERDRAW`/`WM_DRAWITEM`), cabecera con visión desde datos ya guardados.
 - `src/theme.rs`: paleta oscura compartida y dibujo (rectángulos redondeados, iconos Fluent) de chat, ajustes y menú.
-- `src/chat.rs`: ventana de conversación y envío de peticiones al modelo.
-- `src/config.rs`: ajustes, carpeta de datos y clave cifrada con DPAPI.
-- `src/history.rs`: conversaciones guardadas y retención de 7 días.
+- `src/chat.rs`: ventana de conversación, envío de peticiones al modelo, fila Guardar/Guardar como…/Copiar sobre la foto y menú contextual sobre la miniatura.
+- `src/capture_io.rs`: guardar y copiar la captura a tamaño original (resolución viva → `<id>-full.png` → `<id>.png`, carpeta por defecto vía `SHGetKnownFolderPath`, diálogo `IFileSaveDialog` y portapapeles `CF_DIB`/`CF_DIBV5`/`PNG`).
+- `src/config.rs`: ajustes, carpeta de datos, `save_dir` y clave cifrada con DPAPI.
+- `src/history.rs`: conversaciones guardadas y retención de 7 días; `<id>-full.png` con el original cuando supera `MAX_SEND`.
 - `src/hotkey.rs`: interpretación de atajos como `Ctrl+Shift+Space`.
 - `src/harness.rs`: modos del arnés como tabla de datos (Rápido, Contrastado, Acción directa) e instrucciones con fecha local.
-- `src/image.rs`: captura, reescalado y guardado de imágenes PNG.
+- `src/image.rs`: captura, reescalado y guardado de imágenes PNG; `preserve_full` conserva el original completo antes de soltar el BGRA.
 - `src/language.rs`: idioma de Windows y detección heurística local para el botón «Traducir».
 - `src/links.rs`: cálculo de destinos de enlace (búsqueda o URL directa) y validación http/https, sin abrir nada.
 - `src/llm.rs`: cliente OpenAI sobre WinHTTP con streaming y tool calling (`buscar_web`, máx. 3 rondas) y comprobación real de visión (`probe_vision`).

@@ -1,4 +1,4 @@
-use std::{borrow::Cow, io, sync::{Arc, Mutex, OnceLock}};
+use std::{borrow::Cow, io, path::Path, sync::{Arc, Mutex, OnceLock}};
 
 /// Lado máximo de la imagen que se envía al modelo y se guarda.
 const MAX_SEND: u32 = 1568;
@@ -96,11 +96,46 @@ impl Image {
 pub struct Shot {
     img: Mutex<Option<Arc<Image>>>,
     png: OnceLock<Vec<u8>>,
+    /// Si el original a tamaño completo ya quedó en disco (`-full.png`)
+    /// o si no hizo falta porque cabe en `MAX_SEND`.
+    full: Mutex<FullState>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FullState {
+    Unknown,
+    NotNeeded,
+    Saved,
+    Failed,
 }
 
 impl Shot {
     pub fn new(img: Image) -> Self {
-        Self { img: Mutex::new(Some(Arc::new(img))), png: OnceLock::new() }
+        Self { img: Mutex::new(Some(Arc::new(img))), png: OnceLock::new(), full: Mutex::new(FullState::Unknown) }
+    }
+
+    /// Conserva el original a tamaño completo en `dest` si supera
+    /// `MAX_SEND`. El PNG se genera y escribe fuera del hilo de interfaz
+    /// y se suelta enseguida; solo queda el fichero. Si ya está guardado
+    /// (o no hizo falta), no reescribe nada.
+    fn full_state(&self) -> FullState {
+        self.full.lock().map(|g| *g).unwrap_or(FullState::Unknown)
+    }
+
+    pub fn preserve_full(&self, dest: &Path) -> bool {
+        if matches!(self.full_state(), FullState::Saved | FullState::NotNeeded) {
+            return true;
+        }
+        let Some(img) = self.with_img(|i| i.clone()) else { return true };
+        if img.w.max(img.h) <= MAX_SEND {
+            if let Ok(mut g) = self.full.lock() { *g = FullState::NotNeeded; }
+            return true;
+        }
+        let bytes = img.to_png();
+        let ok = crate::config::write_atomic(dest, &bytes).is_ok();
+        drop(bytes);
+        if let Ok(mut g) = self.full.lock() { *g = if ok { FullState::Saved } else { FullState::Failed }; }
+        ok
     }
     /// Ejecuta `f` sobre la captura si aún se conserva a tamaño completo.
     /// Clona el `Arc` y suelta el candado antes de trabajar: el OCR o un
@@ -125,6 +160,19 @@ impl Shot {
         if self.png.get().is_none() {
             let _ = self.png();
         }
+        // Si el original supera `MAX_SEND` y aún no está guardado (o la
+        // escritura falló), se conserva para poder reintentarlo: liberar
+        // el BGRA aquí perdería el tamaño original para siempre.
+        let keep = self.with_img(|i| i.w.max(i.h) > MAX_SEND).unwrap_or(false)
+            && matches!(self.full_state(), FullState::Unknown | FullState::Failed);
+        if keep {
+            return;
+        }
+        if let Ok(mut g) = self.full.lock() {
+            if matches!(*g, FullState::Unknown) && self.with_img(|i| i.w.max(i.h) <= MAX_SEND) == Some(true) {
+                *g = FullState::NotNeeded;
+            }
+        }
         if let Ok(mut g) = self.img.lock() {
             *g = None;
         }
@@ -144,6 +192,7 @@ impl Shot {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     #[test]
     fn png_roundtrip_and_fit() {
         let mut px = Vec::new();
@@ -201,6 +250,41 @@ mod tests {
         assert!(!png.is_empty());
         println!("5120x1440 fit+to_png: {ms:.1} ms, PNG {len} bytes", len = png.len());
     }
+    #[test]
+    fn preserve_full_guarda_original_y_release_lo_suelta() {
+        let d = std::env::temp_dir().join(format!("lc-full-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let mut px = Vec::new();
+        for y in 0..2000u32 {
+            for x in 0..2000u32 {
+                px.extend([((x + y) % 256) as u8, (x % 256) as u8, (y % 256) as u8, 255]);
+            }
+        }
+        let orig = Image { w: 2000, h: 2000, px };
+        let shot = Shot::new(orig.clone());
+        let dest = d.join("123-full.png");
+        assert!(shot.preserve_full(&dest));
+        let back = Image::from_png(&fs::read(&dest).unwrap()).unwrap();
+        assert_eq!((back.w, back.h, back.px), (2000, 2000, orig.px));
+        // El PNG que va al modelo sigue reducido.
+        assert_eq!(Image::from_png(shot.png()).unwrap().w, MAX_SEND);
+        shot.release_img();
+        assert!(shot.with_img(|_| ()).is_none(), "el BGRA completo debe soltarse");
+        assert_eq!(Image::from_png(shot.png()).unwrap().w, MAX_SEND);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn release_img_conserva_si_el_original_no_se_guardo() {
+        let shot = Shot::new(Image { w: 2000, h: 100, px: vec![9; 2000 * 100 * 4] });
+        shot.release_img();
+        assert!(shot.with_img(|_| ()).is_some(), "sin `-full.png` no se pierde el original");
+        let small = Shot::new(Image { w: 200, h: 100, px: vec![9; 200 * 100 * 4] });
+        small.release_img();
+        assert!(small.with_img(|_| ()).is_none());
+    }
+
     #[test]
     fn downscale_huge_white_stays_white() {
         // 4200x4100 son más de 16,8 Mpx: la suma de una zona en blanco

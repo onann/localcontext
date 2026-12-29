@@ -1,11 +1,13 @@
 //! Ventana de conversación.
 use crate::{
+    capture_io,
     config::Config,
     history::{image_path, Conversation, Message},
     image::{Image, Shot},
     links,
     llm::{self, Event},
     markdown as md,
+    theme,
     util::*,
 };
 use std::{
@@ -37,11 +39,15 @@ const ID_NEW: usize = 11;
 const ID_INPUT: usize = 12;
 const ID_SEL: usize = 13;
 const ID_TRANSLATE: usize = 14;
+const ID_SAVE: usize = 20;
+const ID_SAVE_AS: usize = 21;
+const ID_COPY_CAPTURE: usize = 22;
 /// OCR de fondo para el botón «Traducir» (LPARAM: `Box<String>`).
 const WM_APP_OCR_DETECTED: u32 = WM_APP + 8;
 const ID_MENU_SEARCH: usize = 100;
 const ID_MENU_COPY: usize = 101;
 const ID_MENU_ASK: usize = 102;
+const ID_MENU_COPY_CAPTURE: usize = 103;
 const TIMER_FLUSH: usize = 1;
 const TIMER_HIDE: usize = 2;
 const TIMER_TRIM: usize = 3;
@@ -75,6 +81,11 @@ struct Chat {
     /// Botón flotante junto a la selección, oculto salvo con selección.
     sel_btn: HWND,
     translate_btn: HWND,
+    save_btn: HWND,
+    save_as_btn: HWND,
+    copy_btn: HWND,
+    /// Diálogo «Guardar como…» abierto: no se abre un segundo.
+    dialog_open: bool,
     /// «Traducir» visible solo si el OCR de la captura es otro idioma.
     translate_visible: bool,
     /// Ya pulsado: no vuelve a ofrecerse en esta captura.
@@ -335,6 +346,7 @@ fn open(owner: HWND, conv: Conversation, shot: Arc<Shot>, near: Option<RECT>) {
             }
         });
     }
+    refresh_capture_buttons();
     make_thumb();
     set_text(input, "");
     set_text(view, "");
@@ -401,6 +413,9 @@ fn create(owner: HWND, conv: &Conversation) -> Option<()> {
             WINDOW_EX_STYLE(0), w!("BUTTON"), w!("Buscar en el navegador"),
             WINDOW_STYLE(WS_CHILD.0 | BS_OWNERDRAW as u32), 0, 0, 10, 10, hwnd, HMENU(ID_SEL as *mut _), instance(), None,
         ).ok()?;
+        let save_btn = child(w!("BUTTON"), w!("Guardar"), WS_TABSTOP.0 | BS_OWNERDRAW as u32, ID_SAVE).ok()?;
+        let save_as_btn = child(w!("BUTTON"), w!("Guardar como…"), WS_TABSTOP.0 | BS_OWNERDRAW as u32, ID_SAVE_AS).ok()?;
+        let copy_btn = child(w!("BUTTON"), w!("Copiar"), WS_TABSTOP.0 | BS_OWNERDRAW as u32, ID_COPY_CAPTURE).ok()?;
         let _ = SetWindowTheme(view, w!("DarkMode_Explorer"), None);
         let _ = SetWindowSubclass(input, Some(input_proc), 1, 0);
         let _ = SetWindowSubclass(view, Some(view_proc), 1, 0);
@@ -412,6 +427,7 @@ fn create(owner: HWND, conv: &Conversation) -> Option<()> {
 
         CHAT.set(Some(Chat {
             hwnd, owner, view, input, send: send_b, again, sel_btn, translate_btn,
+            save_btn, save_as_btn, copy_btn, dialog_open: false,
             translate_visible: false, translate_used: false, translate_text: String::new(),
             font: HFONT::default(), small: HFONT::default(),
             conv: conv.clone(), shot: None, thumb: None, status: String::new(),
@@ -478,6 +494,9 @@ fn place(hwnd: HWND, r: RECT) {
 
 struct Areas {
     thumb: RECT,
+    save: RECT,
+    save_as: RECT,
+    copy: RECT,
     view: RECT,
     status: RECT,
     again: RECT,
@@ -497,9 +516,13 @@ fn areas(hwnd: HWND) -> Areas {
     let (l, r) = (s(14), c.right - s(14));
     let panel = RECT { left: l, top: c.bottom - s(14) - s(68), right: r, bottom: c.bottom - s(14) };
     let row = RECT { left: l, top: panel.top - s(36), right: r, bottom: panel.top - s(8) };
+    let (save, save_as, copy) = capture_button_rects(l, dpi);
     Areas {
-        thumb: RECT { left: l, top: s(10), right: r, bottom: s(130) },
-        view: RECT { left: l, top: s(140), right: r, bottom: (row.top - s(6)).max(s(141)) },
+        thumb: RECT { left: l, top: s(10), right: r, bottom: s(110) },
+        save,
+        save_as,
+        copy,
+        view: RECT { left: l, top: s(154), right: r, bottom: (row.top - s(6)).max(s(155)) },
         status: RECT { right: r - s(120), ..row },
         again: RECT { left: r - s(112), ..row },
         // A la izquierda de «Nueva captura», sin solaparse a ningún DPI.
@@ -510,10 +533,37 @@ fn areas(hwnd: HWND) -> Areas {
     }
 }
 
+/// Fila de captura sobre la foto: anchos lógicos fijos, hueco 8,
+/// alineada a la izquierda desde `l`. La foto baja a `s(110)` y la
+/// vista empieza en `s(154)`, sin solapes a ningún DPI.
+fn capture_button_rects(l: i32, dpi: u32) -> (RECT, RECT, RECT) {
+    let s = |v| scale(v, dpi);
+    let (top, bottom) = (s(118), s(146));
+    (
+        RECT { left: l, top, right: l + s(100), bottom },
+        RECT { left: l + s(108), top, right: l + s(256), bottom },
+        RECT { left: l + s(264), top, right: l + s(364), bottom },
+    )
+}
+
+/// Rectángulo real de la miniatura dibujada: a la izquierda de la
+/// zona y centrada verticalmente. Solo sobre él se abre el menú de
+/// la captura, no sobre el hueco vacío de la zona.
+fn drawn_thumb_rect(area: RECT, w: i32, h: i32) -> RECT {
+    let y = area.top + (area.bottom - area.top - h) / 2;
+    RECT { left: area.left, top: y, right: area.left + w, bottom: y + h }
+}
+
 fn layout() {
-    let Some((hwnd, kids, visible)) = with(|c| (c.hwnd, [c.view, c.input, c.send, c.again, c.translate_btn], c.translate_visible)) else { return };
+    let Some((hwnd, kids, visible)) = with(|c| {
+        (
+            c.hwnd,
+            [c.view, c.input, c.send, c.again, c.translate_btn, c.save_btn, c.save_as_btn, c.copy_btn],
+            c.translate_visible,
+        )
+    }) else { return };
     let a = areas(hwnd);
-    for (h, r) in kids.into_iter().zip([a.view, a.input, a.send, a.again, a.translate]) {
+    for (h, r) in kids.into_iter().zip([a.view, a.input, a.send, a.again, a.translate, a.save, a.save_as, a.copy]) {
         unsafe {
             let _ = SetWindowPos(h, None, r.left, r.top, (r.right - r.left).max(1), (r.bottom - r.top).max(1), SWP_NOZORDER | SWP_NOACTIVATE);
         }
@@ -805,6 +855,116 @@ fn refresh_send() {
     }
 }
 
+fn refresh_capture_buttons() {
+    if let Some((btns, has)) = with(|c| ([c.save_btn, c.save_as_btn, c.copy_btn], c.shot.is_some())) {
+        for b in btns {
+            unsafe {
+                let _ = EnableWindow(b, if has { BOOL(1) } else { BOOL(0) });
+            }
+        }
+    }
+}
+
+fn post_capture_result(hwnd: HWND, msg: String) {
+    let p = Box::into_raw(Box::new(msg));
+    unsafe {
+        if PostMessageW(hwnd, WM_APP_CAPTURE_RESULT, WPARAM(0), LPARAM(p as isize)).is_err() {
+            drop(Box::from_raw(p));
+        }
+    }
+}
+
+fn on_save_click() {
+    let Some((target, shot, id)) = with(|c| (c.hwnd.0 as isize, c.shot.clone(), c.conv.id.clone())) else { return };
+    let Some(shot) = shot else { return };
+    let dir = capture_io::effective_save_dir(&Config::load());
+    std::thread::spawn(move || {
+        let msg = match capture_io::save_to_dir(&shot, &id, &dir) {
+            Ok(p) => format!("Guardada en {}", p.display()),
+            Err(_) => "No se pudo guardar la captura".into(),
+        };
+        post_capture_result(HWND(target as *mut _), msg);
+    });
+}
+
+fn on_save_as_click() {
+    if with(|c| c.dialog_open).unwrap_or(false) {
+        return;
+    }
+    let Some((hwnd, target, shot, id)) = with(|c| {
+        c.dialog_open = true;
+        (c.hwnd, c.hwnd.0 as isize, c.shot.clone(), c.conv.id.clone())
+    }) else { return };
+    let Some(shot) = shot else {
+        with(|c| c.dialog_open = false);
+        return;
+    };
+    // Sin ningún préstamo activo: el diálogo bombea mensajes.
+    let dir = capture_io::effective_save_dir(&Config::load());
+    let _ = std::fs::create_dir_all(&dir);
+    let outcome = capture_io::save_as_dialog(hwnd, &dir, &capture_io::capture_file_name());
+    with(|c| c.dialog_open = false);
+    match outcome {
+        capture_io::SaveAsOutcome::Cancelled => {}
+        capture_io::SaveAsOutcome::Error(e) => {
+            if with(|c| c.cancel.is_none()) == Some(true) {
+                set_status(&format!("No se pudo guardar: {e}"));
+            }
+        }
+        capture_io::SaveAsOutcome::Chosen(choice) => {
+            let persist_default = choice.use_as_default
+                && !crate::settings::is_open()
+                && choice.path.parent().is_some_and(|p| !p.as_os_str().is_empty());
+            std::thread::spawn(move || {
+                let png = match capture_io::original_png(&shot, &id) {
+                    Ok(p) => p,
+                    Err(_) => return post_capture_result(HWND(target as *mut _), "No se pudo guardar la captura".into()),
+                };
+                if crate::config::write_atomic(&choice.path, &png).is_err() {
+                    return post_capture_result(HWND(target as *mut _), "No se pudo guardar la captura".into());
+                }
+                if persist_default {
+                    if let Some(dir) = choice.path.parent() {
+                        let mut cfg = Config::load();
+                        if cfg.save_dir != dir.to_string_lossy() {
+                            cfg.save_dir = dir.to_string_lossy().into();
+                            let _ = cfg.save();
+                        }
+                    }
+                }
+                post_capture_result(HWND(target as *mut _), format!("Guardada en {}", choice.path.display()));
+            });
+        }
+    }
+}
+
+fn on_copy_click() {
+    let Some((target, shot, id)) = with(|c| (c.hwnd.0 as isize, c.shot.clone(), c.conv.id.clone())) else { return };
+    let Some(shot) = shot else { return };
+    std::thread::spawn(move || {
+        let msg = match capture_io::copy_original(&shot, &id) {
+            Ok(()) => "Imagen copiada".into(),
+            Err(_) => "No se pudo copiar la imagen".into(),
+        };
+        post_capture_result(HWND(target as *mut _), msg);
+    });
+}
+
+fn show_capture_menu(hwnd: HWND, screen_pt: POINT) {
+    let menu = unsafe { CreatePopupMenu() }.unwrap_or_default();
+    if menu.0.is_null() {
+        return;
+    }
+    append_menu(menu, MENU_ITEM_FLAGS(MF_STRING.0), ID_MENU_COPY_CAPTURE, "Copiar");
+    let id = unsafe { TrackPopupMenu(menu, TPM_RETURNCMD, screen_pt.x, screen_pt.y, 0, hwnd, None).0 };
+    unsafe {
+        let _ = DestroyMenu(menu);
+    }
+    if id == ID_MENU_COPY_CAPTURE as i32 {
+        on_copy_click();
+    }
+}
+
 fn submit() {
     let Some((input, busy)) = with(|c| (c.input, c.cancel.is_some())) else { return };
     let text = window_text(input).replace("\r\n", "\n").trim().to_string();
@@ -943,8 +1103,8 @@ unsafe fn paint(hwnd: HWND) {
     with(|c| {
         if let Some(t) = &c.thumb {
             let (w, h) = (t.w as i32, t.h as i32);
-            let y = a.thumb.top + (a.thumb.bottom - a.thumb.top - h) / 2;
-            SetDIBitsToDevice(dc, a.thumb.left, y, t.w, t.h, 0, 0, 0, t.h, t.px.as_ptr() as _, &bitmap_info(w, h), DIB_RGB_COLORS);
+            let r = drawn_thumb_rect(a.thumb, w, h);
+            SetDIBitsToDevice(dc, r.left, r.top, t.w, t.h, 0, 0, 0, t.h, t.px.as_ptr() as _, &bitmap_info(w, h), DIB_RGB_COLORS);
         }
         let old = SelectObject(dc, c.small);
         SetBkMode(dc, TRANSPARENT);
@@ -978,10 +1138,29 @@ unsafe fn draw_button(d: &DRAWITEMSTRUCT) {
     let font = with(|c| c.small).unwrap_or_default();
     let old = SelectObject(d.hDC, font);
     SetBkMode(d.hDC, TRANSPARENT);
-    SetTextColor(d.hDC, if primary { COLORREF(0xffffff) } else { FG });
+    let disabled = d.itemState.0 & ODS_DISABLED.0 != 0;
+    SetTextColor(d.hDC, if primary { COLORREF(0xffffff) } else if disabled { theme::DISABLED } else { FG });
     let (mut t, mut r) = (wide(&window_text(d.hwndItem)), d.rcItem);
     t.pop();
-    DrawTextW(d.hDC, &mut t, &mut r, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+    match d.CtlID as usize {
+        ID_SAVE | ID_SAVE_AS | ID_COPY_CAPTURE => {
+            let glyph = match d.CtlID as usize {
+                ID_SAVE => '\u{e74a}',
+                ID_SAVE_AS => '\u{e790}',
+                _ => '\u{e8c6}',
+            };
+            let icon_font = unsafe { theme::icon_font(dpi) };
+            let irect = RECT { left: r.left + scale(6, dpi), top: r.top, right: r.left + scale(30, dpi), bottom: r.bottom };
+            unsafe { theme::glyph(d.hDC, icon_font, glyph, &irect, if disabled { theme::DISABLED } else { FG }) };
+            let _ = DeleteObject(icon_font);
+            let mut tr = r;
+            tr.left = r.left + scale(30, dpi);
+            let _ = DrawTextW(d.hDC, &mut t, &mut tr, DT_SINGLELINE | DT_VCENTER);
+        }
+        _ => {
+            let _ = DrawTextW(d.hDC, &mut t, &mut r, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+        }
+    }
     SelectObject(d.hDC, old);
     if d.itemState.0 & ODS_FOCUS.0 != 0 {
         let i = scale(3, dpi);
@@ -1350,6 +1529,14 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 }
                 return LRESULT(0);
             }
+            WM_APP_CAPTURE_RESULT => {
+                let msg = *Box::from_raw(lp.0 as *mut String);
+                // Sin pisar el estado de una respuesta en curso.
+                if with(|c| c.cancel.is_none()) == Some(true) {
+                    set_status(&msg);
+                }
+                return LRESULT(0);
+            }
             WM_TIMER if wp.0 == TIMER_FLUSH => {
                 flush(false);
                 return LRESULT(0);
@@ -1374,6 +1561,30 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 }
                 return LRESULT(0);
             }
+            WM_CONTEXTMENU => {
+                // Solo sobre la ventana (no sobre hijos) y solo si el
+                // punto cae en la miniatura dibujada, no en su hueco.
+                if wp.0 == hwnd.0 as usize {
+                    if let Some(pt) = context_menu_point(lp.0) {
+                        let mut pt = pt;
+                        let _ = ScreenToClient(hwnd, &mut pt);
+                        let inside = with(|c| {
+                            c.shot.is_some()
+                                && c.thumb.as_ref().is_some_and(|th| {
+                                    let r = drawn_thumb_rect(areas(hwnd).thumb, th.w as i32, th.h as i32);
+                                    pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom
+                                })
+                        })
+                        .unwrap_or(false);
+                        if inside {
+                            let mut screen_pt = pt;
+                            let _ = ClientToScreen(hwnd, &mut screen_pt);
+                            show_capture_menu(hwnd, screen_pt);
+                        }
+                        return LRESULT(0);
+                    }
+                }
+            }
             WM_PAINT => {
                 paint(hwnd);
                 return LRESULT(0);
@@ -1395,7 +1606,7 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             WM_GETMINMAXINFO => {
                 let m = &mut *(lp.0 as *mut MINMAXINFO);
                 let dpi = dpi_of(hwnd);
-                m.ptMinTrackSize = POINT { x: scale(360, dpi), y: scale(420, dpi) };
+                m.ptMinTrackSize = POINT { x: scale(480, dpi), y: scale(420, dpi) };
                 return LRESULT(0);
             }
             WM_DPICHANGED => {
@@ -1451,6 +1662,9 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     ID_SEL if code == BN_CLICKED => {
                         on_selection_button_click();
                     }
+                    ID_SAVE if code == BN_CLICKED => on_save_click(),
+                    ID_SAVE_AS if code == BN_CLICKED => on_save_as_click(),
+                    ID_COPY_CAPTURE if code == BN_CLICKED => on_copy_click(),
                     ID_TRANSLATE if code == BN_CLICKED => {
                         // Solo si no hay respuesta en curso: un clic lanza
                         // la acción directa y el botón no vuelve en esta captura.
@@ -1495,6 +1709,24 @@ fn ocr_belongs(ocr_id: &str, conv_id: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capture_buttons_no_se_solapan_y_quedan_debajo_de_la_foto() {
+        for dpi in [96u32, 144, 192] {
+            let l = scale(14, dpi);
+            let (a, b, c) = capture_button_rects(l, dpi);
+            assert_eq!((a.right - a.left, b.right - b.left, c.right - c.left),
+                       (scale(100, dpi), scale(148, dpi), scale(100, dpi)), "dpi {dpi}");
+            assert_eq!(a.top, scale(118, dpi));
+            assert_eq!(a.bottom, scale(146, dpi));
+            assert!(a.right < b.left && b.right < c.left, "dpi {dpi}: {a:?} {b:?} {c:?}");
+            assert!(a.bottom < scale(154, dpi), "la vista empieza en 154");
+            assert!(c.right <= l + scale(364, dpi));
+            // La miniatura (hasta s(110)) nunca llega a la fila.
+            let r = drawn_thumb_rect(RECT { left: l, top: scale(10, dpi), right: l + scale(300, dpi), bottom: scale(110, dpi) }, 100, 90);
+            assert!(r.bottom <= scale(110, dpi) && r.left == l, "dpi {dpi}: {r:?}");
+        }
+    }
 
     #[test]
     fn ocr_only_belongs_to_its_capture() {
@@ -1989,7 +2221,7 @@ mod tests {
         let _ = std::fs::create_dir_all(&data_dir);
         std::env::set_var("LOCALCOMPANION_DATA", &data_dir);
         let dir = std::path::Path::new("target/ui");
-        for (name, dpi) in [("96", 96u32), ("144", 144)] {
+        for (name, dpi) in [("96", 96u32), ("144", 144), ("192", 192)] {
             // (a) Cita válida: el número se pinta como superíndice.
             let mut conv = Conversation::new();
             conv.ocr = Some("El precio es el mismo y no tienes que pagar por eso".into());

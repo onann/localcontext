@@ -57,7 +57,7 @@ BM_GETCHECK=240;BM_SETCHECK=241
 PW_RENDERFULLCONTENT=2
 VK_DOWN=40;VK_ESCAPE=27;VK_LEFT=37;VK_RETURN=13;VK_RIGHT=39;VK_SHIFT=16;VK_UP=38
 SM_CXSCREEN=0;SM_CYSCREEN=1;SM_CXVIRTUALSCREEN=78;SM_CYVIRTUALSCREEN=79;SM_XVIRTUALSCREEN=76;SM_YVIRTUALSCREEN=77
-ID_CHECK=21;ID_SEND=10;ID_TRANSLATE=14
+ID_CHECK=21;ID_SEND=10;ID_TRANSLATE=14;ID_SAVE=20;ID_SAVE_AS=21;ID_COPY_CAPTURE=22
 def desktop_name(desktop):
     # Nombre de un escritorio abierto (UOI_NAME = 2, no 4). No cierra el
     # handle: lo hace quien lo abrió. Devuelve None si no se puede leer.
@@ -343,6 +343,22 @@ try:
     ask('¿Y cuánto consume?');check('segunda pregunta',wait(lambda:len(reqs)==2 and view().count('para más datos')==2 and idle()),view())
     check('contexto completo',[m['role'] for m in reqs[-1]['messages']]==['system','user','assistant','user'])
     time.sleep(.3);shot(chat(),'chat.png');c=convs();check('historial guardado',len(c)==1 and len(c[0]['messages'])==4);check('PNG guardado',len(glob.glob(data+'/history/*.png'))==1)
+    # Guardar: con save_dir dentro de los datos de prueba (nunca Imágenes),
+    # el botón «Guardar» escribe el original sin sobrescribir y sin diálogo.
+    # «Guardar como…» y «Copiar» solo se comprueban presentes y activados:
+    # el diálogo es modal y «Copiar» tocaría el portapapeles del usuario.
+    guardados=os.path.join(data,'guardados');conf('vis',save_dir=guardados)
+    def save_btns():
+        return {txt(b):b for b in children(chat(),'Button') if txt(b) in('Guardar','Guardar como…','Copiar')}
+    check('fila de captura: Guardar/Guardar como…/Copiar presentes',wait(lambda:len(save_btns())==3),str(save_btns()))
+    check('fila de captura: botones activados con captura',all(u.IsWindowEnabled(b) and u.GetDlgCtrlID(b)==i for b,i in ((save_btns().get('Guardar'),ID_SAVE),(save_btns().get('Guardar como…'),ID_SAVE_AS),(save_btns().get('Copiar'),ID_COPY_CAPTURE))),str({k:u.GetDlgCtrlID(v) for k,v in save_btns().items()}))
+    def saved_pngs():return sorted(glob.glob(guardados+'/Captura *.png'))
+    u.PostMessageW(chat(),WM_COMMAND,BN_CLICKED<<16|ID_SAVE,save_btns()['Guardar'])
+    check('Guardar escribe PNG en save_dir',wait(lambda:len(saved_pngs())==1 and open(saved_pngs()[0],'rb').read(8)==b'\x89PNG\r\n\x1a\n'),str(saved_pngs()))
+    primero=open(saved_pngs()[0],'rb').read() if saved_pngs() else b''
+    u.PostMessageW(chat(),WM_COMMAND,BN_CLICKED<<16|ID_SAVE,save_btns()['Guardar'])
+    check('Guardar sin sobrescribir: segundo fichero distinto',wait(lambda:len(saved_pngs())==2 and open(saved_pngs()[0],'rb').read()==primero),str(saved_pngs()))
+    check('Guardar: el aviso no pisa el historial',len(convs())==1)
     conf('txt');n=len(reqs);capture();check('fallback OCR',wait(lambda:len(reqs)==n+2 and 'para más datos' in view() and idle()),reqs[n:])
     o=reqs[-1]['messages'][1]['content'];check('OCR lee el texto','E0599' in o and '48213' in o,o);print('  OCR:',repr(o.split('<captura>')[1][:120]))
     conf('decl');n=len(reqs);capture();check('modelo declarado solo texto: 1 petición sin imagen',wait(lambda:'para más datos' in view() and idle()) and len(reqs)==n+1)

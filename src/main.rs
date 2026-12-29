@@ -1,5 +1,6 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
+mod capture_io;
 mod chat;
 mod config;
 #[cfg(test)]

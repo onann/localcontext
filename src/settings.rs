@@ -147,6 +147,12 @@ pub fn window() -> HWND {
     ui().map(|u| u.hwnd).unwrap_or_default()
 }
 
+/// Ajustes abierto: guardar `save_dir` desde el chat no debe pisar una
+/// ventana de Ajustes ya cargada.
+pub fn is_open() -> bool {
+    !window().0.is_null()
+}
+
 pub fn declared_vision(endpoint: &str, model: &str) -> Option<bool> {
     DECLARED.with_borrow(|d| d.get(&format!("{}|{}", endpoint.trim(), model.trim())).copied().flatten())
 }

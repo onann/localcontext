@@ -629,7 +629,9 @@ pub(crate) fn answer_mode_search<'a>(
             )));
         }
         // El PNG ya existe y el OCR, si hizo falta, se hizo a tamaño
-        // completo: la captura sin comprimir ya no se necesita.
+        // completo. Si la captura supera `MAX_SEND`, se conserva el
+        // original en `-full.png` antes de soltar el BGRA.
+        let _ = shot.preserve_full(&crate::history::full_path(&conv.id));
         shot.release_img();
         if cancel.load(Ordering::Relaxed) {
             write_turn_trace(cfg, trace_started, mode, &[], "", &[], "cancelled");

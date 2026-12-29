@@ -10,6 +10,8 @@ Rust y Win32 nativo (crate `windows` 0.58).
 ## Módulos
 
 - `src/main.rs`: ventana oculta, bandeja, mensajes, hotkey, temporizadores e inicio con Windows.
+- `src/menu.rs`: menú de la bandeja owner-drawn (`MF_OWNERDRAW`/`WM_DRAWITEM`), cabecera con visión desde datos ya guardados.
+- `src/theme.rs`: paleta oscura compartida y dibujo (rectángulos redondeados, iconos Fluent) de chat, ajustes y menú.
 - `src/chat.rs`: ventana de conversación y envío de peticiones al modelo.
 - `src/config.rs`: ajustes, carpeta de datos y clave cifrada con DPAPI.
 - `src/history.rs`: conversaciones guardadas y retención de 7 días.
@@ -23,7 +25,7 @@ Rust y Win32 nativo (crate `windows` 0.58).
 - `src/search.rs`: búsqueda web con fallback configurable (Tavily, Firecrawl, Camofox); search_providers decide orden y activación (solo sale la consulta, máx. 300 caracteres).
 - `src/ocr.rs`: OCR local de Windows para modelos sin visión.
 - `src/overlay.rs`: congela la pantalla para elegir un rectángulo.
-- `src/settings.rs`: ventana de ajustes (endpoint, modelo, clave, hotkey, búsqueda web y estado de visión con «Comprobar»).
+- `src/settings.rs`: ventana de ajustes con navegación lateral (Modelo, Captura y chat, Búsqueda web), tarjeta de visión con «Comprobar», tarjetas de proveedores en el orden de `search_providers` y botones owner-drawn.
 - `src/trace.rs`: trazas JSON por línea del arnés (opción `harness_trace`, retención de 7 días).
 - `src/eval.rs`: evaluación `#[ignore]` de `evals/casos.json` contra `LC_EVAL_ENDPOINT`/`LC_EVAL_MODEL`, con búsqueda siempre simulada.
 - `docs/ARNES.md`: qué es el arnés, cómo está hecho, cómo añadir modo/herramienta/caso, trazas y ciclo de mantenimiento.

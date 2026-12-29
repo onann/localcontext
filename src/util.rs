@@ -21,6 +21,7 @@ pub const BG: COLORREF = COLORREF(0x201c1b);
 pub const PANEL: COLORREF = COLORREF(0x302a29);
 pub const MUTED: COLORREF = COLORREF(0xa59b9a);
 pub const FG: COLORREF = COLORREF(0xece8e8);
+/// Azul #4f7cff en COLORREF (0x00BBGGRR: BB=ff, GG=7c, RR=4f).
 pub const ACCENT: COLORREF = COLORREF(0xff7c4f);
 
 pub fn instance() -> HINSTANCE {
@@ -92,9 +93,21 @@ pub fn trim_working_set() {
 }
 
 pub fn icon(size: i32) -> HICON {
-    unsafe {
+    // Una carga por tamaño: LoadImageW crea objetos GDI y Windows no los
+    // libera al destruir la ventana que lleva el icono; reutilizar el
+    // tamaño equivocado además saldría borroso.
+    thread_local! {
+        static CACHED: std::cell::RefCell<std::collections::HashMap<i32, HICON>> =
+            std::cell::RefCell::new(std::collections::HashMap::new());
+    }
+    if let Some(h) = CACHED.with_borrow(|c| c.get(&size).copied()) {
+        return h;
+    }
+    let h = unsafe {
         LoadImageW(instance(), PCWSTR(1 as *const u16), IMAGE_ICON, size, size, LR_DEFAULTCOLOR)
             .map(|h| HICON(h.0))
             .unwrap_or_default()
-    }
+    };
+    CACHED.with_borrow_mut(|c| c.insert(size, h));
+    h
 }

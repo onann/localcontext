@@ -90,10 +90,7 @@ pub fn normalize_search_providers(input: &[SearchProvider]) -> Vec<SearchProvide
     out
 }
 
-/// Estado de un proveedor para la interfaz de ajustes. La usa la
-/// interfaz, que se añade al fusionar esta rama: de momento no tiene
-/// llamantes en el binario.
-#[allow(dead_code)]
+/// Estado de un proveedor para la interfaz de ajustes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SearchProviderStatus {
     /// Activado y con lo necesario (clave o dirección).
@@ -249,7 +246,6 @@ impl Config {
 
     /// Estado de un proveedor para la interfaz: activo, desactivado o
     /// «falta la clave / la dirección». Un id desconocido es `Unconfigured`.
-    #[allow(dead_code)]
     pub fn search_provider_status(&self, id: &str) -> SearchProviderStatus {
         let enabled = normalize_search_providers(&self.search_providers)
             .iter()
@@ -267,7 +263,6 @@ impl Config {
     }
 
     /// Activa o desactiva un proveedor por id. `false` si el id no existe.
-    #[allow(dead_code)]
     pub fn set_search_provider_enabled(&mut self, id: &str, enabled: bool) -> bool {
         self.search_providers = normalize_search_providers(&self.search_providers);
         match self.search_providers.iter_mut().find(|p| p.id == id) {
@@ -281,7 +276,6 @@ impl Config {
 
     /// Sube (`up`) o baja una posición. Sin efecto en los extremos o con
     /// id desconocido: devuelve `false` en esos casos.
-    #[allow(dead_code)]
     pub fn move_search_provider(&mut self, id: &str, up: bool) -> bool {
         self.search_providers = normalize_search_providers(&self.search_providers);
         let Some(pos) = self.search_providers.iter().position(|p| p.id == id) else {

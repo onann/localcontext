@@ -65,7 +65,7 @@ MN_GETHMENU=481;MNC_EXECUTE=2
 MIIM_STATE=1;MIIM_ID=2;MIIM_SUBMENU=4;MIIM_FTYPE=0x100;MFS_DISABLED=3;MFS_HILITE=0x80;MFT_SEPARATOR=0x8
 CB_ADDSTRING=323;CB_FINDSTRINGEXACT=344;CB_GETCOUNT=326;CB_GETCURSEL=327;CB_GETLBTEXT=328;CB_GETLBTEXTLEN=329;CB_RESETCONTENT=331;CB_SETCURSEL=334;CB_SHOWDROPDOWN=335
 CBN_EDITCHANGE=5;CBN_SELCHANGE=1;BN_CLICKED=0
-BM_GETCHECK=240;BM_SETCHECK=241;BM_CLICK=242
+BM_GETCHECK=242;BM_SETCHECK=243;BM_CLICK=245
 PW_RENDERFULLCONTENT=2
 VK_DOWN=40;VK_ESCAPE=27;VK_LEFT=37;VK_RETURN=13;VK_RIGHT=39;VK_SHIFT=16;VK_UP=38
 SM_CXSCREEN=0;SM_CYSCREEN=1;SM_CXVIRTUALSCREEN=78;SM_CYVIRTUALSCREEN=79;SM_XVIRTUALSCREEN=76;SM_YVIRTUALSCREEN=77
@@ -391,17 +391,17 @@ def png_pixels(data):
             elif f==2:line[i]=(line[i]+b)&255
             elif f==3:line[i]=(line[i]+(a+b)//2)&255
             elif f==4:
-                p=a+b-c;q=abs(p-a)+abs(p-b)+abs(p-c);r=abs(p-a);s=abs(p-b);line[i]=(line[i]+(a if q<=r and q<=s else b if r<=s else c))&255
+                p=a+b-c;q=abs(p-a)+abs(p-b)+abs(p-c);r=abs(p-a);s=abs(p-b);line[i]=(line[i]+(a if r<=s and r<=q else b if s<=q else c))&255
         rows.append(bytes(line));prev=line
     def px(x,y):
-        i=y*stride+x*bpp;return tuple(rows[y][i:i+3])
+        i=x*bpp;return tuple(rows[y][i:i+3])
     return w,hh,px
 def clipboard_corners():
     # Abre el portapapeles solo para leer: no lo vacía ni lo cierra
     # para otros; al cerrar, el contenido queda intacto.
     if not u.OpenClipboard(chat()):return None
     try:
-        dib=clipboard_bytes(2) # CF_DIB
+        dib=clipboard_bytes(8) # CF_DIB (2 es CF_BITMAP)
         fmt=u.RegisterClipboardFormatW('PNG');png=clipboard_bytes(fmt) if fmt else None
     finally:u.CloseClipboard()
     if not dib or not png:return None
@@ -565,10 +565,12 @@ try:
             if default:
                 boxes=dialog_checkboxes(dlg)
                 if not boxes:return False,'casilla no expuesta como Button hijo: '+diagnose_dialog(dlg)
-                u.PostMessageW(boxes[0],BM_CLICK,0,0)
-                # El BM_CLICK publicado se atiende después: leer enseguida
-                # con SendMessage vería aún «no marcada». Se espera.
-                if not wait(lambda:u.SendMessageW(boxes[0],BM_GETCHECK,0,0)==1,t=3):
+                # SendMessage, no PostMessage: el bucle modal del diálogo
+                # no atiende el BM_CLICK publicado a tiempo. Y se prueba
+                # el bit BST_CHECKED (1), no el valor 1: BM_GETCHECK
+                # puede devolverlo junto a BST_PUSHED (8) y BST_FOCUS (4).
+                u.SendMessageW(boxes[0],BM_CLICK,0,0)
+                if not wait(lambda:u.SendMessageW(boxes[0],BM_GETCHECK,0,0)&1,t=3):
                     return False,'la casilla no quedó marcada: '+diagnose_dialog(dlg)
             if not press_dialog_id(dlg,IDOK):return False,'sin botón IDOK: '+diagnose_dialog(dlg)
             return bool(wait(lambda:os.path.isfile(target),t=8)),'sin fichero tras IDOK'

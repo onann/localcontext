@@ -29,7 +29,7 @@ use windows::{
             Shell::{
                 Common::COMDLG_FILTERSPEC, FILEOPENDIALOGOPTIONS, FileSaveDialog,
                 FOLDERID_Pictures, FOS_OVERWRITEPROMPT, IFileDialogCustomize, IFileSaveDialog,
-                IModalWindow, IShellItem, KNOWN_FOLDER_FLAG, SHCreateItemFromParsingName,
+                IShellItem, KNOWN_FOLDER_FLAG, SHCreateItemFromParsingName,
                 SHGetKnownFolderPath, SIGDN_FILESYSPATH,
             },
         },
@@ -309,14 +309,18 @@ fn save_as_dialog_inner(owner: HWND, initial_dir: &Path, suggested: &str) -> Sav
         if let Ok(customize) = dialog.cast::<IFileDialogCustomize>() {
             let _ = customize.AddCheckButton(1, w!("Usar esta carpeta por defecto al guardar"), BOOL(0));
         }
-        let modal: IModalWindow = match dialog.cast() {
-            Ok(m) => m,
-            Err(e) => return SaveAsOutcome::Error(format!("No se pudo abrir el diálogo: {}", e.message())),
-        };
-        match modal.Show(owner) {
-            Ok(()) => {}
-            Err(e) if e.code() == HRESULT::from_win32(1223) => return SaveAsOutcome::Cancelled,
-            Err(e) => return SaveAsOutcome::Error(format!("No se pudo abrir el diálogo: {}", e.message())),
+        // `Show` por la vtable heredada del propio `IFileSaveDialog`
+        // (IFileDialog → IModalWindow), sin `QueryInterface`: el puntero
+        // `IModalWindow` que devuelve el shell en este sistema responde
+        // `S_OK` al instante sin abrir ventana, mientras que la entrada
+        // de la vtable del diálogo sí bloquea hasta cerrar el diálogo.
+        let hr = (dialog.vtable().base__.base__.Show)(Interface::as_raw(&dialog), owner);
+        if hr.is_err() {
+            let e: windows::core::Error = hr.into();
+            if e.code() == HRESULT::from_win32(1223) {
+                return SaveAsOutcome::Cancelled;
+            }
+            return SaveAsOutcome::Error(format!("No se pudo abrir el diálogo: {}", e.message()));
         }
         // GetFileName devuelve solo el nombre: la ruta completa sale
         // de GetResult() con SIGDN_FILESYSPATH.

@@ -701,6 +701,9 @@ enum VisionUi {
     Yes,
     No,
     Unknown,
+    /// Declarado solo texto pero sin comprobar: no se afirma que no
+    /// vea imágenes; la primera captura lo comprobará.
+    DeclaredTextOnly,
     Checking,
 }
 
@@ -710,6 +713,7 @@ impl VisionUi {
             Self::Yes => "Tiene visión",
             Self::No => "Sin visión",
             Self::Unknown => "Visión sin confirmar",
+            Self::DeclaredTextOnly => "Visión sin confirmar",
             Self::Checking => "Comprobando…",
         }
     }
@@ -718,6 +722,7 @@ impl VisionUi {
             Self::Yes => "Se enviará la imagen de la captura.",
             Self::No => "Se leerá el texto de la captura con OCR.",
             Self::Unknown => "Pulsa Comprobar para saberlo.",
+            Self::DeclaredTextOnly => "Se comprobará en la primera captura.",
             Self::Checking => "Consultando al modelo…",
         }
     }
@@ -726,7 +731,7 @@ impl VisionUi {
         match self {
             Self::Yes => theme::SUCCESS,
             Self::No => theme::WARN,
-            Self::Unknown => theme::MUTED,
+            Self::Unknown | Self::DeclaredTextOnly => theme::MUTED,
             Self::Checking => theme::ACCENT,
         }
     }
@@ -741,7 +746,7 @@ impl VisionUi {
         match self {
             Self::Yes => '\u{e73a}',
             Self::No => '\u{e8b1}',
-            Self::Unknown => '\u{e78b}',
+            Self::Unknown | Self::DeclaredTextOnly => '\u{e78b}',
             Self::Checking => '\u{e838}',
         }
     }
@@ -758,7 +763,13 @@ fn vision_state_for(endpoint: &str, model: &str) -> (VisionUi, Option<&'static s
         return if *checked { (VisionUi::Yes, Some("Comprobado")) } else { (VisionUi::No, Some("Comprobado")) };
     }
     if let Some(Some(declared)) = DECLARED.with_borrow(|d| d.get(&key).copied()) {
-        return if declared { (VisionUi::Yes, Some("Declarado por el servidor")) } else { (VisionUi::No, Some("Declarado por el servidor")) };
+        return if declared {
+            (VisionUi::Yes, Some("Declarado por el servidor"))
+        } else {
+            // Declarado solo texto sin comprobar: no se afirma «sin
+            // visión»; la primera captura lo comprobará.
+            (VisionUi::DeclaredTextOnly, Some("El servidor dice que solo admite texto"))
+        };
     }
     (VisionUi::Unknown, None)
 }
@@ -1515,7 +1526,7 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                                 }
                             }
                         });
-                        llm::cache_declared_vision(&endpoint, &Config::load().vision_checked, &list);
+                        llm::cache_declared_vision(&endpoint, &list);
                         set_note(&u, &format!("Conectado: {} modelos disponibles.", list.len()), false);
                         update_vision_status();
                     }
@@ -1537,6 +1548,9 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     return LRESULT(0);
                 }
                 match probe.outcome {
+                    llm::VisionCheck::Cancelled => {
+                        update_vision_status();
+                    }
                     llm::VisionCheck::Error(e) => {
                         set_note(&u, &e, true);
                         update_vision_status();
@@ -2191,7 +2205,11 @@ mod tests {
         // Con el código antiguo `vision_state` releía el control (el modelo
         // anterior); aquí cada modelo da su propio estado.
         assert_eq!(vision_state_for("http://127.0.0.1:9931/v1", "vis").0, VisionUi::Yes);
-        assert_eq!(vision_state_for("http://127.0.0.1:9931/v1", "decl").0, VisionUi::No);
+        // Declarado solo texto sin comprobar: no es «Sin visión».
+        assert_eq!(
+            vision_state_for("http://127.0.0.1:9931/v1", "decl"),
+            (VisionUi::DeclaredTextOnly, Some("El servidor dice que solo admite texto"))
+        );
         assert_eq!(vision_state_for("http://127.0.0.1:9931/v1", "desconocido").0, VisionUi::Unknown);
     }
 

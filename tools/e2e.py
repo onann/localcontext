@@ -653,7 +653,9 @@ try:
         print('captura ancha: pantalla virtual <1700 px, se omite')
     conf('txt');n=len(reqs);capture();check('fallback OCR',wait(lambda:len(reqs)==n+2 and 'para más datos' in view() and idle()),reqs[n:])
     o=reqs[-1]['messages'][1]['content'];check('OCR lee el texto','E0599' in o and '48213' in o,o);print('  OCR:',repr(o.split('<captura>')[1][:120]))
-    conf('decl');n=len(reqs);capture();check('modelo declarado solo texto: 1 petición sin imagen',wait(lambda:'para más datos' in view() and idle()) and len(reqs)==n+1)
+    # Declarado solo texto: se comprueba una vez (sonda sin streaming)
+    # y, como la sonda da 500, el chat va solo con el texto OCR.
+    conf('decl');n=len(reqs);capture();check('modelo declarado solo texto: comprueba y luego OCR',wait(lambda:'para más datos' in view() and idle()) and len(reqs)==n+2 and not reqs[n].get('stream',True) and isinstance(reqs[-1]['messages'][1]['content'],str),reqs[n:])
     # search_providers como en las tarjetas de Ajustes: Firecrawl primero y
     # activado, Tavily y Camofox desactivados; solo sale la consulta.
     conf('vis',web_search=True,firecrawl_url=f'http://127.0.0.1:{srv.server_port}',search_providers=[{'id':'firecrawl','enabled':True},{'id':'tavily','enabled':False},{'id':'camofox','enabled':False}]);n=len(reqs);capture();check('búsqueda: ciclo completo',wait(lambda:len(search_reqs)>=1 and len(reqs)>=n+2 and 'París' in view() and idle()),f'reqs={reqs[n:]} search={search_reqs}')
@@ -761,9 +763,9 @@ try:
     model=children(st,'COMBOBOX')[0]
     check('ajustes: lista de modelos cargada',wait(lambda:u.SendMessageW(model,CB_GETCOUNT,0,0)>=3))
     # Orden del servidor simulado: vis (text+image), txt (sin declarar nada),
-    # decl (solo text). vis -> Tiene visión; txt -> Visión sin confirmar;
-    # decl -> Sin visión (los tres por declaración del servidor).
-    for name,exp in [('vis','Tiene visión'),('txt','Visión sin confirmar'),('decl','Sin visión')]:
+    # decl (solo text). vis -> Tiene visión; txt y decl -> Visión sin
+    # confirmar (decl se comprobará en la primera captura).
+    for name,exp in [('vis','Tiene visión'),('txt','Visión sin confirmar'),('decl','Visión sin confirmar')]:
         set_model(st,name)
         check(f'ajustes: visión declarada de {name}',wait(lambda exp=exp:card_title(st)==exp),card_title(st))
     check_btn=by_text(st,'Button','Comprobar');before=read_cfg();set_model(st,'vis');u.PostMessageW(st,WM_COMMAND,ID_CHECK,check_btn)

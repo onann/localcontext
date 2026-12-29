@@ -33,11 +33,14 @@ pub enum VisionState {
     Yes,
     No,
     Unknown,
+    /// Declarado solo texto sin comprobar: la primera captura lo
+    /// comprobará, así que no se afirma que no vea imágenes.
+    DeclaredTextOnly,
 }
 
 impl VisionState {
-    /// De la configuración guardada, de la caché de `llm` (lo comprobado o
-    /// declarado al recargar la lista) y de lo declarado por el servidor.
+    /// De la configuración guardada, de la caché comprobada de `llm` y
+    /// de lo declarado por el servidor (caché de `llm` o de Ajustes).
     /// Sin red: solo `config.json` y las cachés ya guardadas en memoria.
     pub fn from_config(cfg: &Config) -> Self {
         let key = format!("{}|{}", cfg.endpoint.trim(), cfg.model.trim());
@@ -47,9 +50,11 @@ impl VisionState {
         if let Some(cached) = crate::llm::vision_cached(&cfg.endpoint, &cfg.model) {
             return if cached { Self::Yes } else { Self::No };
         }
-        match crate::settings::declared_vision(&cfg.endpoint, &cfg.model) {
+        let declared = crate::llm::vision_declared_cached(&cfg.endpoint, &cfg.model)
+            .or_else(|| crate::settings::declared_vision(&cfg.endpoint, &cfg.model));
+        match declared {
             Some(true) => Self::Yes,
-            Some(false) => Self::No,
+            Some(false) => Self::DeclaredTextOnly,
             None => Self::Unknown,
         }
     }
@@ -58,7 +63,7 @@ impl VisionState {
         match self {
             Self::Yes => "Con visión",
             Self::No => "Sin visión · OCR",
-            Self::Unknown => "Visión sin confirmar",
+            Self::Unknown | Self::DeclaredTextOnly => "Visión sin confirmar",
         }
     }
 
@@ -67,7 +72,7 @@ impl VisionState {
         match self {
             Self::Yes => theme::SUCCESS,
             Self::No => theme::WARN,
-            Self::Unknown => theme::MUTED,
+            Self::Unknown | Self::DeclaredTextOnly => theme::MUTED,
         }
     }
 }
@@ -716,10 +721,12 @@ mod tests {
         assert_eq!(VisionState::Yes.label(), "Con visión");
         assert_eq!(VisionState::No.label(), "Sin visión · OCR");
         assert_eq!(VisionState::Unknown.label(), "Visión sin confirmar");
+        assert_eq!(VisionState::DeclaredTextOnly.label(), "Visión sin confirmar");
         // Verde = sí, ámbar = no, gris = sin confirmar.
         assert_eq!(VisionState::Yes.color(), theme::SUCCESS);
         assert_eq!(VisionState::No.color(), theme::WARN);
         assert_eq!(VisionState::Unknown.color(), theme::MUTED);
+        assert_eq!(VisionState::DeclaredTextOnly.color(), theme::MUTED);
     }
 
     #[test]

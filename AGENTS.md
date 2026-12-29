@@ -55,4 +55,4 @@ solo con permiso explícito del usuario: abre ventanas y toma el foco.
 - No guardar claves en claro: cifrar con DPAPI.
 - Para pruebas usar `LOCALCOMPANION_DATA`, sin tocar `%LOCALAPPDATA%\LocalCompanion`.
 - No añadir dependencias sin justificarlo.
-- Textos y comentarios en español.
+- Comentarios en español; textos visibles en `src/i18n.rs`, en español, inglés y gallego.

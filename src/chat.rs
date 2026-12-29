@@ -412,21 +412,30 @@ fn create(owner: HWND, conv: &Conversation) -> Option<()> {
         };
         let view = child(w!("RICHEDIT50W"), w!(""), WS_VSCROLL.0 | (ES_MULTILINE | ES_READONLY) as u32, 0).ok()?;
         let input = child(w!("EDIT"), w!(""), WS_TABSTOP.0 | (ES_MULTILINE | ES_AUTOVSCROLL) as u32, ID_INPUT).ok()?;
-        let send_b = child(w!("BUTTON"), w!("Enviar"), WS_TABSTOP.0 | BS_OWNERDRAW as u32, ID_SEND).ok()?;
-        let again = child(w!("BUTTON"), w!("Nueva captura"), WS_TABSTOP.0 | BS_OWNERDRAW as u32, ID_NEW).ok()?;
+        // Títulos iniciales en el idioma actual; `retext_buttons()` los
+        // vuelve a fijar (y los actualiza al cambiar el idioma).
+        let send_w = crate::util::wide(crate::i18n::t_current(crate::i18n::Key::Send));
+        let again_w = crate::util::wide(crate::i18n::t_current(crate::i18n::Key::NewCapture));
+        let translate_w = crate::util::wide(crate::i18n::t_current(crate::i18n::Key::Translate));
+        let sel_w = crate::util::wide(crate::i18n::t_current(crate::i18n::Key::SearchInBrowser));
+        let save_w = crate::util::wide(crate::i18n::t_current(crate::i18n::Key::Save));
+        let save_as_w = crate::util::wide(crate::i18n::t_current(crate::i18n::Key::SaveAs));
+        let copy_w = crate::util::wide(crate::i18n::t_current(crate::i18n::Key::Copy));
+        let send_b = child(w!("BUTTON"), PCWSTR(send_w.as_ptr()), WS_TABSTOP.0 | BS_OWNERDRAW as u32, ID_SEND).ok()?;
+        let again = child(w!("BUTTON"), PCWSTR(again_w.as_ptr()), WS_TABSTOP.0 | BS_OWNERDRAW as u32, ID_NEW).ok()?;
         let translate_btn = CreateWindowExW(
-            WINDOW_EX_STYLE(0), w!("BUTTON"), w!("Traducir"),
+            WINDOW_EX_STYLE(0), w!("BUTTON"), PCWSTR(translate_w.as_ptr()),
             WINDOW_STYLE(WS_CHILD.0 | BS_OWNERDRAW as u32), 0, 0, 10, 10, hwnd, HMENU(ID_TRANSLATE as *mut _), instance(), None,
         ).ok()?;
         // Botón flotante de selección: sin WS_VISIBLE ni tabulación, para no
         // robar el foco; se muestra con SWP_NOACTIVATE.
         let sel_btn = CreateWindowExW(
-            WINDOW_EX_STYLE(0), w!("BUTTON"), w!("Buscar en el navegador"),
+            WINDOW_EX_STYLE(0), w!("BUTTON"), PCWSTR(sel_w.as_ptr()),
             WINDOW_STYLE(WS_CHILD.0 | BS_OWNERDRAW as u32), 0, 0, 10, 10, hwnd, HMENU(ID_SEL as *mut _), instance(), None,
         ).ok()?;
-        let save_btn = child(w!("BUTTON"), w!("Guardar"), WS_TABSTOP.0 | BS_OWNERDRAW as u32, ID_SAVE).ok()?;
-        let save_as_btn = child(w!("BUTTON"), w!("Guardar como…"), WS_TABSTOP.0 | BS_OWNERDRAW as u32, ID_SAVE_AS).ok()?;
-        let copy_btn = child(w!("BUTTON"), w!("Copiar"), WS_TABSTOP.0 | BS_OWNERDRAW as u32, ID_COPY_CAPTURE).ok()?;
+        let save_btn = child(w!("BUTTON"), PCWSTR(save_w.as_ptr()), WS_TABSTOP.0 | BS_OWNERDRAW as u32, ID_SAVE).ok()?;
+        let save_as_btn = child(w!("BUTTON"), PCWSTR(save_as_w.as_ptr()), WS_TABSTOP.0 | BS_OWNERDRAW as u32, ID_SAVE_AS).ok()?;
+        let copy_btn = child(w!("BUTTON"), PCWSTR(copy_w.as_ptr()), WS_TABSTOP.0 | BS_OWNERDRAW as u32, ID_COPY_CAPTURE).ok()?;
         let _ = SetWindowTheme(view, w!("DarkMode_Explorer"), None);
         let _ = SetWindowSubclass(input, Some(input_proc), 1, 0);
         let _ = SetWindowSubclass(view, Some(view_proc), 1, 0);
@@ -2311,8 +2320,10 @@ mod tests {
         let data_dir = std::env::temp_dir().join(format!("localcompanion-chat-screenshots-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&data_dir);
         std::env::set_var("LOCALCOMPANION_DATA", &data_dir);
-        let dir = std::path::Path::new("target/ui");
-        for (name, dpi) in [("96", 96u32), ("144", 144), ("192", 192)] {
+        for lang in ["es", "en", "gl"] {
+            crate::i18n::set_from_config_value(lang);
+            let dir = std::path::Path::new("target/ui").join(lang);
+            for (name, dpi) in [("96", 96u32), ("144", 144), ("192", 192)] {
             // (a) Cita válida: el número se pinta como superíndice.
             let mut conv = Conversation::new();
             conv.ocr = Some("El precio es el mismo y no tienes que pagar por eso".into());
@@ -2386,6 +2397,7 @@ mod tests {
         drain_queue();
         capture_png(hwnd, &dir.join("chat-minimo-96dpi.png"));
         close_chat();
+        }
         set_test_dpi(None);
         let _ = std::fs::remove_dir_all(&data_dir);
     }

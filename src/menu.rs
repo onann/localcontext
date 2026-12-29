@@ -440,14 +440,25 @@ fn icon_for(row: &Row) -> char {
 }
 
 /// Letra de acceso de las etiquetas fijas (para `&` y `WM_MENUCHAR`).
+/// Depende del idioma: las etiquetas no comparten siempre la inicial, y
+/// dentro de un menú las letras deben ser únicas (p. ej. en inglés
+/// «Settings…» usa T, no S, que ya es de «Select area»).
 fn access_key(row: &Row) -> Option<char> {
+    use crate::i18n::LanguageCode;
+    let lang = crate::i18n::current();
     match row {
         Row::Capture { .. } => Some('S'),
         Row::HistoryPopup => Some('H'),
-        Row::Settings => Some('A'),
-        Row::Autostart { .. } => Some('I'),
-        Row::Clear => Some('B'),
-        Row::Exit => Some('L'),
+        Row::Settings => Some(if lang == LanguageCode::En { 'T' } else { 'A' }),
+        Row::Autostart { .. } => Some(if lang == LanguageCode::En { 'W' } else { 'I' }),
+        Row::Clear => Some(if lang == LanguageCode::En { 'D' } else { 'B' }),
+        // «Sair» (gl) no tiene L y su S colisiona con «Seleccionar zona»:
+        // se usa la R; «Exit» (en) usa la E.
+        Row::Exit => Some(match lang {
+            LanguageCode::En => 'E',
+            LanguageCode::Gl => 'r',
+            LanguageCode::Es => 'L',
+        }),
         _ => None,
     }
 }
@@ -718,6 +729,10 @@ mod tests {
 
     #[test]
     fn vision_label_no_hace_red() {
+        // Español fijado y con el lock de datos: otros tests cambian el
+        // idioma global en paralelo.
+        let _lock = crate::config::TEST_DATA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::i18n::set_from_config_value("es");
         assert_eq!(VisionState::Yes.label(), "Con visión");
         assert_eq!(VisionState::No.label(), "Sin visión · OCR");
         assert_eq!(VisionState::Unknown.label(), "Visión sin confirmar");
@@ -731,6 +746,8 @@ mod tests {
 
     #[test]
     fn menu_char_devuelve_posicion_no_id() {
+        let _lock = crate::config::TEST_DATA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::i18n::set_from_config_value("es");
         ROWS.with_borrow_mut(|r| {
             *r = test_rows();
             r.extend_from_slice(&test_history_rows());
@@ -794,7 +811,20 @@ mod tests {
 
     #[test]
     fn geometria_textos_menu_sin_solapes() {
-        for dpi in [96u32, 120, 144, 192] {
+        // El idioma es global: se serializa con `TEST_DATA_LOCK` para no
+        // cambiarlo bajo los pies de los tests de llm/search/settings.
+        let _lock = crate::config::TEST_DATA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for lang in ["es", "en", "gl"] {
+            crate::i18n::set_from_config_value(lang);
+            for dpi in [96u32, 120, 144, 192] {
+                geometria_un_idioma_dpi(dpi);
+            }
+        }
+        crate::i18n::set_from_config_value("es");
+        clear();
+    }
+
+    fn geometria_un_idioma_dpi(dpi: u32) {
             let s = |v| scale(v, dpi);
             let mut rows = test_rows();
             rows.extend(test_history_rows());
@@ -834,18 +864,51 @@ mod tests {
             // El historial se limita a unos 420 px lógicos.
             let (w, _) = measure(&test_history_rows()[0], dpi);
             assert!(w <= s(420), "dpi {dpi}: historial {w} > 420 lógicos");
-        }
-        clear();
     }
 
-    #[ignore = "genera PNG de las capturas de interfaz en target/ui"]
+    #[test]
+    fn mnemonicos_unicos_por_menu_e_idioma() {
+        let _lock = crate::config::TEST_DATA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use crate::i18n::Key;
+        // (fila, etiqueta) de las filas fijas de cada menú.
+        let main: [(Row, Key); 5] = [
+            (Row::Capture { hotkey: String::new() }, Key::SelectAreaRow),
+            (Row::HistoryPopup, Key::HistoryTitle),
+            (Row::Settings, Key::SettingsEllipsis),
+            (Row::Autostart { on: false }, Key::Autostart),
+            (Row::Exit, Key::Exit),
+        ];
+        let sub: [(Row, Key); 1] = [(Row::Clear, Key::ClearHistoryEllipsis)];
+        for lang in ["es", "en", "gl"] {
+            crate::i18n::set_from_config_value(lang);
+            for menu in [&main[..], &sub[..]] {
+                let mut seen: Vec<char> = Vec::new();
+                for (row, key) in menu {
+                    let text = crate::i18n::t_current(*key);
+                    let k = access_key(row).expect(&format!("{lang}: {row:?} sin letra de acceso"));
+                    assert!(
+                        text.to_lowercase().contains(&k.to_lowercase().to_string()),
+                        "{lang}: «{text}» no contiene la letra de acceso «{k}» de {row:?}"
+                    );
+                    assert!(!seen.contains(&k.to_ascii_lowercase()), "{lang}: letra de acceso «{k}» repetida en un menú");
+                    seen.push(k.to_ascii_lowercase());
+                }
+            }
+        }
+        crate::i18n::set_from_config_value("es");
+    }
+
+    #[ignore = "genera PNG de las capturas de interfaz en target/ui/<idioma>"]
     #[test]
     fn menu_screenshots() {
-        let dir = std::path::Path::new("target/ui");
-        for (name, dpi) in [("96", 96), ("144", 144)] {
-            render_png(&test_rows(), dpi, &dir.join(format!("menu-{name}dpi.png")), None);
-            render_png(&test_history_rows(), dpi, &dir.join(format!("menu-historial-{name}dpi.png")), None);
-            render_png(&test_rows(), dpi, &dir.join(format!("menu-resaltado-{name}dpi.png")), Some(1));
+        for lang in ["es", "en", "gl"] {
+            crate::i18n::set_from_config_value(lang);
+            let dir = std::path::Path::new("target/ui").join(lang);
+            for (name, dpi) in [("96", 96), ("144", 144)] {
+                render_png(&test_rows(), dpi, &dir.join(format!("menu-{name}dpi.png")), None);
+                render_png(&test_history_rows(), dpi, &dir.join(format!("menu-historial-{name}dpi.png")), None);
+                render_png(&test_rows(), dpi, &dir.join(format!("menu-resaltado-{name}dpi.png")), Some(1));
+            }
         }
     }
 }

@@ -924,4 +924,93 @@ mod tests {
         assert_eq!(effective_system_prompt(&cfg), "Prompt personalizado.");
         assert_eq!(effective_auto_prompt(&cfg), "Pregunta personalizada.");
     }
+
+    /// Literales visibles en español fuera de `i18n.rs`, prompts y tests.
+    ///
+    /// Escanea los literales de `src/*.rs` fuera de `mod tests` y rechaza
+    /// los que contienen diacríticos o palabras españolas inequívocas.
+    /// Excepciones justificadas:
+    /// - `i18n.rs`: es la fuente de todos los textos.
+    /// - `harness.rs` / `llm.rs`: prompts internos; se mantienen en
+    ///   español, en una sola fuente (regla D).
+    /// - `config.rs`: prompts por defecto en español; se localizan al
+    ///   enviar, sin reescribir `config.json`.
+    /// - `eval.rs`: las evals quedan fijadas a español.
+    /// - `language.rs`: stop-words de detección y nombres de idiomas
+    ///   para prompts, no texto visible.
+    /// - `hotkey.rs`: alias de entrada del parser de atajos.
+    /// - `search.rs`: solo la detección de páginas de bloqueo
+    ///   ("tráfico inusual" y variantes sin acento).
+    #[test]
+    fn sin_literales_visibles_en_espanol_fuera_de_i18n() {
+        const EXCEPT_FILES: [&str; 7] = ["i18n.rs", "harness.rs", "llm.rs", "config.rs", "eval.rs", "language.rs", "hotkey.rs"];
+        const EXCEPT_LITERALS: [&str; 1] = ["tráfico inusual"];
+        const SPANISH_WORDS: [&str; 17] = [
+            "Guardar", "Cancelar", "Historial", "Salir", "Desactivado", "Comprobar", "Traducir",
+            "Pregunta", "Buscador", "Atajo", "Falta la", "Sin conversaciones", "Sin modelo",
+            "Enviar la", "La captura", "El modelo", "No hay",
+        ];
+        let diacritic = |s: &str| s.chars().any(|c| "áéíóúñÁÉÍÓÚÑüÜ".contains(c));
+        let mut offenders: Vec<String> = Vec::new();
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut entries: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).collect();
+        entries.sort();
+        for path in entries {
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
+            if !name.ends_with(".rs") || EXCEPT_FILES.contains(&name) {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            // Sin `mod tests` ni comentarios: solo código visible.
+            let mut body = String::new();
+            let mut in_tests = false;
+            let mut brace_depth = 0i32;
+            for line in text.lines() {
+                if in_tests {
+                    brace_depth += line.matches('{').count() as i32 - line.matches('}').count() as i32;
+                    if brace_depth <= 0 {
+                        in_tests = false;
+                    }
+                    continue;
+                }
+                if line.trim_start().starts_with("#[cfg(test)]") {
+                    in_tests = true;
+                    brace_depth = 0;
+                    continue;
+                }
+                if let Some(code) = line.split("//").next() {
+                    body.push_str(code);
+                    body.push('\n');
+                }
+            }
+            // Literales "..." con escapes; las cadenas crudas r#"..."#
+            // no aparecen en código no-test de este crate.
+            let mut chars = body.chars().peekable();
+            while let Some(c) = chars.next() {
+                if c != '"' {
+                    continue;
+                }
+                let mut lit = String::new();
+                while let Some(n) = chars.next() {
+                    if n == '\\' {
+                        lit.push(n);
+                        if let Some(e) = chars.next() {
+                            lit.push(e);
+                        }
+                    } else if n == '"' {
+                        break;
+                    } else {
+                        lit.push(n);
+                    }
+                }
+                if EXCEPT_LITERALS.contains(&lit.as_str()) {
+                    continue;
+                }
+                if diacritic(&lit) || SPANISH_WORDS.iter().any(|w| lit.contains(w)) {
+                    offenders.push(format!("{name}: {lit:?}"));
+                }
+            }
+        }
+        assert!(offenders.is_empty(), "literales en español fuera de i18n.rs:\n{}", offenders.join("\n"));
+    }
 }

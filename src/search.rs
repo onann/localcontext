@@ -693,6 +693,8 @@ mod tests {
 
     #[test]
     fn camofox_expired_deadline_makes_no_request() {
+        let _lock = crate::config::TEST_DATA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::i18n::set_from_config_value("es");
         let fake = camofox_fake(r#"{"links":[]}"#, r#"{"url":"https://example.test","snapshot":""}"#);
         let err = camofox_search_with_deadline(&fake.base, "", "hola", Duration::ZERO).unwrap_err();
         assert!(err.contains("plazo"), "{err}");
@@ -825,6 +827,8 @@ mod tests {
 
     #[test]
     fn fallback_errors_when_all_fail() {
+        let _lock = crate::config::TEST_DATA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::i18n::set_from_config_value("es");
         let out = run_providers("q", vec![("Tavily", Box::new(|_| Err("sin red".into())))]);
         assert!(out.unwrap_err().contains("Tavily"));
         assert!(run_providers("q", vec![]).unwrap_err().contains("ningún proveedor"));

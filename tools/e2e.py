@@ -201,7 +201,9 @@ class Hd(BaseHTTPRequestHandler):
         except OSError:reqs.append('closed')
 srv=ThreadingHTTPServer(('127.0.0.1',0),Hd);threading.Thread(target=srv.serve_forever,daemon=True).start()
 def conf(m,**x):
-    json.dump({"endpoint":f"http://127.0.0.1:{srv.server_port}/v1","model":m,"hotkey":"",**x},open(os.path.join(data,'config.json'),'w'))
+    # Español fijado: las aserciones de texto de esta e2e son en español
+    # y no deben depender del locale de la máquina (con «system»).
+    json.dump({"endpoint":f"http://127.0.0.1:{srv.server_port}/v1","model":m,"hotkey":"","ui_language":"es",**x},open(os.path.join(data,'config.json'),'w'))
 ok=True
 def check(n,c,extra=''):
     global ok;ok&=bool(c)
@@ -438,6 +440,20 @@ def set_model(st,name):
     check(f'ajustes: modelo {name} encontrado en la lista',idx>=0,str(idx))
     u.SendMessageW(model,CB_SETCURSEL,idx,0);time.sleep(.05)
     u.PostMessageW(st,WM_COMMAND,CBN_SELCHANGE<<16,model) # WM_COMMAND / CBN_SELCHANGE (settings.rs)
+def lang_combo(st):
+    # El combo de idioma (en «Captura y chat») tiene 4 entradas:
+    # Sistema/English/Español/Galego; el de modelo, más.
+    for c in children(st,'COMBOBOX'):
+        if u.SendMessageW(c,CB_GETCOUNT,0,0)==4:return c
+    return None
+def set_language(st,name):
+    # Busca por texto, nunca por un índice fijo.
+    lc=lang_combo(st)
+    if not lc:return False
+    idx=u.SendMessageW(lc,CB_FINDSTRINGEXACT,0xFFFFFFFF,C.create_unicode_buffer(name))
+    if idx<0:return False
+    u.SendMessageW(lc,CB_SETCURSEL,idx,0);time.sleep(.05)
+    u.PostMessageW(st,WM_COMMAND,CBN_SELCHANGE<<16,lc);return True
 def vision_card(st):
     # La tarjeta de visión (clase LocalCompanionVisionCard): su texto es el
     # título; el origen (comprobado/declarado) solo se dibuja, no es texto.
@@ -758,6 +774,25 @@ try:
     if ov_ok:u.PostMessageW(ov(),WM_KEYDOWN,VK_ESCAPE,0)
     check('reaparece el chat al cancelar',ov_ok and wait(vis))
     check('sigue viva',app.poll() is None)
+    # Idioma: cambiarlo en Ajustes sin reiniciar la app (el chat está
+    # abierto): al guardar, `save()` publica WM_APP_CONFIG y el chat
+    # abierto retexta sus botones en inglés.
+    u.PostMessageW(main,WM_APP_TRAY,0,0x205);time.sleep(.6)
+    wins=wait(lambda:menu_windows() or None);mwin=wins[0] if wins else None
+    check('idioma: menú de la bandeja abierto para Ajustes',bool(mwin))
+    hmain_lang=u.SendMessageW(mwin,MN_GETHMENU,0,0) if mwin else 0
+    nav_lang=press_and_highlight(mwin,hmain_lang,4,u.GetMenuItemCount(hmain_lang)+2) if mwin and hmain_lang else False
+    check('idioma: navegación a Ajustes por MFS_HILITE',nav_lang)
+    if nav_lang:u.PostMessageW(mwin,WM_KEYDOWN,VK_RETURN,0)
+    st_lang=wait(lambda:find_one('LocalCompanionSettings'))
+    check('idioma: Ajustes abierto sin reiniciar',bool(st_lang))
+    if st_lang:
+        time.sleep(.5)
+        check('idioma: combo de idioma localizado',set_language(st_lang,'English'))
+        u.PostMessageW(st_lang,WM_COMMAND,1,by_text(st_lang,'Button','Guardar'))
+        check('idioma: Guardar cierra Ajustes',wait(lambda:not find_one('LocalCompanionSettings')))
+        check('idioma: Guardar guarda ui_language=en',read_cfg().get('ui_language')=='en',str(read_cfg().get('ui_language')))
+        check('idioma en: botones del chat en inglés sin reiniciar',wait(lambda:vis() and {'Send','Save','Save as…','Copy','New capture'}<=set(txt(b) for b in children(chat(),'Button'))),str([txt(b) for b in children(chat(),'Button')] if vis() else None))
     p=C.POINTER(C.c_char);u.PostMessageW(main,WM_DESTROY,0,0);check('sale limpia',wait(lambda:app.poll()==0))
     conf('');app=subprocess.Popen([exe],env={**os.environ,'LOCALCOMPANION_DATA':data});st=wait(lambda:find_one('LocalCompanionSettings'));check('sin modelo abre Ajustes',st);time.sleep(.8);shot(st,'settings.png')
     model=children(st,'COMBOBOX')[0]

@@ -1895,16 +1895,21 @@ mod tests {
     }
 
     fn write_fictional_config(vision: Option<bool>) {
+        write_fictional_config_lang(vision, "es")
+    }
+
+    fn write_fictional_config_lang(vision: Option<bool>, ui_language: &str) {
         let dir = unique_data_dir();
         let _ = std::fs::create_dir_all(&dir);
         std::env::set_var("LOCALCOMPANION_DATA", &dir);
         let mut cfg = Config {
             endpoint: "http://127.0.0.1:9931/v1".into(),
             model: "modelo-ficticio".into(),
-            // Fijado a español: con "system" el idioma dependería del
-            // locale de la máquina y las aserciones de texto serían
-            // inestables; además `open_impl` lo publica en el atómico.
-            ui_language: "es".into(),
+            // Fijado a un idioma explícito: con "system" el idioma
+            // dependería del locale de la máquina y las aserciones de
+            // texto serían inestables; además `open_impl` lo publica en
+            // el atómico.
+            ui_language: ui_language.into(),
             hotkey: "Ctrl+Shift+Space".into(),
             use_vision: true,
             web_search: true,
@@ -2216,25 +2221,27 @@ mod tests {
         unsafe { let _ = DestroyWindow(hwnd); };
     }
 
-    #[ignore = "genera PNG de las capturas de interfaz en target/ui"]
+    #[ignore = "genera PNG de las capturas de interfaz en target/ui/<idioma>"]
     #[test]
     fn settings_screenshots() {
         let _guard = test_guard();
-        let dir = std::path::Path::new("target/ui");
-        for (name, dpi) in [("96", 96), ("144", 144)] {
-            write_fictional_config(None);
-            open_impl(HWND::default(), Some(dpi), true);
-            let hwnd = window();
-            unsafe { let _ = UpdateWindow(hwnd); };
-            capture_png(hwnd, &dir.join(format!("ajustes-modelo-sinconfirmar-{name}dpi.png")));
+        for lang in ["es", "en", "gl"] {
+            let dir = std::path::Path::new("target/ui").join(lang);
+            let wc = |v: Option<bool>| write_fictional_config_lang(v, lang);
+            for (name, dpi) in [("96", 96), ("144", 144)] {
+                wc(None);
+                open_impl(HWND::default(), Some(dpi), true);
+                let hwnd = window();
+                unsafe { let _ = UpdateWindow(hwnd); };
+                capture_png(hwnd, &dir.join(format!("ajustes-modelo-sinconfirmar-{name}dpi.png")));
             unsafe { let _ = DestroyWindow(hwnd); };
-            write_fictional_config(Some(true));
+            wc(Some(true));
             open_impl(HWND::default(), Some(dpi), true);
             let hwnd = window();
             unsafe { let _ = UpdateWindow(hwnd); };
             capture_png(hwnd, &dir.join(format!("ajustes-modelo-vision-{name}dpi.png")));
             unsafe { let _ = DestroyWindow(hwnd); };
-            write_fictional_config(Some(false));
+            wc(Some(false));
             open_impl(HWND::default(), Some(dpi), true);
             let hwnd = window();
             unsafe { let _ = UpdateWindow(hwnd); };
@@ -2264,7 +2271,7 @@ mod tests {
             unsafe { let _ = DestroyWindow(hwnd); };
             // Aviso inferior con el mensaje más largo de «ningún proveedor»:
             // sin clave ni dirección en ningún proveedor activado.
-            write_fictional_config(None);
+            wc(None);
             open_impl(HWND::default(), Some(dpi), true);
             let hwnd = window();
             show_section(SECTION_BUSQUEDA);
@@ -2274,6 +2281,7 @@ mod tests {
             unsafe { let _ = UpdateWindow(hwnd); };
             capture_png(hwnd, &dir.join(format!("ajustes-busqueda-aviso-{name}dpi.png")));
             unsafe { let _ = DestroyWindow(hwnd); };
+            }
         }
     }
 

@@ -18,7 +18,7 @@
 </p>
 
 <p align="center">
-  Interfaz en inglés, español y galego. Licencia <a href="LICENSE">MIT</a>.
+  Interfaz en inglés, español y galego.
 </p>
 
 <p align="center">
@@ -136,6 +136,8 @@ cargo build --release
 `Cargo.lock` se versiona. El target es `x86_64-pc-windows-gnu` y `windows` 0.58 trae las import libs precompiladas.
 
 La prueba de interfaz `python tools\e2e.py target\release\localcompanion.exe` abre ventanas y toma el foco: solo con permiso explícito. Las capturas de esta página se generan con tests `#[ignore]` que no abren ventanas visibles.
+
+Para regenerar todas las imágenes de demo y del README en los dos idiomas con un solo comando, ver [`docs/IMAGENES.md`](docs/IMAGENES.md): `python tools\demo.py --todo`.
 
 </details>
 

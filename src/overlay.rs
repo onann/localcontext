@@ -575,10 +575,12 @@ mod tests {
     /// miniatura como exactamente este recorte.
     const DEMO_SEL: RECT = RECT { left: 88, top: 178, right: 800, bottom: 338 };
 
-    /// Icono real de la app (PNG dentro de `assets/icon.ico`), redimensionado.
+    /// Icono real de la app (PNG dentro de `assets/icon.ico`), la
+    /// entrada mayor (256 px), redimensionado.
     fn real_icon(size: u32) -> Image {
         let ico = std::fs::read("assets/icon.ico").expect("assets/icon.ico");
         let count = u16::from_le_bytes([ico[4], ico[5]]) as usize;
+        let mut best: Option<Image> = None;
         for i in 0..count {
             let e = 6 + i * 16;
             let (sz, off) = (u32::from_le_bytes([ico[e + 8], ico[e + 9], ico[e + 10], ico[e + 11]]) as usize,
@@ -591,10 +593,13 @@ mod tests {
                 for p in buf[..(info.width * info.height * 4) as usize].as_chunks::<4>().0 {
                     px.extend_from_slice(&[p[2], p[1], p[0], p[3]]);
                 }
-                return Image { w: info.width, h: info.height, px }.resized(size, size);
+                let img = Image { w: info.width, h: info.height, px };
+                if best.as_ref().is_none_or(|b: &Image| img.w * img.h > b.w * b.h) {
+                    best = Some(img);
+                }
             }
         }
-        panic!("sin PNG en assets/icon.ico");
+        best.expect("sin PNG en assets/icon.ico").resized(size, size)
     }
 
     fn blit_icon(dc: HDC, img: &Image, x: i32, y: i32) {
@@ -603,9 +608,10 @@ mod tests {
         }
     }
 
-    /// Escritorio ficticio 1000x563 con una terminal: fondo oscuro y la
-    /// terminal con el error E0599. Solo alimenta `demo.gif`.
-    fn desktop_image(w: i32, h: i32) -> Image {
+    /// Escritorio ficticio 1000x680 con una terminal: fondo oscuro y la
+    /// terminal con el error E0599. Solo alimenta `demo.gif`. Los
+    /// nombres del código cambian de idioma (`guardar`, `save`).
+    fn desktop_image(w: i32, h: i32, lang: &str) -> Image {
         unsafe {
             let info = bitmap_info(w, h);
             let mut bits_ptr: *mut c_void = std::ptr::null_mut();
@@ -647,17 +653,30 @@ mod tests {
             let _ = DeleteObject(title_font);
             let font = CreateFontW(-26, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, w!("Consolas"));
             let old_font = SelectObject(dc, font);
-            const LINES: &[(&str, COLORREF)] = &[
-                ("PS C:\\demo> cargo build", GREEN_TERM),
-                ("   Compiling demo v0.1.0 (C:\\demo)", MUTED_TERM),
-                ("error[E0599]: no method named `guardar`", ERROR_TERM),
-                (" --> src\\captura.rs:42:14", FG_TERM),
-                ("42 |     captura.guardar(ruta);", FG_TERM),
-                ("  |            ^^^^^^^ method not found", ERROR_TERM),
-                ("error: could not compile `demo` due to", ERROR_TERM),
-                ("1 previous error", ERROR_TERM),
-            ];
-            for (i, (line, color)) in LINES.iter().enumerate() {
+            let lines: &[(&str, COLORREF)] = if lang == "en" {
+                &[
+                    ("PS C:\\demo> cargo build", GREEN_TERM),
+                    ("   Compiling demo v0.1.0 (C:\\demo)", MUTED_TERM),
+                    ("error[E0599]: no method named `save`", ERROR_TERM),
+                    (" --> src\\capture.rs:42:14", FG_TERM),
+                    ("42 |     capture.save(path);", FG_TERM),
+                    ("  |            ^^^^ method not found", ERROR_TERM),
+                    ("error: could not compile `demo` due to", ERROR_TERM),
+                    ("1 previous error", ERROR_TERM),
+                ]
+            } else {
+                &[
+                    ("PS C:\\demo> cargo build", GREEN_TERM),
+                    ("   Compiling demo v0.1.0 (C:\\demo)", MUTED_TERM),
+                    ("error[E0599]: no method named `guardar`", ERROR_TERM),
+                    (" --> src\\captura.rs:42:14", FG_TERM),
+                    ("42 |     captura.guardar(ruta);", FG_TERM),
+                    ("  |            ^^^^^^^ method not found", ERROR_TERM),
+                    ("error: could not compile `demo` due to", ERROR_TERM),
+                    ("1 previous error", ERROR_TERM),
+                ]
+            };
+            for (i, (line, color)) in lines.iter().enumerate() {
                 let _ = SetTextColor(dc, *color);
                 let mut r = RECT {
                     left: 100,
@@ -671,9 +690,11 @@ mod tests {
             }
             SelectObject(dc, old_font);
             let _ = DeleteObject(font);
-            // Barra de tareas genérica (sin logotipos): botón simple a la
-            // izquierda e icono real de la app en la bandeja, a la derecha.
-            let taskbar = CreateSolidBrush(COLORREF(0x2b2f37));
+            // Barra de tareas genérica (sin logotipos), gris azulada
+            // acorde con el fondo: RGB 56,66,76 (COLORREF 0x004c4238).
+            // botón simple a la izquierda e icono real de la app en la
+            // bandeja, a la derecha.
+            let taskbar = CreateSolidBrush(COLORREF(0x004c4238));
             let _ = FillRect(dc, &RECT { left: 0, top: h - 40, right: w, bottom: h }, taskbar);
             let _ = DeleteObject(taskbar);
             let btn = CreateSolidBrush(COLORREF(0x3a3f44));
@@ -694,7 +715,7 @@ mod tests {
     /// cruz en el punto dado.
     fn render_demo_stage(bright_px: &[u8], sel: Option<RECT>, cursor: Option<POINT>, hint: &str, dim: bool) -> Image {
         unsafe {
-            let (w, h) = (1000i32, 563i32);
+            let (w, h) = (1000i32, 680i32);
             let mut out = Dib::new(w, h).expect("Dib de salida");
             if dim {
                 let mut bright = Dib::new(w, h).expect("Dib brillante");
@@ -760,30 +781,45 @@ mod tests {
     fn demo_desktop_frames() {
         // Idioma de la demostración: `LC_DEMO_LANG=es|en` (por defecto es).
         // La tabla solo alimenta a las capturas; la app usa `HINT_ES`.
-        let (dir, hint) = match std::env::var("LC_DEMO_LANG").as_deref().unwrap_or("es") {
-            "en" => ("target/ui/demo-en", "Drag to select   ·   Esc to cancel"),
+        let (dir, hint, lang) = match std::env::var("LC_DEMO_LANG").as_deref().unwrap_or("es") {
+            "en" => ("target/ui/demo-en", "Drag to select   ·   Esc to cancel", "en"),
             other => {
                 assert_eq!(other, "es", "LC_DEMO_LANG solo admite es|en");
-                ("target/ui/demo", HINT_ES)
+                ("target/ui/demo", HINT_ES, "es")
             }
         };
         let dir = std::path::Path::new(dir);
         let _ = std::fs::create_dir_all(dir);
-        let bright = desktop_image(1000, 563);
+        let bright = desktop_image(1000, 680, lang);
         // Fondo de terminal oscuro y contraste de los cuatro colores.
         // El canal alfa de un DIB de 32 bpp no se usa: se comprueba el RGB.
         assert_eq!(&pixel(&bright, 880, 120)[..3], [0x1a, 0x1a, 0x1a]);
+        // Barra de tareas gris azulada (BGRA 0x4c,0x42,0x38): más azul
+        // que rojo, no marrón.
+        let taskbar_px = pixel(&bright, 500, 660);
+        assert_eq!(&taskbar_px[..3], [0x4c, 0x42, 0x38]);
+        assert!(taskbar_px[0] > taskbar_px[2], "la barra de tareas no es azulada: {taskbar_px:?}");
         for c in [FG_TERM, ERROR_TERM, GREEN_TERM, MUTED_TERM] {
             assert!(contrast_vs_terminal(c) >= 4.5, "contraste de {c:?} sobre #1a1a1a");
         }
         // La selección final no corta ninguna de las cuatro líneas del
         // error (x desde 100, y 190..326, separadas 34 px).
-        for line in [
-            "error[E0599]: no method named `guardar`",
-            " --> src\\captura.rs:42:14",
-            "42 |     captura.guardar(ruta);",
-            "  |            ^^^^^^^ method not found",
-        ] {
+        let lines: [&str; 4] = if lang == "en" {
+            [
+                "error[E0599]: no method named `save`",
+                " --> src\\capture.rs:42:14",
+                "42 |     capture.save(path);",
+                "  |            ^^^^ method not found",
+            ]
+        } else {
+            [
+                "error[E0599]: no method named `guardar`",
+                " --> src\\captura.rs:42:14",
+                "42 |     captura.guardar(ruta);",
+                "  |            ^^^^^^^ method not found",
+            ]
+        };
+        for line in lines {
             assert!(100 + term_line_width(line) <= DEMO_SEL.right - 12, "línea {line:?} cortada por la selección");
         }
         const {

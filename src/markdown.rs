@@ -513,7 +513,7 @@ fn inline(out: &mut String, s: &str, ctx: &Ctx) {
                     if i > 0 && !c[i - 1].is_whitespace() {
                         out.push(' ');
                     }
-                    out.push_str(&format!("{{\\fs16\\cf{MUTED} Sin verificar}}"));
+                    out.push_str(&format!("{{\\fs16\\cf{MUTED} {}}}", crate::i18n::t_current(crate::i18n::Key::Unverified)));
                 }
                 i += 3;
             } else if !ctx.final_text && is_incomplete_citation(&c[i..]) {

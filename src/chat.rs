@@ -376,20 +376,20 @@ fn open(owner: HWND, conv: Conversation, shot: Arc<Shot>, near: Option<RECT>) {
 
 fn idle_status() -> String {
     let m = Config::load().model;
-    if m.is_empty() { "Sin modelo: elígelo en Ajustes".into() } else { m }
+    if m.is_empty() { crate::i18n::t_current(crate::i18n::Key::IdleNoModel).into() } else { m }
 }
 
 fn message_rtf(m: &Message, template: &str, final_text: bool) -> String {
     if m.role == "user" {
         // En los mensajes del usuario no hay enlaces de palabras clave.
-        md::label("Tú") + &md::plain(&m.text, md::TEXT)
+        md::label(crate::i18n::t_current(crate::i18n::Key::You)) + &md::plain(&m.text, md::TEXT)
     } else {
         let body = if m.direct {
             md::render_with_literal(&m.text, template, final_text, &m.sources)
         } else {
             md::render_with(&m.text, template, final_text, &m.sources)
         };
-        md::label("Companion") + &body
+        md::label(crate::i18n::t_current(crate::i18n::Key::Companion)) + &body
     }
 }
 
@@ -446,6 +446,7 @@ fn create(owner: HWND, conv: &Conversation) -> Option<()> {
             search_template: Config::load().browser_search_url,
             sel_range: CHARRANGE::default(), sel_text: String::new(),
         }));
+        retext_buttons();
         fonts();
         if let Some(r) = SAVED_RECT.with(|s| s.borrow_mut().take()) {
             let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
@@ -572,9 +573,9 @@ fn capture_button_rects(l: i32, dpi: u32) -> (RECT, RECT, RECT) {
     let s = |v| scale(v, dpi);
     let (top, bottom) = (s(10), s(38));
     let gap = s(8);
-    let w1 = capture_button_width("Guardar", dpi);
-    let w2 = capture_button_width("Guardar como…", dpi);
-    let w3 = capture_button_width("Copiar", dpi);
+    let w1 = capture_button_width(crate::i18n::t_current(crate::i18n::Key::Save), dpi);
+    let w2 = capture_button_width(crate::i18n::t_current(crate::i18n::Key::SaveAs), dpi);
+    let w3 = capture_button_width(crate::i18n::t_current(crate::i18n::Key::Copy), dpi);
     (
         RECT { left: l, top, right: l + w1, bottom },
         RECT { left: l + w1 + gap, top, right: l + w1 + gap + w2, bottom },
@@ -752,9 +753,9 @@ fn ask_mode(text: String, auto: bool, forced: Option<crate::harness::Mode>) {
         Some((c.conv.clone(), shot, c.gen, cancel))
     })
     .flatten() else {
-        return append(view, &md::plain("La captura de esta conversación ya no existe; haz una nueva.", md::ERROR), true);
+        return append(view, &md::plain(crate::i18n::t_current(crate::i18n::Key::CaptureGone), md::ERROR), true);
     };
-    set_status("Preparando…");
+    set_status(crate::i18n::t_current(crate::i18n::Key::Preparing));
     refresh_send();
     let target = hwnd.0 as isize;
     std::thread::spawn(move || {
@@ -886,9 +887,26 @@ fn set_status(s: &str) {
     }
 }
 
+/// Reescribe los textos de los botones con el idioma actual (al
+/// abrir y al cambiar el idioma en Ajustes, vía `config_changed`).
+fn retext_buttons() {
+    if let Some((send, again, translate, sel, save, save_as, copy, busy)) = with(|c| (
+        c.send, c.again, c.translate_btn, c.sel_btn, c.save_btn, c.save_as_btn, c.copy_btn, c.cancel.is_some(),
+    )) {
+        set_text(send, if busy { crate::i18n::t_current(crate::i18n::Key::Stop) } else { crate::i18n::t_current(crate::i18n::Key::Send) });
+        set_text(again, crate::i18n::t_current(crate::i18n::Key::NewCapture));
+        set_text(translate, crate::i18n::t_current(crate::i18n::Key::Translate));
+        set_text(sel, crate::i18n::t_current(crate::i18n::Key::SearchInBrowser));
+        set_text(save, crate::i18n::t_current(crate::i18n::Key::Save));
+        set_text(save_as, crate::i18n::t_current(crate::i18n::Key::SaveAs));
+        set_text(copy, crate::i18n::t_current(crate::i18n::Key::Copy));
+        unsafe { let _ = InvalidateRect(send, None, true); }
+    }
+}
+
 fn refresh_send() {
     if let Some((b, busy)) = with(|c| (c.send, c.cancel.is_some())) {
-        set_text(b, if busy { "Parar" } else { "Enviar" });
+        set_text(b, if busy { crate::i18n::t_current(crate::i18n::Key::Stop) } else { crate::i18n::t_current(crate::i18n::Key::Send) });
         unsafe {
             let _ = InvalidateRect(b, None, true);
         }
@@ -920,8 +938,8 @@ fn on_save_click() {
     let dir = capture_io::effective_save_dir(&Config::load());
     std::thread::spawn(move || {
         let msg = match capture_io::save_to_dir(&shot, &id, &dir) {
-            Ok(p) => format!("Guardada en {}", p.display()),
-            Err(e) => format!("No se pudo guardar la captura: {e}"),
+            Ok(p) => crate::i18n::t_current(crate::i18n::Key::SavedIn).replace("{}", &p.display().to_string()),
+            Err(e) => crate::i18n::t_current(crate::i18n::Key::SaveFailed).replace("{}", &e.to_string()),
         };
         post_capture_result(HWND(target as *mut _), msg);
     });
@@ -948,7 +966,7 @@ fn on_save_as_click() {
         capture_io::SaveAsOutcome::Cancelled => {}
         capture_io::SaveAsOutcome::Error(e) => {
             if with(|c| c.cancel.is_none()) == Some(true) {
-                set_status(&format!("No se pudo guardar: {e}"));
+                set_status(&crate::i18n::t_current(crate::i18n::Key::SaveFailedShort).replace("{}", &e.to_string()));
             }
         }
         capture_io::SaveAsOutcome::Chosen(choice) => {
@@ -960,10 +978,10 @@ fn on_save_as_click() {
             std::thread::spawn(move || {
                 let png = match capture_io::original_png(&shot, &id) {
                     Ok(p) => p,
-                    Err(e) => return post_capture_result(HWND(target as *mut _), format!("No se pudo guardar la captura: {e}")),
+                    Err(e) => return post_capture_result(HWND(target as *mut _), crate::i18n::t_current(crate::i18n::Key::SaveFailed).replace("{}", &e.to_string())),
                 };
                 if let Err(e) = crate::config::write_atomic(&choice.path, &png) {
-                    return post_capture_result(HWND(target as *mut _), format!("No se pudo guardar la captura: {e}"));
+                    return post_capture_result(HWND(target as *mut _), crate::i18n::t_current(crate::i18n::Key::SaveFailed).replace("{}", &e.to_string()));
                 }
                 if persist_default {
                     if let Some(dir) = choice.path.parent() {
@@ -974,7 +992,7 @@ fn on_save_as_click() {
                         }
                     }
                 }
-                post_capture_result(HWND(target as *mut _), format!("Guardada en {}", choice.path.display()));
+                post_capture_result(HWND(target as *mut _), crate::i18n::t_current(crate::i18n::Key::SavedIn).replace("{}", &choice.path.display().to_string()));
             });
         }
     }
@@ -986,8 +1004,8 @@ fn on_copy_click() {
     let target = hwnd.0 as isize;
     std::thread::spawn(move || {
         let msg = match capture_io::copy_original(&shot, &id, HWND(target as *mut _)) {
-            Ok(()) => "Imagen copiada".into(),
-            Err(e) => format!("No se pudo copiar la imagen: {e}"),
+            Ok(()) => crate::i18n::t_current(crate::i18n::Key::ImageCopied).into(),
+            Err(e) => crate::i18n::t_current(crate::i18n::Key::CopyImageFailed).replace("{}", &e.to_string()),
         };
         post_capture_result(HWND(target as *mut _), msg);
     });
@@ -998,7 +1016,7 @@ fn show_capture_menu(hwnd: HWND, screen_pt: POINT) {
     if menu.0.is_null() {
         return;
     }
-    append_menu(menu, MENU_ITEM_FLAGS(MF_STRING.0), ID_MENU_COPY_CAPTURE, "Copiar");
+    append_menu(menu, MENU_ITEM_FLAGS(MF_STRING.0), ID_MENU_COPY_CAPTURE, crate::i18n::t_current(crate::i18n::Key::Copy));
     let id = unsafe { TrackPopupMenu(menu, TPM_RETURNCMD, screen_pt.x, screen_pt.y, 0, hwnd, None).0 };
     unsafe {
         let _ = DestroyMenu(menu);
@@ -1020,6 +1038,8 @@ fn submit() {
 
 /// Recarga el estado visible tras cambiar los ajustes.
 pub fn config_changed() {
+    crate::i18n::set_from_config_value(&Config::load().ui_language);
+    retext_buttons();
     with(|c| c.search_template = Config::load().browser_search_url);
     if with(|c| c.cancel.is_none()) == Some(true) {
         set_status(&idle_status());
@@ -1056,7 +1076,7 @@ extern "system" fn input_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _: usiz
                     SetTextColor(dc, MUTED);
                     let mut rc = RECT::default();
                     let _ = GetClientRect(h, &mut rc);
-                    let mut t = wide("Pregunta sobre la captura…");
+                    let mut t = wide(crate::i18n::t_current(crate::i18n::Key::QuestionPlaceholder));
                     t.pop();
                     DrawTextW(dc, &mut t, &mut rc, DT_LEFT | DT_NOPREFIX);
                     SelectObject(dc, old);
@@ -1503,10 +1523,10 @@ fn show_view_menu(view: HWND, screen_pt: POINT) {
         menu,
         f(has),
         ID_MENU_SEARCH,
-        if links::is_single_url(&text) { "Abrir enlace" } else { "Buscar en el navegador" },
+        if links::is_single_url(&text) { crate::i18n::t_current(crate::i18n::Key::OpenLink) } else { crate::i18n::t_current(crate::i18n::Key::SearchInBrowser) },
     );
-    append_menu(menu, f(has), ID_MENU_COPY, "Copiar");
-    append_menu(menu, f(has), ID_MENU_ASK, "Preguntar sobre esto");
+    append_menu(menu, f(has), ID_MENU_COPY, crate::i18n::t_current(crate::i18n::Key::Copy));
+    append_menu(menu, f(has), ID_MENU_ASK, crate::i18n::t_current(crate::i18n::Key::AskAboutThis));
     let id = unsafe { TrackPopupMenu(menu, TPM_RETURNCMD, screen_pt.x, screen_pt.y, 0, view, None).0 };
     unsafe {
         let _ = DestroyMenu(menu);

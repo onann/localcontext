@@ -196,7 +196,7 @@ pub(crate) fn request_ext(
             dwExtraInfoLength: u32::MAX,
             ..Default::default()
         };
-        WinHttpCrackUrl(&wurl, 0, &mut c).map_err(|_| "La URL del endpoint no es válida".to_string())?;
+        WinHttpCrackUrl(&wurl, 0, &mut c).map_err(|_| crate::i18n::t_current(crate::i18n::Key::EndpointUrlInvalid).to_string())?;
         let part = |p: PWSTR, n: u32| HSTRING::from_wide(std::slice::from_raw_parts(p.0, n as usize)).unwrap_or_default();
         let host = part(c.lpszHostName, c.dwHostNameLength);
         let mut path = part(c.lpszUrlPath, c.dwUrlPathLength).to_string_lossy();
@@ -238,7 +238,7 @@ pub(crate) fn request_ext(
         )
         .map_err(e)?;
         if (300..400).contains(&status) {
-            return Err(format!("El servidor ha respondido {status} (redirección no seguida)"));
+            return Err(crate::i18n::t_current(crate::i18n::Key::ServerRedirect).replace("{}", &status.to_string()));
         }
 
         let mut buf = vec![0u8; 16 * 1024];
@@ -352,8 +352,8 @@ fn http_error(status: u16, body: &[u8]) -> String {
     let msg = v["error"]["message"].as_str().or(v["error"].as_str()).or(v["message"].as_str()).unwrap_or(text.trim());
     let msg: String = msg.chars().take(400).collect();
     match status {
-        401 | 403 => format!("El servidor pide una API key válida ({status}). Ponla en Ajustes, desde el icono de la bandeja."),
-        _ => format!("El servidor ha respondido {status}: {msg}"),
+        401 | 403 => crate::i18n::t_current(crate::i18n::Key::ServerNeedsApiKey).replace("{}", &status.to_string()),
+        _ => crate::i18n::t_current(crate::i18n::Key::ServerResponded).replacen("{}", &status.to_string(), 1).replacen("{}", &msg, 1),
     }
 }
 
@@ -409,7 +409,7 @@ fn probe_vision_with_cancel(cfg: &Config, cancel: &AtomicBool) -> VisionCheck {
                 }
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                return VisionCheck::Error("No se ha podido comprobar la visión: la comprobación se ha detenido.".into());
+                return VisionCheck::Error(crate::i18n::t_current(crate::i18n::Key::VisionCheckStopped).into());
             }
         }
     }
@@ -442,7 +442,7 @@ fn probe_vision_inner(cfg: &Config) -> VisionCheck {
         data.len() < 4 << 20
     }) {
         Ok(s) => s,
-        Err(e) => return VisionCheck::Error(format!("No se ha podido comprobar la visión: {e}")),
+        Err(e) => return VisionCheck::Error(crate::i18n::t_current(crate::i18n::Key::VisionCheckFailed).replace("{}", &e.to_string())),
     };
     if status != 200 {
         return if rejects_images(status, &data) {
@@ -459,9 +459,7 @@ fn probe_vision_inner(cfg: &Config) -> VisionCheck {
         // modelo que razona puede agotar `max_tokens` pensando. No es un
         // «no»; se deja el estado como estaba.
         _ => {
-            return VisionCheck::Error(
-                "Respuesta vacía o no reconocida; no se ha podido confirmar la visión.".into(),
-            );
+            return VisionCheck::Error(crate::i18n::t_current(crate::i18n::Key::VisionCheckEmpty).into());
         }
     };
     if answer_is_red_then_blue(&text) {
@@ -715,7 +713,7 @@ pub(crate) fn answer_mode_search<'a>(
     if cfg.model.trim().is_empty() {
         let _ = shot.preserve_full(&crate::history::full_path(&conv.id));
         write_turn_trace(cfg, trace_started, mode, &[], "", &[], "no_model");
-        return emit(Event::Error("No hay ningún modelo elegido. Selecciónalo en Ajustes, desde el icono de la bandeja.".into()));
+        return emit(Event::Error(crate::i18n::t_current(crate::i18n::Key::NoModelChosen).into()));
     }
     let path = image_path(&conv.id);
     if !path.exists() {
@@ -758,7 +756,7 @@ pub(crate) fn answer_mode_search<'a>(
         if let Some(v) = checked_vision(cfg, &vkey) {
             v
         } else {
-            emit(Event::Status("Comprobando si el modelo ve imágenes…".into()));
+            emit(Event::Status(crate::i18n::t_current(crate::i18n::Key::CheckingVision).into()));
             match probe_vision_with_cancel(cfg, cancel) {
                 VisionCheck::Yes => {
                     save_vision_checked(&cfg.endpoint, &cfg.model, true);
@@ -785,7 +783,7 @@ pub(crate) fn answer_mode_search<'a>(
 
     loop {
         if !vision && conv.ocr.is_none() {
-            emit(Event::Status("Leyendo el texto de la captura…".into()));
+            emit(Event::Status(crate::i18n::t_current(crate::i18n::Key::ReadingCaptureText).into()));
             match ocr::recognize_shot(shot) {
                 Ok(t) => {
                     emit(Event::Ocr(t.clone()));
@@ -794,7 +792,7 @@ pub(crate) fn answer_mode_search<'a>(
                 Err(e) => {
                     let _ = shot.preserve_full(&crate::history::full_path(&conv.id));
                     write_turn_trace(cfg, trace_started, mode, &[], "", &[], "ocr_failed");
-                    return emit(Event::Error(format!("El OCR de Windows ha fallado: {}", e.message())));
+                    return emit(Event::Error(crate::i18n::t_current(crate::i18n::Key::OcrFailed).replace("{}", &e.message())));
                 }
             }
         }
@@ -804,12 +802,9 @@ pub(crate) fn answer_mode_search<'a>(
             // Solo si está comprobado que no ve imágenes se dice eso:
             // lo declarado o un error no son prueba de nada.
             return emit(Event::Error(if checked_vision(cfg, &vkey) == Some(false) {
-                format!(
-                    "«{}» no admite imágenes y en la captura no hay texto legible. Para identificar objetos hace falta un modelo con visión; elígelo en Ajustes. Si el modelo o el servidor han cambiado, pulsa «Comprobar» en Ajustes.",
-                    cfg.model
-                )
+                crate::i18n::t_current(crate::i18n::Key::NoModelNoText).replace("{}", &cfg.model)
             } else {
-                "En la captura no hay texto legible y el modelo no ha podido ver la imagen.".into()
+                crate::i18n::t_current(crate::i18n::Key::NoTextNoVision).into()
             }));
         }
         // El PNG ya existe y el OCR, si hizo falta, se hizo a tamaño
@@ -828,7 +823,7 @@ pub(crate) fn answer_mode_search<'a>(
             write_turn_trace(cfg, trace_started, mode, &[], "", &[], "cancelled");
             return;
         }
-        emit(Event::Status(if vision { "Mirando la captura…".into() } else { "Pensando (solo texto OCR)…".into() }));
+        emit(Event::Status(if vision { crate::i18n::t_current(crate::i18n::Key::LookingAtCapture).into() } else { crate::i18n::t_current(crate::i18n::Key::ThinkingOcrOnly).into() }));
 
         let url = vision.then(|| {
             format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(shot.png()))
@@ -893,7 +888,7 @@ pub(crate) fn answer_mode_search<'a>(
             let (status, err) = match (res, stream_err) {
                 (Err(e), _) => {
                     write_turn_trace(cfg, trace_started, mode, &trace_attempts, &turn_text, &sources, "http_error");
-                    return emit(Event::Error(format!("No he podido completar la petición a {}: {e}", cfg.endpoint)));
+                    return emit(Event::Error(crate::i18n::t_current(crate::i18n::Key::RequestFailed).replacen("{}", &cfg.endpoint, 1).replacen("{}", &e.to_string(), 1)));
                 }
                 (Ok(_), Some(b)) => (500, b),
                 (Ok(s), None) => (s, err),
@@ -904,7 +899,7 @@ pub(crate) fn answer_mode_search<'a>(
                 if !with_tools || calls.is_empty() {
                     let stop = if got { "done" } else { "no_text" };
                     write_turn_trace(cfg, trace_started, mode, &trace_attempts, &turn_text, &sources, stop);
-                    return emit(if got { Event::Done } else { Event::Error("El modelo no ha devuelto ningún texto.".into()) });
+                    return emit(if got { Event::Done } else { Event::Error(crate::i18n::t_current(crate::i18n::Key::NoTextReturned).into()) });
                 }
                 // Los mensajes de herramienta viven solo en este turno: el
                 // historial de chat solo guarda la respuesta final.
@@ -922,9 +917,9 @@ pub(crate) fn answer_mode_search<'a>(
                         return;
                     }
                     let content = if call.name != "buscar_web" {
-                        format!("Herramienta desconocida: {}", call.name)
+                        crate::i18n::t_current(crate::i18n::Key::UnknownTool).replace("{}", &call.name)
                     } else if searches_done >= spec.max_searches {
-                        "Límite de búsquedas alcanzado".to_string()
+                        crate::i18n::t_current(crate::i18n::Key::SearchLimit).to_string()
                     } else {
                         searches_done += 1;
                         let consulta = serde_json::from_str::<Value>(&call.arguments)
@@ -932,7 +927,7 @@ pub(crate) fn answer_mode_search<'a>(
                             .and_then(|v| v["consulta"].as_str().map(str::to_string));
                         match consulta {
                             Some(q) if !q.trim().is_empty() => {
-                                emit(Event::Status(format!("Buscando en la web: {}…", q.trim())));
+                                emit(Event::Status(crate::i18n::t_current(crate::i18n::Key::SearchingWeb).replace("{}", q.trim())));
                                 let started = Instant::now();
                                 let outcome = match search {
                                     Some(f) => f(&q),
@@ -957,11 +952,11 @@ pub(crate) fn answer_mode_search<'a>(
                                             results: 0,
                                             elapsed_ms: started.elapsed().as_millis() as u64,
                                         });
-                                        format!("La búsqueda ha fallado: {e}")
+                                        crate::i18n::t_current(crate::i18n::Key::SearchFailed).replace("{}", &e.to_string())
                                     }
                                 }
                             }
-                            _ => "No se ha podido interpretar la consulta de búsqueda.".into(),
+                            _ => crate::i18n::t_current(crate::i18n::Key::BadSearchQuery).into(),
                         }
                     };
                     messages.push(json!({"role": "tool", "tool_call_id": call.id, "content": content}));
@@ -992,7 +987,7 @@ pub(crate) fn answer_mode_search<'a>(
         }
         if !vision_fallback {
             write_turn_trace(cfg, trace_started, mode, &trace_attempts, &turn_text, &sources, "max_rounds");
-            return emit(Event::Error("El modelo no ha devuelto una respuesta final tras las búsquedas.".into()));
+            return emit(Event::Error(crate::i18n::t_current(crate::i18n::Key::NoFinalAnswer).into()));
         }
     }
 }

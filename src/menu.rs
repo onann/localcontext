@@ -61,9 +61,9 @@ impl VisionState {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Yes => "Con visión",
-            Self::No => "Sin visión · OCR",
-            Self::Unknown | Self::DeclaredTextOnly => "Visión sin confirmar",
+            Self::Yes => crate::i18n::t_current(crate::i18n::Key::VisionWith),
+            Self::No => crate::i18n::t_current(crate::i18n::Key::VisionWithout),
+            Self::Unknown | Self::DeclaredTextOnly => crate::i18n::t_current(crate::i18n::Key::VisionUnconfirmed),
         }
     }
 
@@ -387,15 +387,15 @@ pub fn measure(row: &Row, dpi: u32) -> (i32, i32) {
     let mut total: i32 = s(220);
     match row {
         Row::Header { model, vision } => {
-            let model_text = if model.is_empty() { "Sin modelo configurado" } else { model.as_str() };
+            let model_text = if model.is_empty() { crate::i18n::t_current(crate::i18n::Key::NoModelConfigured) } else { model.as_str() };
             total = s(36) + measure_text(dc, small, model_text) + s(4) + measure_text(dc, small, &format!("· {}", vision.label())) + s(12);
             total = total.max(s(280));
         }
         Row::Capture { hotkey } => {
-            total = s(36) + measure_text(dc, font, "Seleccionar zona") + s(12) + measure_text(dc, small, hotkey) + s(12);
+            total = s(36) + measure_text(dc, font, crate::i18n::t_current(crate::i18n::Key::SelectAreaRow)) + s(12) + measure_text(dc, small, hotkey) + s(12);
         }
         Row::HistoryPopup => {
-            total = (s(36) + measure_text(dc, font, "Historial") + s(34)).max(s(220));
+            total = (s(36) + measure_text(dc, font, crate::i18n::t_current(crate::i18n::Key::HistoryTitle)) + s(34)).max(s(220));
         }
         Row::History { title, time } => {
             // Ancho total del historial limitado a ~420 px lógicos: el
@@ -404,19 +404,19 @@ pub fn measure(row: &Row, dpi: u32) -> (i32, i32) {
             total = total.min(s(420)).max(s(220));
         }
         Row::HistoryEmpty => {
-            total = (measure_text(dc, small, "Sin conversaciones en los últimos 7 días") + s(24)).max(s(220));
+            total = (measure_text(dc, small, crate::i18n::t_current(crate::i18n::Key::NoConversations)) + s(24)).max(s(220));
         }
         Row::Settings => {
-            total = (s(36) + measure_text(dc, font, "Ajustes…") + s(12)).max(s(220));
+            total = (s(36) + measure_text(dc, font, crate::i18n::t_current(crate::i18n::Key::SettingsEllipsis)) + s(12)).max(s(220));
         }
         Row::Autostart { .. } => {
-            total = (s(36) + measure_text(dc, font, "Iniciar con Windows") + s(34)).max(s(220));
+            total = (s(36) + measure_text(dc, font, crate::i18n::t_current(crate::i18n::Key::Autostart)) + s(34)).max(s(220));
         }
         Row::Clear => {
-            total = (s(36) + measure_text(dc, font, "Borrar historial…") + s(12)).max(s(220));
+            total = (s(36) + measure_text(dc, font, crate::i18n::t_current(crate::i18n::Key::ClearHistoryEllipsis)) + s(12)).max(s(220));
         }
         Row::Exit => {
-            total = (s(36) + measure_text(dc, font, "Salir") + s(12)).max(s(220));
+            total = (s(36) + measure_text(dc, font, crate::i18n::t_current(crate::i18n::Key::Exit)) + s(12)).max(s(220));
         }
         Row::Separator => {}
     }
@@ -492,7 +492,7 @@ fn layout(dc: HDC, rc: &RECT, row: &Row, active: bool, dpi: u32, underline: bool
     let _ = active;
     match row {
         Row::Header { model, vision } => {
-            let model_text = if model.is_empty() { "Sin modelo configurado".to_string() } else { model.clone() };
+            let model_text = if model.is_empty() { crate::i18n::t_current(crate::i18n::Key::NoModelConfigured).to_string() } else { model.clone() };
             let title = RECT { left: rc.left + s(36), top: rc.top + s(4), right: rc.right - s(12), bottom: rc.top + s(22) };
             let mw = measure_text(dc, small, &model_text);
             let sub_top = rc.top + s(26);
@@ -507,7 +507,7 @@ fn layout(dc: HDC, rc: &RECT, row: &Row, active: bool, dpi: u32, underline: bool
         }
         Row::HistoryEmpty => vec![Spec {
             rc: RECT { left: rc.left + s(12), top: rc.top, right: rc.right - s(12), bottom: rc.bottom },
-            text: "Sin conversaciones en los últimos 7 días".into(),
+            text: crate::i18n::t_current(crate::i18n::Key::NoConversations).into(),
             font: FontKind::Small12,
             color: theme::DISABLED,
             right: false,
@@ -524,17 +524,17 @@ fn layout(dc: HDC, rc: &RECT, row: &Row, active: bool, dpi: u32, underline: bool
         Row::Capture { hotkey } => {
             let rr = right_rect(rc, measure_text(dc, small, hotkey), dpi);
             vec![
-                Spec { rc: left_rect(rc, &rr, dpi), text: mnemonic("Seleccionar zona", access_key(row), underline), font: FontKind::Bold13, color: theme::FG, right: false, underline, ellipsis: false },
+                Spec { rc: left_rect(rc, &rr, dpi), text: mnemonic(crate::i18n::t_current(crate::i18n::Key::SelectAreaRow), access_key(row), underline), font: FontKind::Bold13, color: theme::FG, right: false, underline, ellipsis: false },
                 Spec { rc: rr, text: hotkey.clone(), font: FontKind::Small12, color: theme::MUTED, right: true, underline: false, ellipsis: false },
             ]
         }
         _ => {
             let label = match row {
-                Row::HistoryPopup => "Historial",
-                Row::Settings => "Ajustes…",
-                Row::Autostart { .. } => "Iniciar con Windows",
-                Row::Clear => "Borrar historial…",
-                Row::Exit => "Salir",
+                Row::HistoryPopup => crate::i18n::t_current(crate::i18n::Key::HistoryTitle),
+                Row::Settings => crate::i18n::t_current(crate::i18n::Key::SettingsEllipsis),
+                Row::Autostart { .. } => crate::i18n::t_current(crate::i18n::Key::Autostart),
+                Row::Clear => crate::i18n::t_current(crate::i18n::Key::ClearHistoryEllipsis),
+                Row::Exit => crate::i18n::t_current(crate::i18n::Key::Exit),
                 _ => "",
             };
             let right = if matches!(row, Row::HistoryPopup | Row::Autostart { .. }) {

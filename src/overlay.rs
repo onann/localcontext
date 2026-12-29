@@ -102,7 +102,8 @@ pub fn open(owner: HWND) {
         let font = make_font(15, system_dpi(), true);
         OWNER.set(owner);
         STATE.set(Some(State { bright, back: None, font, origin: POINT { x, y }, start: None, sel: RECT::default() }));
-        match CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, CLASS, w!("Selecciona una zona"), WS_POPUP, x, y, w, h, None, None, instance(), None) {
+        let title_w = crate::util::wide(crate::i18n::t_current(crate::i18n::Key::SelectArea));
+        match CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, CLASS, PCWSTR(title_w.as_ptr()), WS_POPUP, x, y, w, h, None, None, instance(), None) {
             Ok(hwnd) => {
                 let _ = ShowWindow(hwnd, SW_SHOW);
                 let _ = SetForegroundWindow(hwnd);
@@ -300,7 +301,7 @@ unsafe fn paint_bands(dc: HDC, dirty: RECT, bright: &mut Dib, back: &mut Dib, fo
                 let old = SelectObject(back.dc, font);
                 SetBkMode(back.dc, TRANSPARENT);
                 SetTextColor(back.dc, COLORREF(0xffffff));
-                let mut t = wide("Arrastra para seleccionar   ·   Esc para cancelar");
+                let mut t = wide(crate::i18n::t_current(crate::i18n::Key::DragToSelect));
                 t.pop();
                 DrawTextW(back.dc, &mut t, &mut rc, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
                 SelectObject(back.dc, old);

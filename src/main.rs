@@ -130,7 +130,7 @@ unsafe fn add_tray(hwnd: HWND) {
         }
     }
     d.hIcon = hicon;
-    copy_to(&mut d.szTip, "LocalCompanion: pulsa para seleccionar una zona");
+    copy_to(&mut d.szTip, crate::i18n::t_current(crate::i18n::Key::TrayTip));
     let _ = Shell_NotifyIconW(NIM_ADD, &d);
 }
 
@@ -151,7 +151,7 @@ unsafe fn register_hotkey(hwnd: HWND) {
     }
     let ok = hotkey::parse(&hk).is_some_and(|(m, k)| RegisterHotKey(hwnd, 1, m, k).is_ok());
     if !ok {
-        notify(hwnd, &format!("El atajo {hk} no es válido o lo usa otra aplicación. Cámbialo en Ajustes."));
+        notify(hwnd, &crate::i18n::t_current(crate::i18n::Key::HotkeyInvalid).replace("{hk}", &hk));
     }
 }
 
@@ -207,8 +207,8 @@ unsafe fn menu(hwnd: HWND) {
         menu::ID_SETTINGS => settings::open(hwnd),
         menu::ID_AUTOSTART => toggle_autostart(),
         menu::ID_CLEAR => {
-            let q = w!("¿Borrar todas las conversaciones guardadas y sus capturas?");
-            if MessageBoxW(hwnd, q, w!("LocalCompanion"), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES {
+            let q = crate::util::wide(crate::i18n::t_current(crate::i18n::Key::ClearHistoryQuestion));
+            if MessageBoxW(hwnd, PCWSTR(q.as_ptr()), w!("LocalCompanion"), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES {
                 chat::forget();
                 history::clear();
                 trace::clear();

@@ -700,7 +700,11 @@ fn refresh_translate_button(text: &str) {
         if c.cancel.is_some() || c.translate_used {
             false
         } else {
-            crate::language::should_translate(text, crate::language::user_language())
+            crate::language::should_translate(text, match crate::i18n::current() {
+                crate::i18n::LanguageCode::En => "en",
+                crate::i18n::LanguageCode::Es => "es",
+                crate::i18n::LanguageCode::Gl => "gl",
+            })
         }
     }) == Some(true);
     with(|c| c.translate_visible = show);
@@ -1719,8 +1723,8 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                         if with(|c| c.cancel.is_none()) == Some(true) {
                             with(|c| c.translate_used = true);
                             hide_translate_button();
-                            let target = crate::language::language_name(crate::language::user_language());
-                            ask_mode(format!("Tradúcelo al {target}"), false, Some(crate::harness::Mode::AccionDirecta));
+                            let target = crate::i18n::current().own_name();
+                            ask_mode(crate::i18n::t_current(crate::i18n::Key::TranslateTo).replace("{}", target), false, Some(crate::harness::Mode::AccionDirecta));
                         }
                     }
                     ID_INPUT if code == EN_CHANGE => {

@@ -481,7 +481,7 @@ fn answer_is_red_then_blue(text: &str) -> bool {
         .map(str::to_string)
         .collect();
     let first = |set: &[&str]| tokens.iter().position(|t| set.contains(&t.as_str()));
-    matches!((first(&["rojo", "red"]), first(&["azul", "blue"])), (Some(r), Some(b)) if r < b)
+    matches!((first(&["rojo", "red", "vermello"]), first(&["azul", "blue"])), (Some(r), Some(b)) if r < b)
 }
 
 /// Separa el flujo SSE en líneas `data:`, aunque lleguen partidas entre lecturas.
@@ -1501,7 +1501,7 @@ mod tests {
 
     #[test]
     fn probe_vision_accepts_red_then_blue() {
-        for answer in ["rojo y azul", "Red, blue", "El primero es rojo y el segundo, azul"] {
+        for answer in ["rojo y azul", "Red, blue", "El primero es rojo y el segundo, azul", "vermello e azul", "O primeiro é vermello e o segundo, azul"] {
             let fake = fake_server(vec![(200, probe_reply(answer))]);
             assert_eq!(probe_vision(&probe_cfg(&fake.base)), VisionCheck::Yes, "{answer}");
             let req = fake.requests.lock().unwrap()[0].clone();

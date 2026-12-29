@@ -451,6 +451,7 @@ fn rescale_to_dpi(hwnd: HWND, new_dpi: u32, rect: RECT) {
     // fuente lo recalcula): se reaplica su altura de ítem, como al
     // crearlo tras fijar la fuente.
     let _ = send(old_u.language, CB_SETITEMHEIGHT, (-1i32) as usize, scale(edit_h, new_dpi) as isize);
+    move_hwnd(old_u.language, 200, 358 + (32 - (edit_h + 6)) / 2, 500, edit_h + 6);
     // (7) Solo ahora se liberan las fuentes antiguas y se repinta.
     for f in old_fonts {
         let _ = unsafe { DeleteObject(f) };
@@ -1108,6 +1109,10 @@ fn open_impl(owner: HWND, force_dpi: Option<u32>, offscreen: bool) {
             let _ = SetWindowTheme(language, w!("DarkMode_Explorer"), None);
         }
         let _ = send(language, CB_SETITEMHEIGHT, (-1i32) as usize, s(edit_h) as isize);
+        // Como el desplegable de modelo: al fijar la altura de ítem
+        // Windows puede recalcularla; se reposiciona a su rectángulo
+        // de diseño para que no quede banda gris ni texto pegado.
+        let _ = SetWindowPos(language, None, s(200), s(lang_combo_y), s(500), s(lang_combo_h), SWP_NOZORDER | SWP_NOACTIVATE);
         let _ = SetWindowSubclass(language, Some(combo_proc), 2, 0);
         for text in [
             crate::i18n::t_current(crate::i18n::Key::SystemOption),
@@ -2935,6 +2940,34 @@ mod tests {
         };
         assert!(g1 <= g0 + 2, "GDI: {g0} -> {g1}");
         assert!(u1 <= u0 + 2, "USER: {u0} -> {u1}");
+    }
+
+    #[test]
+    fn combo_de_idioma_paridad_con_el_de_modelo() {
+        let _guard = test_guard();
+        write_fictional_config_lang(None, "es");
+        open_impl(HWND::default(), Some(96), true);
+        let u = ui().expect("Ajustes abierto");
+        unsafe {
+            // Teclado: tabulación en el orden de tabulación.
+            let style = GetWindowLongW(u.language, GWL_STYLE);
+            assert!(style & (WS_TABSTOP.0 as i32) != 0, "el combo de idioma debe ser alcanzable con Tab");
+            // Cuatro entradas y altura igual a la del desplegable de modelo.
+            assert_eq!(send(u.language, CB_GETCOUNT, 0, 0), 4);
+            let mut lang_r = RECT::default();
+            let mut model_r = RECT::default();
+            let _ = GetClientRect(u.language, &mut lang_r);
+            let _ = GetClientRect(u.model, &mut model_r);
+            assert_eq!(lang_r.bottom - lang_r.top, model_r.bottom - model_r.top, "altura del combo de idioma y de modelo");
+            assert_eq!(lang_r.right - lang_r.left, scale(500, 96), "ancho del combo de idioma");
+        }
+        // Cambia con flecha al tener el foco (navegación con teclado).
+        unsafe {
+            let _ = SetFocus(u.language);
+            let _ = send(u.language, WM_KEYDOWN, VK_DOWN.0 as usize, 0);
+        }
+        assert_eq!(send(u.language, CB_GETCURSEL, 0, 0) as usize, language_index("gl"));
+        unsafe { let _ = DestroyWindow(u.hwnd); }
     }
 }
 

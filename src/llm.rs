@@ -1084,7 +1084,7 @@ mod tests {
 
     #[test]
     fn bold_instruction_only_in_sent_copy_and_survives_strip() {
-        let cfg = Config { model: "m".into(), system_prompt: "Prompt base.".into(), ..Default::default() };
+        let cfg = Config { model: "m".into(), system_prompt: "Prompt base.".into(), ui_language: "es".into(), ..Default::default() };
         let conv = Conversation { id: "x".into(), updated: 0, ocr: None, messages: vec![] };
         let mut msgs = build_messages(&cfg, &conv, None);
         let sent = msgs[0]["content"].as_str().unwrap();
@@ -1098,7 +1098,7 @@ mod tests {
         strip_search_instruction(&mut msgs, &cfg, harness::Mode::Fast, "2026-12-29");
         assert_eq!(
             msgs[0]["content"].as_str().unwrap(),
-            format!("Prompt base.\n\n{BOLD_INSTRUCTION}\n\n{}", harness::instruction(harness::Mode::Fast, false, "2026-12-29"))
+            format!("Prompt base.\n\n{}\n\n{BOLD_INSTRUCTION}\n\n{}", crate::i18n::answer_directive(crate::i18n::LanguageCode::Es), harness::instruction(harness::Mode::Fast, false, "2026-12-29"))
         );
     }
 
@@ -1521,6 +1521,8 @@ mod tests {
 
     #[test]
     fn probe_vision_empty_or_invalid_json_is_error_not_no() {
+        let _lock = crate::config::TEST_DATA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::i18n::set_from_config_value("es");
         for body in [
             probe_reply(""),
             probe_reply("   "),
@@ -1710,6 +1712,9 @@ mod tests {
 
     fn run_in_unique_dir(cfg: Config, chat: &Fake, forced: Option<harness::Mode>, text: &str) -> (Vec<String>, std::path::PathBuf) {
         let _guards = answer_guard();
+        // Las aserciones de estado van en español: se fija el idioma
+        // bajo el cerrojo para no heredar el de otro test.
+        crate::i18n::set_from_config_value("es");
         let data = unique_data_dir();
         let events = run_in_dir(cfg, chat, forced, text, &data);
         (events, data)
@@ -1717,6 +1722,7 @@ mod tests {
 
     fn run_in_unique_dir_prepped<F: Fn(&std::path::Path)>(cfg: Config, chat: &Fake, forced: Option<harness::Mode>, text: &str, prep: F) -> (Vec<String>, std::path::PathBuf) {
         let _guards = answer_guard();
+        crate::i18n::set_from_config_value("es");
         let data = unique_data_dir();
         prep(&data);
         let events = run_in_dir(cfg, chat, forced, text, &data);

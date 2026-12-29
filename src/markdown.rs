@@ -857,6 +857,8 @@ mod tests {
 
     #[test]
     fn unverified_only_without_sources() {
+        let _lock = crate::config::TEST_DATA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::i18n::set_from_config_value("es");
         let r = render_with("Probablemente sí[?].", T, true, &[]);
         assert!(r.contains("Sin verificar"), "{r}");
         assert!(r.contains(&format!("\\cf{MUTED}")), "{r}");
@@ -951,6 +953,8 @@ mod tests {
 
     #[test]
     fn unverified_hidden_only_with_a_valid_citation() {
+        let _lock = crate::config::TEST_DATA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::i18n::set_from_config_value("es");
         // Hay fuentes pero la respuesta no cita ninguna: se ve.
         let r = render_with("Probablemente sí[?].", T, true, &fuentes());
         assert!(r.contains("Sin verificar"), "{r}");

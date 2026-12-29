@@ -134,6 +134,13 @@ unsafe fn add_tray(hwnd: HWND) {
     let _ = Shell_NotifyIconW(NIM_ADD, &d);
 }
 
+unsafe fn update_tray_tip(hwnd: HWND) {
+    let mut d = tray_data(hwnd);
+    d.uFlags = NIF_TIP;
+    copy_to(&mut d.szTip, crate::i18n::t_current(crate::i18n::Key::TrayTip));
+    let _ = Shell_NotifyIconW(NIM_MODIFY, &d);
+}
+
 unsafe fn notify(hwnd: HWND, text: &str) {
     let mut d = tray_data(hwnd);
     d.uFlags = NIF_INFO;
@@ -258,6 +265,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             WM_APP_CONFIG => {
                 register_hotkey(hwnd);
                 chat::config_changed();
+                update_tray_tip(hwnd);
                 return LRESULT(0);
             }
             WM_TIMER => {

@@ -901,6 +901,9 @@ mod tests {
     #[ignore = "genera PNG de las capturas de interfaz en target/ui/<idioma>"]
     #[test]
     fn menu_screenshots() {
+        // El idioma es global: serializa como los demás tests de
+        // capturas para no pisar el idioma de otro en paralelo.
+        let _lock = crate::config::TEST_DATA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         for lang in ["es", "en", "gl"] {
             crate::i18n::set_from_config_value(lang);
             let dir = std::path::Path::new("target/ui").join(lang);

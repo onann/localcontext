@@ -60,19 +60,6 @@ pub fn should_translate(text: &str, user_lang: &str) -> bool {
     detect_language(text).is_some_and(|lang| lang != user_lang)
 }
 
-/// Nombre del idioma de destino para la instrucción de traducción.
-pub fn language_name(code: &str) -> &'static str {
-    match code {
-        "gl" => "galego",
-        "en" => "inglés",
-        "fr" => "francés",
-        "de" => "alemán",
-        "it" => "italiano",
-        "pt" => "portugués",
-        _ => "español",
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -101,11 +88,5 @@ mod tests {
         assert!(should_translate(en, "es"));
         assert!(!should_translate(en, "en"));
         assert!(!should_translate("Hola", "es"));
-    }
-
-    #[test]
-    fn language_names_cover_user_languages() {
-        assert_eq!(language_name("en"), "inglés");
-        assert_eq!(language_name("xx"), "español");
     }
 }

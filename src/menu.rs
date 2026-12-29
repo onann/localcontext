@@ -885,7 +885,7 @@ mod tests {
                 let mut seen: Vec<char> = Vec::new();
                 for (row, key) in menu {
                     let text = crate::i18n::t_current(*key);
-                    let k = access_key(row).expect(&format!("{lang}: {row:?} sin letra de acceso"));
+                    let k = access_key(row).unwrap_or_else(|| panic!("{lang}: {row:?} sin letra de acceso"));
                     assert!(
                         text.to_lowercase().contains(&k.to_lowercase().to_string()),
                         "{lang}: «{text}» no contiene la letra de acceso «{k}» de {row:?}"

@@ -28,7 +28,7 @@ impl Image {
                 let mut s = [0u64; 3];
                 for yy in y0..y1 {
                     let row = &self.px[(yy * self.w as usize + x0) * 4..(yy * self.w as usize + x1) * 4];
-                    for p in row.chunks_exact(4) {
+                    for p in row.as_chunks::<4>().0 {
                         s[0] += p[0] as u64;
                         s[1] += p[1] as u64;
                         s[2] += p[2] as u64;
@@ -84,7 +84,7 @@ impl Image {
         if i.color_type != png::ColorType::Rgb || i.bit_depth != png::BitDepth::Eight {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        let px = buf[..i.buffer_size()].chunks_exact(3).flat_map(|p| [p[2], p[1], p[0], 255]).collect();
+        let px = buf[..i.buffer_size()].as_chunks::<3>().0.iter().flat_map(|p| [p[2], p[1], p[0], 255]).collect();
         Ok(Image { w: i.width, h: i.height, px })
     }
 }

@@ -1820,6 +1820,35 @@ mod tests {
     }
 
     #[test]
+    fn idle_no_model_cabe_en_el_estado() {
+        use crate::i18n::{Key, LanguageCode};
+        // El estado idle se pinta con la fuente pequeña (12 px) en
+        // `areas().status`: de s(14) a s(480)-s(14)-s(120). Mide el
+        // ancho real de los tres idiomas a 96 y 144 ppp: sin elipsis.
+        for dpi in [96u32, 144] {
+            let width = scale(480, dpi) - scale(14, dpi) - scale(14, dpi) - scale(120, dpi);
+            for lang in [LanguageCode::En, LanguageCode::Es, LanguageCode::Gl] {
+                let text = crate::i18n::t(lang, Key::IdleNoModel);
+                let w = unsafe {
+                    let dc = GetDC(None);
+                    if dc.0.is_null() { return; }
+                    let font = make_font(12, dpi, false);
+                    let mut t = wide(text);
+                    t.pop();
+                    let mut sz = SIZE { cx: 0, cy: 0 };
+                    let old = SelectObject(dc, font);
+                    let _ = GetTextExtentPoint32W(dc, &t, &mut sz);
+                    SelectObject(dc, old);
+                    let _ = DeleteObject(font);
+                    ReleaseDC(None, dc);
+                    sz.cx
+                };
+                assert!(w <= width, "{lang:?} {dpi}ppp: «{text}» {w} > ancho de estado {width}");
+            }
+        }
+    }
+
+    #[test]
     fn ocr_only_belongs_to_its_capture() {
         assert!(ocr_belongs("cap-1", "cap-1"));
         assert!(!ocr_belongs("cap-1", "cap-2"));
@@ -2500,7 +2529,7 @@ mod tests {
                 msg(
                     "assistant",
                     asst_cita,
-                    vec![Source { number: 1, title: format!("{user_cita} — ejemplo").into(), url: "https://ejemplo.test/paris".into() }],
+                    vec![Source { number: 1, title: format!("{user_cita} — ejemplo"), url: "https://ejemplo.test/paris".into() }],
                 ),
             ];
             set_test_dpi(Some(dpi));

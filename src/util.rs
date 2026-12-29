@@ -105,7 +105,7 @@ pub fn icon(size: i32) -> HICON {
         return h;
     }
     let h = unsafe {
-        LoadImageW(instance(), PCWSTR(1 as *const u16), IMAGE_ICON, size, size, LR_DEFAULTCOLOR)
+        LoadImageW(instance(), PCWSTR(std::ptr::dangling()), IMAGE_ICON, size, size, LR_DEFAULTCOLOR)
             .map(|h| HICON(h.0))
             .unwrap_or_default()
     };

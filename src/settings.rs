@@ -632,7 +632,11 @@ fn measured_button_width(dc: HDC, font: HFONT, text: &str, dpi: u32, min: i32) -
 
 /// Subclase del desplegable: tras el pintado original tapa el anillo
 /// exterior con el color FIELD y dibuja la flecha, para que solo se
-/// vea el marco del padre (PrintWindow ignora SetWindowRgn).
+/// vea el marco del padre (PrintWindow ignora SetWindowRgn). El combo
+/// sin EDIT interior (idioma) no tiene quien pinte su fondo: se
+/// rellena todo con FIELD y se dibuja el texto seleccionado y la
+/// flecha, como un campo. El foco lo indica el borde de acento del
+/// padre, como en los EDIT.
 extern "system" fn combo_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, u_id: usize, _: usize) -> LRESULT {
     unsafe {
         if msg == WM_NCDESTROY {
@@ -659,16 +663,34 @@ extern "system" fn combo_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, u_id: u
         if dc.0.is_null() {
             return r;
         }
-        // Anillo exterior de 2 px lógicos en FIELD, y la banda de la
-        // flecha también en FIELD para que no se vea el botón nativo.
         let w = rc.right;
         let hgt = rc.bottom;
-        theme::fill_rect_color(dc, &RECT { left: 0, top: 0, right: w, bottom: t }, theme::FIELD);
-        theme::fill_rect_color(dc, &RECT { left: 0, top: hgt - t, right: w, bottom: hgt }, theme::FIELD);
-        theme::fill_rect_color(dc, &RECT { left: 0, top: t, right: t, bottom: hgt - t }, theme::FIELD);
-        theme::fill_rect_color(dc, &RECT { left: w - t, top: t, right: w, bottom: hgt - t }, theme::FIELD);
         let strip = s(17).max(t + 1);
-        theme::fill_rect_color(dc, &RECT { left: w - strip, top: 0, right: w, bottom: hgt }, theme::FIELD);
+        if FindWindowExW(h, HWND::default(), w!("EDIT"), None).unwrap_or_default().0.is_null() {
+            // Sin EDIT: Windows pinta el gris nativo de la parte de
+            // selección. Se repinta todo con FIELD, el texto elegido
+            // con la fuente del control (margen de 10 px de diseño
+            // más el relleno interno del EDIT, medido: 13 lógicos)
+            // y la flecha.
+            theme::fill_rect_color(dc, &RECT { left: 0, top: 0, right: w, bottom: hgt }, theme::FIELD);
+            let font = HFONT(send(h, WM_GETFONT, 0, 0) as *mut _);
+            if !font.0.is_null() {
+                theme::text(
+                    dc, font, &selected_model_text(h),
+                    &RECT { left: s(13), top: 0, right: w - strip, bottom: hgt },
+                    theme::FG, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+                );
+            }
+        } else {
+            // Con EDIT interior (modelo): anillo exterior de 2 px
+            // lógicos en FIELD y banda de la flecha en FIELD para
+            // que no se vea el botón nativo.
+            theme::fill_rect_color(dc, &RECT { left: 0, top: 0, right: w, bottom: t }, theme::FIELD);
+            theme::fill_rect_color(dc, &RECT { left: 0, top: hgt - t, right: w, bottom: hgt }, theme::FIELD);
+            theme::fill_rect_color(dc, &RECT { left: 0, top: t, right: t, bottom: hgt - t }, theme::FIELD);
+            theme::fill_rect_color(dc, &RECT { left: w - t, top: t, right: w, bottom: hgt - t }, theme::FIELD);
+            theme::fill_rect_color(dc, &RECT { left: w - strip, top: 0, right: w, bottom: hgt }, theme::FIELD);
+        }
         let arrow = RECT { left: w - strip + t, top: t, right: w - t, bottom: hgt - t };
         let ifont = theme::icon_font(dpi);
         theme::glyph(dc, ifont, '\u{e70d}', &arrow, theme::FG);
@@ -691,7 +713,6 @@ extern "system" fn edit_frame_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, u_
         }
         let r = DefSubclassProc(h, msg, wp, lp);
         let from_print = msg == 133;
-        if std::env::var_os("LC_DEBUG_COMBO").is_some() { eprintln!("edit msg={msg} from_print={from_print}"); }
         if msg != WM_PAINT && !from_print {
             return r;
         }
@@ -1734,8 +1755,9 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             WM_COMMAND => {
                 let Some(u) = ui() else { return LRESULT(0) };
                 let (notify, id) = ((wp.0 >> 16) as u32, wp.0 & 0xffff);
-                // Foco en un EDIT: repintar los marcos (borde de acento).
-                if notify == EN_SETFOCUS || notify == EN_KILLFOCUS {
+                // Foco en un EDIT o en un desplegable: repintar los
+                // marcos (borde de acento, el indicador de foco).
+                if notify == EN_SETFOCUS || notify == EN_KILLFOCUS || notify == CBN_SETFOCUS || notify == CBN_KILLFOCUS {
                     let _ = InvalidateRect(hwnd, None, false);
                     return LRESULT(0);
                 }
@@ -2570,15 +2592,35 @@ mod tests {
                 layout_providers();
                 show_section(SECTION_BUSQUEDA);
                 drain_queue();
-                let snapshot: Vec<(String, Vec<HWND>, HWND, HWND, HWND, HWND, HWND)> = PROVIDERS.with_borrow(|v| {
-                    v.iter().map(|p| (p.id.clone(), p.fields.clone(), p.header, p.status, p.toggle, p.up, p.down)).collect()
+                struct Snapshot {
+                    id: String,
+                    fields: Vec<HWND>,
+                    header: HWND,
+                    status: HWND,
+                    toggle: HWND,
+                    up: HWND,
+                    down: HWND,
+                }
+                let snapshot: Vec<Snapshot> = PROVIDERS.with_borrow(|v| {
+                    v.iter()
+                        .map(|p| Snapshot {
+                            id: p.id.clone(),
+                            fields: p.fields.clone(),
+                            header: p.header,
+                            status: p.status,
+                            toggle: p.toggle,
+                            up: p.up,
+                            down: p.down,
+                        })
+                        .collect()
                 });
                 assert_eq!(
-                    snapshot.iter().map(|(id, _, _, _, _, _, _)| id.as_str()).collect::<Vec<_>>(),
+                    snapshot.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
                     *perm,
                     "dpi {dpi}: orden tras layout_providers"
                 );
-                for (idx, (id, fields, header, status, toggle, up, down)) in snapshot.iter().enumerate() {
+                for (idx, snap) in snapshot.iter().enumerate() {
+                    let (id, fields) = (&snap.id, &snap.fields);
                     let top = PROV_TOP + idx as i32 * PROV_STEP;
                     let two = fields.len() > 1;
                     for (fi, h) in fields.iter().enumerate() {
@@ -2596,11 +2638,11 @@ mod tests {
                         assert!(er.top >= frame.top && er.bottom <= frame.bottom, "dpi {dpi} {id} campo {fi}: EDIT {er:?} fuera del marco {frame:?}");
                     }
                     for (name, h, exp_left, exp_right) in [
-                        ("cabecera", *header, s(200), s(370)),
-                        ("estado", *status, s(462), s(592)),
-                        ("interruptor", *toggle, s(592), s(644)),
-                        ("subir", *up, s(644), s(672)),
-                        ("bajar", *down, s(672), s(700)),
+                        ("cabecera", snap.header, s(200), s(370)),
+                        ("estado", snap.status, s(462), s(592)),
+                        ("interruptor", snap.toggle, s(592), s(644)),
+                        ("subir", snap.up, s(644), s(672)),
+                        ("bajar", snap.down, s(672), s(700)),
                     ] {
                         let r = client_rect(hwnd, h);
                         assert_eq!(r, RECT { left: exp_left, top: s(top), right: exp_right, bottom: s(top + 32) },
@@ -2968,6 +3010,93 @@ mod tests {
         }
         assert_eq!(send(u.language, CB_GETCURSEL, 0, 0) as usize, language_index("gl"));
         unsafe { let _ = DestroyWindow(u.hwnd); }
+    }
+
+    /// El combo de idioma (sin EDIT interior) debe pintarse como un
+    /// campo: interior en `theme::FIELD` fuera de texto y flecha, y
+    /// texto con el mismo margen izquierdo que el EDIT del atajo.
+    /// Mide píxeles de la captura real, en los 3 idiomas y a 96/144.
+    #[test]
+    fn combo_idioma_pinta_como_un_campo() {
+        let _guard = test_guard();
+        // Fondo FIELD (0x2a2524) en orden BGRA de `capture_bits`.
+        const FIELD_PX: [u8; 3] = [0x2a, 0x25, 0x24];
+        let first_text_col = |bits: &[u8], w: i32, r: RECT, dpi: u32, with_arrow: bool| -> Option<i32> {
+            let t = scale(2, dpi).max(1);
+            let strip = if with_arrow { scale(17, dpi).max(t + 1) } else { 0 };
+            for x in (r.left + t)..(r.right - strip - t) {
+                for y in (r.top + t)..(r.bottom - t) {
+                    let i = ((y * w + x) * 4) as usize;
+                    if bits.get(i..i + 3).is_some_and(|p| p != FIELD_PX) {
+                        return Some(x);
+                    }
+                }
+            }
+            None
+        };
+        for lang in ["es", "en", "gl"] {
+            for dpi in [96u32, 144] {
+                write_fictional_config_lang(None, lang);
+                open_impl(HWND::default(), Some(dpi), true);
+                let u = ui().expect("Ajustes abierto");
+                show_section(SECTION_CAPTURA);
+                unsafe { let _ = UpdateWindow(u.hwnd); };
+                let (bits, w, _h) = capture_bits(u.hwnd);
+                let lang_r = client_rect(u.hwnd, u.language);
+                let hot_r = client_rect(u.hwnd, u.hotkey);
+                let lang_first = first_text_col(&bits, w, lang_r, dpi, true);
+                let hot_first = first_text_col(&bits, w, hot_r, dpi, false);
+                // Ancho del texto seleccionado, con la fuente del combo.
+                let text_w = unsafe {
+                    let dc = GetDC(None);
+                    let font = HFONT(send(u.language, WM_GETFONT, 0, 0) as *mut _);
+                    let mut t = wide(&selected_model_text(u.language));
+                    t.pop();
+                    let mut sz = SIZE { cx: 0, cy: 0 };
+                    let old = SelectObject(dc, font);
+                    let _ = GetTextExtentPoint32W(dc, &t, &mut sz);
+                    SelectObject(dc, old);
+                    let _ = ReleaseDC(None, dc);
+                    sz.cx
+                };
+                let (Some(lf), Some(hf)) = (lang_first, hot_first) else {
+                    panic!("{lang} {dpi}ppp: sin columna de texto (combo={lang_first:?}, atajo={hot_first:?})");
+                };
+                let t = scale(2, dpi).max(1);
+                let strip = scale(17, dpi).max(t + 1);
+                // El EDIT deja su propio relleno dentro de su ventana:
+                // el texto del combo debe caer en la misma columna
+                // absoluta que el del atajo.
+                let text_left = lang_r.left + scale(10, dpi) + (hf - hot_r.left);
+                let mut bad = 0usize;
+                let mut first_bad: Option<(i32, i32, [u8; 3])> = None;
+                for y in (lang_r.top + t)..(lang_r.bottom - t) {
+                    for x in (lang_r.left + t)..(lang_r.right - strip - t) {
+                        if (text_left - 2..=text_left + text_w + 2).contains(&x) {
+                            continue;
+                        }
+                        let i = ((y * w + x) * 4) as usize;
+                        let p = [bits[i], bits[i + 1], bits[i + 2]];
+                        if p != FIELD_PX {
+                            bad += 1;
+                            if first_bad.is_none() {
+                                first_bad = Some((x, y, p));
+                            }
+                        }
+                    }
+                }
+                assert_eq!(
+                    bad, 0,
+                    "{lang} {dpi}ppp: {bad} píxeles no-FIELD fuera de texto/flecha en el combo de idioma; primero {first_bad:?}; texto combo={lang_first:?} atajo={hot_first:?}"
+                );
+                assert!(
+                    (lf - hf).abs() <= scale(2, dpi),
+                    "{lang} {dpi}ppp: texto del combo en x={lf}, del atajo en x={hf} (tolerancia ±{} px)",
+                    scale(2, dpi)
+                );
+                unsafe { let _ = DestroyWindow(u.hwnd); }
+            }
+        }
     }
 }
 

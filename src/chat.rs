@@ -289,7 +289,7 @@ fn open(owner: HWND, conv: Conversation, shot: Arc<Shot>, near: Option<RECT>) {
     // hace en otro hilo y sin retrasar la primera respuesta.
     if let Some(t) = with(|c| c.conv.ocr.clone()).flatten().filter(|t| !t.trim().is_empty()) {
         refresh_translate_button(&t);
-    } else if cfg.use_vision {
+    } else if crate::llm::vision_initial(&cfg, false) {
         let target = hwnd.0 as isize;
         std::thread::spawn(move || {
             if let Ok(t) = crate::ocr::recognize_shot(&shot) {
@@ -606,6 +606,10 @@ fn ask(text: String, auto: bool) {
 }
 
 fn ask_mode(text: String, auto: bool, forced: Option<crate::harness::Mode>) {
+    // El modo se decide una sola vez aquí (forzado o `classify`): así
+    // `pending_direct` y la petición usan el mismo, también cuando el
+    // usuario escribe «tradúcelo» sin pulsar el botón.
+    let mode = forced.unwrap_or_else(|| crate::harness::classify(&text, auto));
     // Mientras se responde no se ofrece «Traducir»: `finish` lo reevalúa.
     hide_translate_button();
     let Some((hwnd, view, template)) = with(|c| (c.hwnd, c.view, c.search_template.clone())) else { return };
@@ -622,7 +626,7 @@ fn ask_mode(text: String, auto: bool, forced: Option<crate::harness::Mode>) {
         c.cancel = Some(cancel.clone());
         c.partial.clear();
         c.pending_sources.clear();
-        c.pending_direct = matches!(forced, Some(crate::harness::Mode::AccionDirecta));
+        c.pending_direct = mode == crate::harness::Mode::AccionDirecta;
         c.start = start;
         Some((c.conv.clone(), shot, c.gen, cancel))
     })
@@ -639,7 +643,7 @@ fn ask_mode(text: String, auto: bool, forced: Option<crate::harness::Mode>) {
                 drop(Box::from_raw(p));
             }
         };
-        llm::answer_mode(&Config::load(), conv, &shot, &cancel, &emit, forced);
+        llm::answer_mode(&Config::load(), conv, &shot, &cancel, &emit, Some(mode));
     });
 }
 

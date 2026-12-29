@@ -120,7 +120,7 @@ fn sources_tail_start(lines: &[&str], has_sources: bool) -> Option<usize> {
 /// texto del original, no una referencia a eliminar.
 fn preserve_no_source(c: &[char], start: usize, nums: &[usize]) -> bool {
     nums.contains(&0)
-        || c.get(start - 1).is_some_and(|ch| ch.is_alphanumeric() || *ch == '_')
+        || start.checked_sub(1).and_then(|i| c.get(i)).is_some_and(|ch| ch.is_alphanumeric() || *ch == '_')
 }
 
 /// ¿Hay alguna cita `[n]` válida (fuente con URL segura) en `text`?
@@ -947,6 +947,16 @@ mod tests {
             strip_citations("El texto arr[1] y otro[0] y [1] suelto.", &[], false),
             "El texto arr[1] y otro[0] y  suelto."
         );
+    }
+
+    #[test]
+    fn citation_at_line_start_without_sources_does_not_panic() {
+        // `start == 0`: no hay carácter anterior que mirar; la cita
+        // suelta se elimina (no es texto pegado a una palabra).
+        let r = render_with("[1] texto", T, true, &[]);
+        assert!(!r.contains("[1]") && !r.contains("HYPERLINK"), "{r}");
+        assert_eq!(strip_citations("[1] texto", &[], false), " texto");
+        assert_eq!(count_citations("[1] texto", &[], false), (0, 1));
     }
 
     #[test]

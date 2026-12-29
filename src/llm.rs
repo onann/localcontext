@@ -63,6 +63,32 @@ pub(crate) fn vision_set(key: &str, v: bool) {
     VISION.lock().unwrap().get_or_insert_with(HashMap::new).insert(key.into(), v);
 }
 
+/// Visión inicial del turno: lo comprobado (caché de sesión o
+/// `vision_checked`) manda sobre lo declarado; si no se sabe, con
+/// `probe_declared` se consulta `/v1/models` y sin él se asume visión
+/// (el llamador de interfaz no debe hacer red). `chat::open` usa esta
+/// misma función sin sonda para no lanzar el OCR de fondo cuando ya
+/// se sabe que el modelo es de solo texto; el OCR de la petición
+/// queda como único OCR salvo el caso raro de rechazo a mitad de
+/// sesión.
+pub(crate) fn vision_initial(cfg: &crate::config::Config, probe_declared: bool) -> bool {
+    if !cfg.use_vision {
+        return false;
+    }
+    let vkey = format!("{}|{}", cfg.endpoint, cfg.model);
+    if let Some(v) = vision_known(&vkey).or_else(|| cfg.vision_checked.get(&vkey).copied()) {
+        return v;
+    }
+    if !probe_declared {
+        return true;
+    }
+    let v = models_json(cfg).ok().and_then(|m| declared_vision(&m, &cfg.model));
+    if let Some(v) = v {
+        vision_set(&vkey, v);
+    }
+    v.unwrap_or(true)
+}
+
 struct Handle(*mut c_void);
 impl Drop for Handle {
     fn drop(&mut self) {
@@ -572,19 +598,8 @@ pub(crate) fn answer_mode_search<'a>(
         let _ = crate::config::write_atomic(&path, shot.png());
     }
 
+    let mut vision = vision_initial(cfg, true);
     let vkey = format!("{}|{}", cfg.endpoint, cfg.model);
-    // Lo comprobado (en la caché de esta sesión o en la configuración) va
-    // antes que lo declarado: no se repite la petición a `/v1/models`.
-    let mut vision = cfg.use_vision
-        && vision_known(&vkey)
-            .or_else(|| cfg.vision_checked.get(&vkey).copied())
-            .unwrap_or_else(|| {
-                let v = models_json(cfg).ok().and_then(|m| declared_vision(&m, &cfg.model));
-                if let Some(v) = v {
-                    vision_set(&vkey, v);
-                }
-                v.unwrap_or(true)
-            });
 
     loop {
         if !vision && conv.ocr.is_none() {
@@ -824,6 +839,20 @@ mod tests {
         assert!(rejects_images(500, b"image input is not supported - hint: provide the mmproj"));
         assert!(!rejects_images(401, b"image"));
     }
+    #[test]
+    fn vision_initial_uses_checked_before_declared() {
+        // `vision_checked` manda aunque `use_vision` sea true: el OCR
+        // de fondo no se lanza para un modelo sabido de solo texto.
+        let mut cfg = Config { endpoint: "http://vision-initial-test".into(), model: "m".into(), use_vision: true, ..Default::default() };
+        cfg.vision_checked.insert("http://vision-initial-test|m".into(), false);
+        assert!(!vision_initial(&cfg, false));
+        assert!(!vision_initial(&cfg, true));
+        cfg.vision_checked.insert("http://vision-initial-test|m".into(), true);
+        assert!(vision_initial(&cfg, false));
+        cfg.use_vision = false;
+        assert!(!vision_initial(&cfg, false));
+    }
+
     #[test]
     fn endpoint_join() {
         assert_eq!(join("http://h:1/v1/ ", "models"), "http://h:1/v1/models");

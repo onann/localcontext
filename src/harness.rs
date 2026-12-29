@@ -64,13 +64,19 @@ fn normalize(s: &str) -> String {
         .collect()
 }
 
-/// Petición de traducir: palabra con prefijo «traduc» o «translate» al
-/// principio del mensaje o tras «puedes» / «por favor». Así «¿quién
-/// tradujo el Quijote?» (forma pasada, en mitad) no es una traducción.
+/// Petición de traducir: palabra con prefijo «traduc» (traduce,
+/// tradúcelo…), «traduz» (traduzca, traduzcas…) o «translate» al
+/// principio del mensaje o tras «puedes», «me» o «por favor», o tras
+/// un «quiero» («quiero que lo traduzcas»). Así «¿quién tradujo el
+/// Quijote?» (forma pasada, prefijo «traduj») no es una traducción.
 fn asks_translation(words: &[String]) -> bool {
     words.iter().enumerate().any(|(i, w)| {
-        (w.starts_with("traduc") || w.starts_with("translate"))
-            && (i == 0 || words[i - 1] == "puedes" || (i >= 2 && words[i - 2] == "por" && words[i - 1] == "favor"))
+        (w.starts_with("traduc") || w.starts_with("traduz") || w.starts_with("translate"))
+            && (i == 0
+                || words[i - 1] == "puedes"
+                || words[i - 1] == "me"
+                || (i >= 2 && words[i - 2] == "por" && words[i - 1] == "favor")
+                || words[..i].iter().any(|p| p == "quiero"))
     })
 }
 
@@ -177,6 +183,9 @@ mod tests {
         assert_eq!(classify("Traducción: hola", false), Mode::AccionDirecta);
         assert_eq!(classify("¿Puedes traducirlo al inglés?", false), Mode::AccionDirecta);
         assert_eq!(classify("Por favor, tradúcelo", false), Mode::AccionDirecta);
+        assert_eq!(classify("Me traduces esto al inglés", false), Mode::AccionDirecta);
+        assert_eq!(classify("Traduzca esto al inglés", false), Mode::AccionDirecta);
+        assert_eq!(classify("Quiero que lo traduzcas al inglés", false), Mode::AccionDirecta);
         // Preguntar quién tradujo no es pedir una traducción.
         assert_eq!(classify("¿Quién tradujo el Quijote?", false), Mode::Contrastado);
     }

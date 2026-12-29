@@ -47,6 +47,7 @@ struct Ui {
     cancel_b: HWND,
     web_on: HWND,
     browser_search: HWND,
+    language: HWND,
     note: HWND,
     card: HWND,
     dpi: u32,
@@ -122,7 +123,7 @@ fn provider_name(id: &str) -> &'static str {
         "tavily" => "Tavily",
         "firecrawl" => "Firecrawl",
         "camofox" => "Camofox",
-        _ => "Proveedor",
+        _ => crate::i18n::t_current(crate::i18n::Key::ProviderGeneric),
     }
 }
 
@@ -207,14 +208,14 @@ fn refresh_provider_statuses() {
     for (idx, p) in snapshot.iter().enumerate() {
         set_text(p.header, &format!("{}. {}", idx + 1, p.name));
         let (text, color) = match cfg.search_provider_status(&p.id) {
-            crate::config::SearchProviderStatus::Active => ("Listo", theme::SUCCESS),
-            crate::config::SearchProviderStatus::Disabled => ("Desactivado", theme::DISABLED),
+            crate::config::SearchProviderStatus::Active => (crate::i18n::t_current(crate::i18n::Key::Ready), theme::SUCCESS),
+            crate::config::SearchProviderStatus::Disabled => (crate::i18n::t_current(crate::i18n::Key::Disabled), theme::DISABLED),
             crate::config::SearchProviderStatus::Unconfigured => {
                 let text = match p.id.as_str() {
-                    "tavily" => "Falta la clave",
-                    "firecrawl" if cfg.firecrawl_url.trim().is_empty() => "Falta la dirección",
-                    "camofox" => "Falta la dirección",
-                    _ => "Falta la clave",
+                    "tavily" => crate::i18n::t_current(crate::i18n::Key::MissingKey),
+                    "firecrawl" if cfg.firecrawl_url.trim().is_empty() => crate::i18n::t_current(crate::i18n::Key::MissingAddress),
+                    "camofox" => crate::i18n::t_current(crate::i18n::Key::MissingAddress),
+                    _ => crate::i18n::t_current(crate::i18n::Key::MissingKey),
                 };
                 (text, theme::WARN)
             }
@@ -369,6 +370,21 @@ fn rescale_to_dpi(hwnd: HWND, new_dpi: u32, rect: RECT) {
     let mut skip: Vec<HWND> = vec![old_u.model, old_u.reload_b, old_u.check];
     for (h, fr) in &design_frames {
         if provider_fields.contains(h) || *h == old_u.model {
+            skip.push(*h);
+            continue;
+        }
+        if *h == old_u.language {
+            // Combo de idioma: como el desplegable de modelo, altura de
+            // fuente + 6 dentro de su marco de 32 px.
+            skip.push(*h);
+            move_hwnd(*h, fr.left, fr.top + (32 - (edit_h + 6)) / 2, fr.right - fr.left, edit_h + 6);
+            let _ = send(*h, CB_SETITEMHEIGHT, (-1i32) as usize, scale(edit_h, new_dpi) as isize);
+            let scaled = RECT { left: scale(fr.left, new_dpi), top: scale(fr.top, new_dpi), right: scale(fr.right, new_dpi), bottom: scale(fr.bottom, new_dpi) };
+            FRAMES.with_borrow_mut(|v| {
+                if let Some(entry) = v.iter_mut().find(|(fh, _)| fh == h) {
+                    entry.1 = scaled;
+                }
+            });
             continue;
         }
         skip.push(*h);
@@ -384,7 +400,7 @@ fn rescale_to_dpi(hwnd: HWND, new_dpi: u32, rect: RECT) {
     //     «Comprobar» dentro de la tarjeta, como al crearla.
     let (reload_w_logical, check_w_logical) = {
         let dc = unsafe { CreateCompatibleDC(None) };
-        let widths = (measured_button_width(dc, new_fonts.0, "Actualizar lista", new_dpi, 132), measured_button_width(dc, new_fonts.0, "Comprobar", new_dpi, 84));
+        let widths = (measured_button_width(dc, new_fonts.0, crate::i18n::t_current(crate::i18n::Key::RefreshList), new_dpi, 132), measured_button_width(dc, new_fonts.0, crate::i18n::t_current(crate::i18n::Key::Check), new_dpi, 84));
         let _ = unsafe { DeleteDC(dc) };
         widths
     };
@@ -431,6 +447,10 @@ fn rescale_to_dpi(hwnd: HWND, new_dpi: u32, rect: RECT) {
             set_font(h, new_fonts_arr[pos]);
         }
     }
+    // El paso (6) puede hacer crecer el combo de idioma (el cambio de
+    // fuente lo recalcula): se reaplica su altura de ítem, como al
+    // crearlo tras fijar la fuente.
+    let _ = send(old_u.language, CB_SETITEMHEIGHT, (-1i32) as usize, scale(edit_h, new_dpi) as isize);
     // (7) Solo ahora se liberan las fuentes antiguas y se repinta.
     for f in old_fonts {
         let _ = unsafe { DeleteObject(f) };
@@ -708,22 +728,22 @@ enum VisionUi {
 }
 
 impl VisionUi {
-    fn title(self) -> &'static str {
+    fn title(self) -> String {
         match self {
-            Self::Yes => "Tiene visión",
-            Self::No => "Sin visión",
-            Self::Unknown => "Visión sin confirmar",
-            Self::DeclaredTextOnly => "Visión sin confirmar",
-            Self::Checking => "Comprobando…",
+            Self::Yes => crate::i18n::t_current(crate::i18n::Key::VisionHas).to_string(),
+            Self::No => crate::i18n::t_current(crate::i18n::Key::VisionNo).to_string(),
+            Self::Unknown => crate::i18n::t_current(crate::i18n::Key::VisionUnconfirmedCard).to_string(),
+            Self::DeclaredTextOnly => crate::i18n::t_current(crate::i18n::Key::VisionUnconfirmedCard).to_string(),
+            Self::Checking => crate::i18n::t_current(crate::i18n::Key::CheckingCard).to_string(),
         }
     }
-    fn subtitle(self) -> &'static str {
+    fn subtitle(self) -> String {
         match self {
-            Self::Yes => "Se enviará la imagen de la captura.",
-            Self::No => "Se leerá el texto de la captura con OCR.",
-            Self::Unknown => "Pulsa Comprobar para saberlo.",
-            Self::DeclaredTextOnly => "Se comprobará en la primera captura.",
-            Self::Checking => "Consultando al modelo…",
+            Self::Yes => crate::i18n::t_current(crate::i18n::Key::SendImageSubtitle).to_string(),
+            Self::No => crate::i18n::t_current(crate::i18n::Key::ReadOcrSubtitle).to_string(),
+            Self::Unknown => crate::i18n::t_current(crate::i18n::Key::PressCheckSubtitle).to_string(),
+            Self::DeclaredTextOnly => crate::i18n::t_current(crate::i18n::Key::FirstCaptureSubtitle).to_string(),
+            Self::Checking => crate::i18n::t_current(crate::i18n::Key::ConsultingSubtitle).to_string(),
         }
     }
     /// Verde = sí, ámbar = no (no es un error), gris = sin confirmar, acento = comprobando.
@@ -754,27 +774,27 @@ impl VisionUi {
 
 /// Estado de visión para un endpoint y un modelo explícitos: el llamante
 /// decide qué modelo mirar (en `CBN_SELCHANGE`, el seleccionado).
-fn vision_state_for(endpoint: &str, model: &str) -> (VisionUi, Option<&'static str>) {
+fn vision_state_for(endpoint: &str, model: &str) -> (VisionUi, Option<String>) {
     if CHECKING.get() {
         return (VisionUi::Checking, None);
     }
     let key = format!("{}|{}", endpoint.trim(), model.trim());
     if let Some(checked) = Config::load().vision_checked.get(&key) {
-        return if *checked { (VisionUi::Yes, Some("Comprobado")) } else { (VisionUi::No, Some("Comprobado")) };
+        return if *checked { (VisionUi::Yes, Some(crate::i18n::t_current(crate::i18n::Key::CheckedOrigin).to_string())) } else { (VisionUi::No, Some(crate::i18n::t_current(crate::i18n::Key::CheckedOrigin).to_string())) };
     }
     if let Some(Some(declared)) = DECLARED.with_borrow(|d| d.get(&key).copied()) {
         return if declared {
-            (VisionUi::Yes, Some("Declarado por el servidor"))
+            (VisionUi::Yes, Some(crate::i18n::t_current(crate::i18n::Key::DeclaredOrigin).to_string()))
         } else {
             // Declarado solo texto sin comprobar: no se afirma «sin
             // visión»; la primera captura lo comprobará.
-            (VisionUi::DeclaredTextOnly, Some("El servidor dice que solo admite texto"))
+            (VisionUi::DeclaredTextOnly, Some(crate::i18n::t_current(crate::i18n::Key::ServerTextOnlyOrigin).to_string()))
         };
     }
     (VisionUi::Unknown, None)
 }
 
-fn vision_state(u: &Ui) -> (VisionUi, Option<&'static str>) {
+fn vision_state(u: &Ui) -> (VisionUi, Option<String>) {
     vision_state_for(&window_text(u.endpoint), &window_text(u.model))
 }
 
@@ -827,10 +847,12 @@ extern "system" fn card_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             let ifont = theme::icon_font(u.dpi);
             theme::glyph(dc, ifont, state.glyph(), &lay.icon, COLORREF(0xffffff));
             let _ = DeleteObject(ifont);
-            theme::text(dc, u.title_font, state.title(), &lay.title, theme::FG, DT_SINGLELINE | DT_LEFT | DT_VCENTER | DT_NOPREFIX);
-            theme::text(dc, u.small, state.subtitle(), &lay.subtitle, theme::MUTED, DT_SINGLELINE | DT_LEFT | DT_VCENTER | DT_NOPREFIX);
+            let title = state.title();
+            theme::text(dc, u.title_font, &title, &lay.title, theme::FG, DT_SINGLELINE | DT_LEFT | DT_VCENTER | DT_NOPREFIX);
+            let subtitle = state.subtitle();
+            theme::text(dc, u.small, &subtitle, &lay.subtitle, theme::MUTED, DT_SINGLELINE | DT_LEFT | DT_VCENTER | DT_NOPREFIX);
             if let Some(o) = origin {
-                theme::text(dc, u.origin_font, o, &lay.origin, theme::MUTED, DT_SINGLELINE | DT_LEFT | DT_VCENTER | DT_NOPREFIX);
+                theme::text(dc, u.origin_font, &o, &lay.origin, theme::MUTED, DT_SINGLELINE | DT_LEFT | DT_VCENTER | DT_NOPREFIX);
             }
             let _ = EndPaint(h, &ps);
             return LRESULT(1);
@@ -845,7 +867,8 @@ extern "system" fn card_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
 fn update_vision_status() {
     if let Some(u) = ui() {
         let (state, _) = vision_state(&u);
-        set_text(u.card, state.title());
+        let title = state.title();
+        set_text(u.card, &title);
         unsafe {
             let _ = InvalidateRect(u.card, None, true);
         }
@@ -856,7 +879,8 @@ fn update_vision_status() {
 /// controles, para que el seleccionado mande sobre el texto anterior).
 fn update_vision_for(u: &Ui, endpoint: &str, model: &str) {
     let (state, _) = vision_state_for(endpoint, model);
-    set_text(u.card, state.title());
+    let title = state.title();
+    set_text(u.card, &title);
     unsafe {
         let _ = InvalidateRect(u.card, None, true);
     }
@@ -941,7 +965,8 @@ fn open_impl(owner: HWND, force_dpi: Option<u32>, offscreen: bool) {
             ((GetSystemMetrics(SM_CXSCREEN) - w) / 2, (GetSystemMetrics(SM_CYSCREEN) - h) / 2)
         };
         let ex = if offscreen { WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW } else { WS_EX_CONTROLPARENT };
-        let Ok(hwnd) = CreateWindowExW(ex, CLASS, w!("Ajustes de LocalCompanion"), style, x, y, w, h, None, None, instance(), None) else {
+        let title_w = crate::util::wide(crate::i18n::t_current(crate::i18n::Key::SettingsTitle));
+        let Ok(hwnd) = CreateWindowExW(ex, CLASS, PCWSTR(title_w.as_ptr()), style, x, y, w, h, None, None, instance(), None) else {
             return;
         };
         apply_dark(hwnd);
@@ -988,28 +1013,29 @@ fn open_impl(owner: HWND, force_dpi: Option<u32>, offscreen: bool) {
             h
         };
         let cfg = Config::load();
+        crate::i18n::set_from_config_value(&cfg.ui_language);
         let tab = WS_TABSTOP.0;
         // Navegación lateral.
         let nav = [
-            child(w!("BUTTON"), "Modelo", tab | BS_OWNERDRAW as u32, 0, ID_NAV_MODELO, 12, 16, 156, 40),
-            child(w!("BUTTON"), "Captura y chat", tab | BS_OWNERDRAW as u32, 0, ID_NAV_CAPTURA, 12, 64, 156, 40),
-            child(w!("BUTTON"), "Búsqueda web", tab | BS_OWNERDRAW as u32, 0, ID_NAV_BUSQUEDA, 12, 112, 156, 40),
+            child(w!("BUTTON"), crate::i18n::t_current(crate::i18n::Key::NavModel), tab | BS_OWNERDRAW as u32, 0, ID_NAV_MODELO, 12, 16, 156, 40),
+            child(w!("BUTTON"), crate::i18n::t_current(crate::i18n::Key::NavCapture), tab | BS_OWNERDRAW as u32, 0, ID_NAV_CAPTURA, 12, 64, 156, 40),
+            child(w!("BUTTON"), crate::i18n::t_current(crate::i18n::Key::NavSearch), tab | BS_OWNERDRAW as u32, 0, ID_NAV_BUSQUEDA, 12, 112, 156, 40),
         ];
         let mut secs: [Vec<HWND>; 3] = [Vec::new(), Vec::new(), Vec::new()];
         // Sección Modelo.
         let m = &mut secs[SECTION_MODELO];
-        section_title(m, "Modelo", 16);
-        help(m, "Endpoint y modelo de tu servidor compatible con OpenAI.", 46, 500);
-        label(m, "Endpoint (termina en /v1)", 76, 500);
+        section_title(m, crate::i18n::t_current(crate::i18n::Key::NavModel), 16);
+        help(m, crate::i18n::t_current(crate::i18n::Key::ModelHelp), 46, 500);
+        label(m, crate::i18n::t_current(crate::i18n::Key::EndpointLabel), 76, 500);
         let endpoint = field(m, &cfg.endpoint, tab | ES_AUTOHSCROLL as u32, 0, 200, 98, 500);
-        label(m, "API key (se guarda cifrada; vacía si no hace falta)", 142, 500);
+        label(m, crate::i18n::t_current(crate::i18n::Key::ApiKeyLabel), 142, 500);
         let key = field(m, &cfg.api_key(), tab | ES_AUTOHSCROLL as u32 | ES_PASSWORD as u32, 0, 200, 164, 500);
-        label(m, "Modelo", 208, 500);
+        label(m, crate::i18n::t_current(crate::i18n::Key::NavModel), 208, 500);
         // «Actualizar lista» y «Comprobar»: ancho según su texto; el
         // desplegable ocupa el resto de la línea, a 32 px de alto.
         let (reload_w_logical, check_w_logical) = {
             let dc = CreateCompatibleDC(None);
-            let widths = (measured_button_width(dc, font, "Actualizar lista", dpi, 132), measured_button_width(dc, font, "Comprobar", dpi, 84));
+            let widths = (measured_button_width(dc, font, crate::i18n::t_current(crate::i18n::Key::RefreshList), dpi, 132), measured_button_width(dc, font, crate::i18n::t_current(crate::i18n::Key::Check), dpi, 84));
             let _ = DeleteDC(dc);
             widths
         };
@@ -1037,7 +1063,7 @@ fn open_impl(owner: HWND, force_dpi: Option<u32>, offscreen: bool) {
             let _ = SetWindowSubclass(edit_child, Some(edit_frame_proc), 3, 0);
         }
         set_text(model, &cfg.model);
-        let reload_b = child(w!("BUTTON"), "Actualizar lista", tab | BS_OWNERDRAW as u32, 0, ID_RELOAD, 200 + combo_w + 12, 230, reload_w_logical, 32);
+        let reload_b = child(w!("BUTTON"), crate::i18n::t_current(crate::i18n::Key::RefreshList), tab | BS_OWNERDRAW as u32, 0, ID_RELOAD, 200 + combo_w + 12, 230, reload_w_logical, 32);
         m.push(reload_b);
         // Tarjeta de visión (500×84) con «Comprobar» dentro, a la derecha.
         // La tarjeta y el botón son hermanos solapados: WS_CLIPSIBLINGS
@@ -1051,34 +1077,58 @@ fn open_impl(owner: HWND, force_dpi: Option<u32>, offscreen: bool) {
         // factor dpi/96 (sin restar nada) y `child` los vuelve a escalar.
         let card_lay = card_layout(&RECT { left: s(200), top: s(286), right: s(700), bottom: s(286) + s(84) }, dpi, s(check_w_logical));
         let to_logical = |v: i32| v * 96 / dpi as i32;
-        let check = child(w!("BUTTON"), "Comprobar", tab | BS_OWNERDRAW as u32 | WS_CLIPSIBLINGS.0, 0, ID_CHECK, to_logical(card_lay.check.left), to_logical(card_lay.check.top), to_logical(card_lay.check.right - card_lay.check.left), to_logical(card_lay.check.bottom - card_lay.check.top));
+        let check = child(w!("BUTTON"), crate::i18n::t_current(crate::i18n::Key::Check), tab | BS_OWNERDRAW as u32 | WS_CLIPSIBLINGS.0, 0, ID_CHECK, to_logical(card_lay.check.left), to_logical(card_lay.check.top), to_logical(card_lay.check.right - card_lay.check.left), to_logical(card_lay.check.bottom - card_lay.check.top));
         m.push(check);
         // Un hijo creado después queda DEBAJO en el orden Z: la tarjeta va
         // al fondo para que «Comprobar» quede encima (sin tocar el tab).
         let _ = SetWindowPos(card, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         // Sección Captura y chat.
         let c = &mut secs[SECTION_CAPTURA];
-        section_title(c, "Captura y chat", 16);
-        help(c, "Atajo para seleccionar una zona de la pantalla.", 46, 500);
-        label(c, "Atajo de teclado", 76, 500);
+        section_title(c, crate::i18n::t_current(crate::i18n::Key::NavCapture), 16);
+        help(c, crate::i18n::t_current(crate::i18n::Key::HotkeyHelp), 46, 500);
+        label(c, crate::i18n::t_current(crate::i18n::Key::HotkeyLabel), 76, 500);
         let hot = field(c, &cfg.hotkey, tab | ES_AUTOHSCROLL as u32, 0, 200, 98, 500);
-        help(c, "Ejemplo: Ctrl+Shift+Space. Deja el campo vacío para no usar atajo.", 142, 500);
-        let vision_on = child(w!("BUTTON"), "Enviar la imagen si el modelo la admite", tab | BS_OWNERDRAW as u32, 0, ID_VISION_ON, 200, 172, 500, 32);
+        help(c, crate::i18n::t_current(crate::i18n::Key::HotkeyExample), 142, 500);
+        let vision_on = child(w!("BUTTON"), crate::i18n::t_current(crate::i18n::Key::SendImageOn), tab | BS_OWNERDRAW as u32, 0, ID_VISION_ON, 200, 172, 500, 32);
         c.push(vision_on);
-        help(c, "Si no la admite, se leerá el texto con OCR.", 212, 500);
-        label(c, "Buscador para los enlaces", 248, 500);
+        help(c, crate::i18n::t_current(crate::i18n::Key::VisionOcrHelp), 212, 500);
+        label(c, crate::i18n::t_current(crate::i18n::Key::BrowserSearchLabel), 248, 500);
         let browser_search = field(c, &cfg.browser_search_url, tab | ES_AUTOHSCROLL as u32, 0, 200, 270, 500);
-        help(c, "{q} se sustituye por el texto buscado. Vacío usa Google.", 304, 500);
+        help(c, crate::i18n::t_current(crate::i18n::Key::BrowserSearchHelp), 304, 500);
+        // Idioma de la interfaz: etiqueta bilingüe para que se entienda
+        // en cualquier idioma; el combo a y=358, como los demás campos.
+        label(c, crate::i18n::t_current(crate::i18n::Key::LanguageLabel), 336, 500);
+        let lang_combo_h = edit_h + 6;
+        let lang_combo_y = 358 + (32 - lang_combo_h) / 2;
+        let language = child(w!("COMBOBOX"), "", tab | WS_VSCROLL.0 | (CBS_DROPDOWNLIST) as u32, 0, 0, 200, lang_combo_y, 500, lang_combo_h);
+        c.push(language);
+        FRAMES.with_borrow_mut(|v| v.push((language, RECT { left: s(200), top: s(358), right: s(700), bottom: s(358 + 32) })));
+        DESIGN_FRAMES.with_borrow_mut(|v| v.push((language, RECT { left: 200, top: 358, right: 700, bottom: 358 + 32 })));
+        if SetWindowTheme(language, w!("DarkMode_CFD"), None).is_err() {
+            let _ = SetWindowTheme(language, w!("DarkMode_Explorer"), None);
+        }
+        let _ = send(language, CB_SETITEMHEIGHT, (-1i32) as usize, s(edit_h) as isize);
+        let _ = SetWindowSubclass(language, Some(combo_proc), 2, 0);
+        for text in [
+            crate::i18n::t_current(crate::i18n::Key::SystemOption),
+            crate::i18n::t_current(crate::i18n::Key::LanguageEnglish),
+            crate::i18n::t_current(crate::i18n::Key::LanguageSpanish),
+            crate::i18n::t_current(crate::i18n::Key::LanguageGalician),
+        ] {
+            let t = wide(text);
+            let _ = send(language, CB_ADDSTRING, 0, t.as_ptr() as isize);
+        }
+        let _ = send(language, CB_SETCURSEL, language_index(&cfg.ui_language), 0);
         // Sección Búsqueda web: una tarjeta por proveedor, en el orden de
         // `cfg.search_providers`. El borrador vive en `PROVIDERS` hasta
         // «Guardar».
         let b = &mut secs[SECTION_BUSQUEDA];
-        section_title(b, "Búsqueda web", 16);
-        help(b, "Permite que el modelo consulte internet cuando lo necesite.", 46, 500);
-        help(b, "Solo se envía la consulta, nunca la captura.", 66, 500);
-        let web_on = child(w!("BUTTON"), "Permitir búsquedas en internet", tab | BS_OWNERDRAW as u32, 0, ID_WEB_ON, 200, 96, 500, 32);
+        section_title(b, crate::i18n::t_current(crate::i18n::Key::NavSearch), 16);
+        help(b, crate::i18n::t_current(crate::i18n::Key::WebHelp), 46, 500);
+        help(b, crate::i18n::t_current(crate::i18n::Key::OnlyQueryHelp), 66, 500);
+        let web_on = child(w!("BUTTON"), crate::i18n::t_current(crate::i18n::Key::WebOn), tab | BS_OWNERDRAW as u32, 0, ID_WEB_ON, 200, 96, 500, 32);
         b.push(web_on);
-        help(b, "Se prueban en este orden. Si uno falla, se pasa al siguiente.", 140, 500);
+        help(b, crate::i18n::t_current(crate::i18n::Key::OrderHelp), 140, 500);
         // Segundo campo de una fila de dos: a x=452, como el resto.
         let field_second = |m: &mut Vec<HWND>, text: &str, style: u32, ex: u32, y: i32| {
             let h = child(w!("EDIT"), text, style, ex, 0, 452 + 10, y + edit_y_off, 248 - 20, edit_h);
@@ -1111,32 +1161,32 @@ fn open_impl(owner: HWND, force_dpi: Option<u32>, offscreen: bool) {
             b.push(status);
             let toggle = child(w!("BUTTON"), "", tab | BS_OWNERDRAW as u32, 0, ID_PROV_BASE + 3 * i, 592, top, 52, 32);
             b.push(toggle);
-            let up = child(w!("BUTTON"), "Subir", tab | BS_OWNERDRAW as u32, 0, ID_PROV_BASE + 3 * i + 1, 644, top, 28, 32);
+            let up = child(w!("BUTTON"), crate::i18n::t_current(crate::i18n::Key::MoveUp), tab | BS_OWNERDRAW as u32, 0, ID_PROV_BASE + 3 * i + 1, 644, top, 28, 32);
             b.push(up);
-            let down = child(w!("BUTTON"), "Bajar", tab | BS_OWNERDRAW as u32, 0, ID_PROV_BASE + 3 * i + 2, 672, top, 28, 32);
+            let down = child(w!("BUTTON"), crate::i18n::t_current(crate::i18n::Key::MoveDown), tab | BS_OWNERDRAW as u32, 0, ID_PROV_BASE + 3 * i + 2, 672, top, 28, 32);
             b.push(down);
             let mut labels: Vec<HWND> = Vec::new();
             let mut fields: Vec<HWND> = Vec::new();
             let help_h: Option<HWND> = None;
             match p.id.as_str() {
                 "tavily" => {
-                    labels.push(label(b, "Clave", top + 44, 500));
+                    labels.push(label(b, crate::i18n::t_current(crate::i18n::Key::KeyLabel), top + 44, 500));
                     fields.push(field(b, &cfg.tavily_key(), tab | ES_AUTOHSCROLL as u32 | ES_PASSWORD as u32, 0, 200, top + 66, 500));
                 }
                 "firecrawl" => {
-                    labels.push(label(b, "Dirección", top + 44, 240));
-                    labels.push(label_second(b, "Clave", top + 44));
+                    labels.push(label(b, crate::i18n::t_current(crate::i18n::Key::AddressLabel), top + 44, 240));
+                    labels.push(label_second(b, crate::i18n::t_current(crate::i18n::Key::KeyLabel), top + 44));
                     fields.push(field(b, &cfg.firecrawl_url, tab | ES_AUTOHSCROLL as u32, 0, 200, top + 66, 240));
                     fields.push(field_second(b, &cfg.firecrawl_key(), tab | ES_AUTOHSCROLL as u32 | ES_PASSWORD as u32, 0, top + 66));
                 }
                 "camofox" => {
-                    labels.push(label(b, "Dirección", top + 44, 240));
-                    labels.push(label_second(b, "Clave de acceso (opcional)", top + 44));
+                    labels.push(label(b, crate::i18n::t_current(crate::i18n::Key::AddressLabel), top + 44, 240));
+                    labels.push(label_second(b, crate::i18n::t_current(crate::i18n::Key::AccessKeyOptional), top + 44));
                     fields.push(field(b, &cfg.camofox_url, tab | ES_AUTOHSCROLL as u32, 0, 200, top + 66, 240));
                     fields.push(field_second(b, &cfg.camofox_key(), tab | ES_AUTOHSCROLL as u32 | ES_PASSWORD as u32, 0, top + 66));
                     // El ejemplo va dentro del campo (cue banner), no como
                     // ayuda pegada a la tarjeta siguiente.
-                    let cue = wide("Ejemplo: localhost:9377");
+                    let cue = wide(crate::i18n::t_current(crate::i18n::Key::CamofoxExample));
                     let _ = send(fields[0], EM_SETCUEBANNER, 1, cue.as_ptr() as isize);
                 }
                 _ => {}
@@ -1152,8 +1202,8 @@ fn open_impl(owner: HWND, force_dpi: Option<u32>, offscreen: bool) {
         }
         PROVIDERS.with_borrow_mut(|v| *v = providers_ui);
         let note = child(w!("STATIC"), "", 0, 0, 0, 200, 538, 500, 20);
-        let save_b = child(w!("BUTTON"), "Guardar", tab | (BS_OWNERDRAW as u32) | (BS_DEFPUSHBUTTON as u32), 0, IDOK.0 as usize, 522, 560, 84, 32);
-        let cancel_b = child(w!("BUTTON"), "Cancelar", tab | BS_OWNERDRAW as u32, 0, IDCANCEL.0 as usize, 612, 560, 88, 32);
+        let save_b = child(w!("BUTTON"), crate::i18n::t_current(crate::i18n::Key::SettingsSave), tab | (BS_OWNERDRAW as u32) | (BS_DEFPUSHBUTTON as u32), 0, IDOK.0 as usize, 522, 560, 84, 32);
+        let cancel_b = child(w!("BUTTON"), crate::i18n::t_current(crate::i18n::Key::SettingsCancel), tab | BS_OWNERDRAW as u32, 0, IDCANCEL.0 as usize, 612, 560, 88, 32);
         for h in [nav[0], nav[1], nav[2], reload_b, check, vision_on, web_on, save_b, cancel_b] {
             let _ = SetWindowSubclass(h, Some(button_proc), 1, 0);
         }
@@ -1165,7 +1215,7 @@ fn open_impl(owner: HWND, force_dpi: Option<u32>, offscreen: bool) {
         }
         UI.set(Some(Ui {
             hwnd, owner, endpoint, key, model, hotkey: hot, vision_on, check, reload_b, save_b, cancel_b, web_on,
-            browser_search, note, card,
+            browser_search, language, note, card,
             dpi, font, small, bold, title_font, origin_font, section_font, nav, vision_state: cfg.use_vision, web_state: cfg.web_search,
         }));
         SECTIONS.set(secs);
@@ -1216,6 +1266,26 @@ extern "system" fn button_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, u_id: 
     }
 }
 
+/// Índice del combo de idioma para un valor de `Config.ui_language`.
+fn language_index(value: &str) -> usize {
+    match crate::i18n::UiLanguage::from_config(value) {
+        crate::i18n::UiLanguage::System => 0,
+        crate::i18n::UiLanguage::En => 1,
+        crate::i18n::UiLanguage::Es => 2,
+        crate::i18n::UiLanguage::Gl => 3,
+    }
+}
+
+/// Valor de `Config.ui_language` para un índice del combo de idioma.
+fn language_value(idx: isize) -> &'static str {
+    match idx {
+        1 => crate::i18n::LanguageCode::En.as_config_str(),
+        2 => crate::i18n::LanguageCode::Es.as_config_str(),
+        3 => crate::i18n::LanguageCode::Gl.as_config_str(),
+        _ => "system",
+    }
+}
+
 fn is_hot(h: HWND) -> bool {
     HOVER.with_borrow(|m| m.get(&(h.0 as isize)).copied().unwrap_or(false))
 }
@@ -1231,8 +1301,9 @@ fn read(u: &Ui) -> Result<Config, (&'static str, usize, HWND)> {
     c.use_vision = u.vision_state;
     c.web_search = u.web_state;
     c.browser_search_url = window_text(u.browser_search).trim().into();
+    c.ui_language = language_value(send(u.language, CB_GETCURSEL, 0, 0)).into();
     if !c.set_api_key(window_text(u.key).trim()) {
-        return Err(("Windows no ha podido cifrar la API key; no se ha guardado nada.", SECTION_MODELO, u.key));
+        return Err((crate::i18n::t_current(crate::i18n::Key::EncryptApiKeyFailed), SECTION_MODELO, u.key));
     }
     // Claves y direcciones de las tarjetas, en el borrador actual.
     let snapshot: Vec<(String, bool, Vec<String>)> = PROVIDERS.with_borrow(|v| {
@@ -1250,7 +1321,7 @@ fn read(u: &Ui) -> Result<Config, (&'static str, usize, HWND)> {
             _ => true,
         };
         if !ok {
-            return Err(("Windows no ha podido cifrar una clave de búsqueda; no se ha guardado nada.", SECTION_BUSQUEDA, first_provider_field().unwrap_or(u.web_on)));
+            return Err((crate::i18n::t_current(crate::i18n::Key::EncryptSearchKeyFailed), SECTION_BUSQUEDA, first_provider_field().unwrap_or(u.web_on)));
         }
         let _ = enabled;
     }
@@ -1280,9 +1351,9 @@ fn save(u: Ui) {
     if cfg.web_search && !cfg.any_search_provider() {
         show_section(SECTION_BUSQUEDA);
         let msg = if cfg.search_providers.iter().all(|p| !p.enabled) {
-            "Activa al menos un buscador."
+            crate::i18n::t_current(crate::i18n::Key::ActivateAtLeastOne)
         } else {
-            "Falta la clave o la dirección de los buscadores activados."
+            crate::i18n::t_current(crate::i18n::Key::MissingKeyOrAddress)
         };
         set_note(&u, msg, true);
         unsafe {
@@ -1294,7 +1365,7 @@ fn save(u: Ui) {
         && (!cfg.browser_search_url.contains("{q}") || !crate::links::is_safe_http_url(&cfg.browser_search_url))
     {
         show_section(SECTION_CAPTURA);
-        set_note(&u, "Buscador no válido: usa http:// o https:// y {q}.", true);
+        set_note(&u, crate::i18n::t_current(crate::i18n::Key::InvalidBrowserSearch), true);
         unsafe {
             let _ = SetFocus(u.browser_search);
         }
@@ -1302,19 +1373,22 @@ fn save(u: Ui) {
     }
     if !cfg.hotkey.is_empty() && hotkey::parse(&cfg.hotkey).is_none() {
         show_section(SECTION_CAPTURA);
-        set_note(&u, "Atajo no válido. Ejemplo: Ctrl+Shift+Space", true);
+        set_note(&u, crate::i18n::t_current(crate::i18n::Key::InvalidHotkeyNote), true);
         unsafe {
             let _ = SetFocus(u.hotkey);
         }
         return;
     }
     if let Err(e) = cfg.save() {
-        set_note(&u, &format!("No se ha podido guardar: {e}"), true);
+        set_note(&u, &crate::i18n::t_current(crate::i18n::Key::SaveFailedGeneric).replace("{}", &e.to_string()), true);
         unsafe {
             let _ = SetFocus(u.endpoint);
         }
         return;
     }
+    // El idioma nuevo aplica de inmediato: el chat lo relee por
+    // `config_changed` y el menú/tray en la próxima apertura.
+    crate::i18n::set_from_config_value(&cfg.ui_language);
     unsafe {
         let _ = PostMessageW(u.owner, WM_APP_CONFIG, WPARAM(0), LPARAM(0));
         let _ = DestroyWindow(u.hwnd);
@@ -1325,7 +1399,7 @@ fn reload(announce: bool) {
     let Some(u) = ui() else { return };
     let Ok(cfg) = read(&u) else { return };
     if announce {
-        set_note(&u, "Consultando modelos…", false);
+        set_note(&u, crate::i18n::t_current(crate::i18n::Key::FetchingModels), false);
     }
     let target = u.hwnd.0 as isize;
     std::thread::spawn(move || unsafe {
@@ -1365,7 +1439,7 @@ fn start_vision_check(u: Ui) {
     }
     let Ok(cfg) = read(&u) else { return };
     if cfg.model.trim().is_empty() || cfg.endpoint.trim().is_empty() {
-        set_note(&u, "Escribe el endpoint y el modelo antes de comprobar la visión.", true);
+        set_note(&u, crate::i18n::t_current(crate::i18n::Key::EnterEndpointModelFirst), true);
         return;
     }
     CHECKING.set(true);
@@ -1527,10 +1601,10 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                             }
                         });
                         llm::cache_declared_vision(&endpoint, &list);
-                        set_note(&u, &format!("Conectado: {} modelos disponibles.", list.len()), false);
+                        set_note(&u, &crate::i18n::t_current(crate::i18n::Key::ConnectedModels).replace("{}", &list.len().to_string()), false);
                         update_vision_status();
                     }
-                    Err(e) => set_note(&u, &format!("No se ha podido leer la lista de modelos: {e}"), true),
+                    Err(e) => set_note(&u, &crate::i18n::t_current(crate::i18n::Key::ModelsListFailed).replace("{}", &e.to_string()), true),
                 }
                 return LRESULT(0);
             }
@@ -1562,7 +1636,7 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                         if disk.save().is_ok() {
                             llm::vision_set(&format!("{}|{}", probe.endpoint, probe.model), yes);
                         } else {
-                            set_note(&u, "La comprobación no se ha podido guardar.", true);
+                            set_note(&u, crate::i18n::t_current(crate::i18n::Key::VisionCheckNotSaved), true);
                         }
                         update_vision_status();
                     }
@@ -1804,7 +1878,7 @@ mod tests {
                 let _ = windows::Win32::System::Threading::WaitForSingleObject(handle, windows::Win32::System::Threading::INFINITE);
             }
             TestGuard {
-                _inner: DATA_LOCK.lock().unwrap(),
+                _inner: DATA_LOCK.lock().unwrap_or_else(|e| e.into_inner()),
                 _data: crate::config::TEST_DATA_LOCK.lock().unwrap_or_else(|e| e.into_inner()),
                 handle,
             }
@@ -1827,6 +1901,10 @@ mod tests {
         let mut cfg = Config {
             endpoint: "http://127.0.0.1:9931/v1".into(),
             model: "modelo-ficticio".into(),
+            // Fijado a español: con "system" el idioma dependería del
+            // locale de la máquina y las aserciones de texto serían
+            // inestables; además `open_impl` lo publica en el atómico.
+            ui_language: "es".into(),
             hotkey: "Ctrl+Shift+Space".into(),
             use_vision: true,
             web_search: true,
@@ -2213,7 +2291,10 @@ mod tests {
         // Declarado solo texto sin comprobar: no es «Sin visión».
         assert_eq!(
             vision_state_for("http://127.0.0.1:9931/v1", "decl"),
-            (VisionUi::DeclaredTextOnly, Some("El servidor dice que solo admite texto"))
+            (
+                VisionUi::DeclaredTextOnly,
+                Some(crate::i18n::t_current(crate::i18n::Key::ServerTextOnlyOrigin).to_string()),
+            )
         );
         assert_eq!(vision_state_for("http://127.0.0.1:9931/v1", "desconocido").0, VisionUi::Unknown);
     }

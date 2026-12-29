@@ -278,6 +278,10 @@ pub fn t(lang: LanguageCode, key: Key) -> &'static str {
             Key::DeclaredOrigin => "Declared by the server",
             Key::ServerTextOnlyOrigin => "The server says it only accepts text",
             Key::ProviderStatus => "{} responded {}",
+            Key::SaveFailedGeneric => "Could not save: {}",
+            Key::LanguageEnglish => "English",
+            Key::LanguageSpanish => "Español",
+            Key::LanguageGalician => "Galego",
             Key::PngFilter => "PNG",
         },
         LanguageCode::Es => match key {
@@ -430,6 +434,10 @@ pub fn t(lang: LanguageCode, key: Key) -> &'static str {
             Key::DeclaredOrigin => "Declarado por el servidor",
             Key::ServerTextOnlyOrigin => "El servidor dice que solo admite texto",
             Key::ProviderStatus => "{} ha respondido {}",
+            Key::SaveFailedGeneric => "No se ha podido guardar: {}",
+            Key::LanguageEnglish => "English",
+            Key::LanguageSpanish => "Español",
+            Key::LanguageGalician => "Galego",
             Key::PngFilter => "PNG",
         },
         LanguageCode::Gl => match key {
@@ -582,6 +590,10 @@ pub fn t(lang: LanguageCode, key: Key) -> &'static str {
             Key::DeclaredOrigin => "Declarado polo servidor",
             Key::ServerTextOnlyOrigin => "O servidor di que só admite texto",
             Key::ProviderStatus => "{} respondeu {}",
+            Key::SaveFailedGeneric => "Non se puido gardar: {}",
+            Key::LanguageEnglish => "English",
+            Key::LanguageSpanish => "Español",
+            Key::LanguageGalician => "Galego",
             Key::PngFilter => "PNG",
         },
     }
@@ -651,7 +663,7 @@ pub enum Key {
     DialogFailed,
     SaveAsDefault,
     PngFilter,
-    ProviderStatus,
+    SaveFailedGeneric, LanguageEnglish, LanguageSpanish, LanguageGalician, ProviderStatus,
     NewCapture,
     Preparing,
     CaptureGone,
@@ -864,7 +876,7 @@ mod tests {
             TrayTip, HotkeyInvalid, ClearHistoryQuestion, VisionWith, VisionWithout, VisionUnconfirmed,
             SettingsTitle, SettingsSave, SettingsCancel, Check, VisionHas, VisionNo, VisionUnconfirmedCard,
             CheckingCard, LanguageLabel, Unverified, CapturePrefix, SavedNoText, CaptureNotSaved,
-            ClipboardLockFailed, ComInitFailed, DialogFailed, SaveAsDefault, PngFilter, ProviderStatus,
+            ClipboardLockFailed, ComInitFailed, DialogFailed, SaveAsDefault, PngFilter, ProviderStatus, SaveFailedGeneric, LanguageEnglish, LanguageSpanish, LanguageGalician,
             NewCapture, Preparing, CaptureGone, ImageCopied, CopyImageFailed, QuestionPlaceholder, AskAboutThis, NoText, NoModelConfigured, SelectAreaRow, HistoryTitle, NoConversations, SettingsEllipsis, Autostart, ClearHistoryEllipsis, Exit, SaveAsDialogDefault, DestinationNotAbsolute, DestinationReadFailed, SaveFailedShort, EndpointUrlInvalid, ServerRedirect, UnrecognizedResponse, ServerNeedsApiKey, ServerResponded, VisionCheckStopped, VisionCheckFailed, VisionCheckEmpty, SearchEmptyQuery, ProviderUnrecognized, ProviderNoResults, FirecrawlError, CamofoxDeadline, CamofoxNeedsKey, CamofoxNoTab, CamofoxNavFailed, CamofoxBlockedPage, CamofoxNoResults, CamofoxUnconfigured, NoSearchProvider, NavModel, NavCapture, NavSearch, ModelHelp, EndpointLabel, ApiKeyLabel, RefreshList, HotkeyHelp, HotkeyLabel, HotkeyExample, SendImageOn, VisionOcrHelp, BrowserSearchLabel, BrowserSearchHelp, WebHelp, OnlyQueryHelp, WebOn, OrderHelp, Ready, Disabled, MissingKey, MissingAddress, ProviderGeneric, MoveUp, MoveDown, KeyLabel, AddressLabel, AccessKeyOptional, CamofoxExample, EncryptApiKeyFailed, EncryptSearchKeyFailed, ActivateAtLeastOne, MissingKeyOrAddress, InvalidBrowserSearch, InvalidHotkeyNote, FetchingModels, EnterEndpointModelFirst, ConnectedModels, ModelsListFailed, VisionCheckNotSaved, SystemOption, SendImageSubtitle, ReadOcrSubtitle, PressCheckSubtitle, FirstCaptureSubtitle, ConsultingSubtitle, CheckedOrigin, DeclaredOrigin, ServerTextOnlyOrigin,
         ];
         for lang in [LanguageCode::En, LanguageCode::Es, LanguageCode::Gl] {

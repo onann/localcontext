@@ -30,7 +30,7 @@ use windows::{
                 Common::COMDLG_FILTERSPEC, FILEOPENDIALOGOPTIONS, FileSaveDialog,
                 FOLDERID_Pictures, FOS_OVERWRITEPROMPT, IFileDialogCustomize, IFileSaveDialog,
                 IModalWindow, IShellItem, KNOWN_FOLDER_FLAG, SHCreateItemFromParsingName,
-                SHGetKnownFolderPath,
+                SHGetKnownFolderPath, SIGDN_FILESYSPATH,
             },
         },
     },
@@ -39,12 +39,12 @@ use windows::{
 /// Original localizado: la imagen viva si aún se conserva, si no el
 /// PNG completo (`-full.png`) o el reducido (`<id>.png`).
 pub enum Original {
-    Live(Image),
+    Live(std::sync::Arc<Image>),
     Stored(PathBuf),
 }
 
 pub fn resolve_original_in(shot: &Shot, id: &str, dir: &Path) -> io::Result<Original> {
-    if let Some(img) = shot.with_img(|i| i.clone()) {
+    if let Some(img) = shot.img_arc() {
         return Ok(Original::Live(img));
     }
     let full = dir.join(format!("{id}-full.png"));
@@ -58,11 +58,17 @@ pub fn resolve_original_in(shot: &Shot, id: &str, dir: &Path) -> io::Result<Orig
     Err(io::Error::new(io::ErrorKind::NotFound, "la captura ya no está guardada"))
 }
 
-/// PNG a tamaño original de la conversación `id`.
+/// PNG a tamaño original de la conversación `id`. Si el historial se
+/// borró con el chat abierto y ya no queda ni imagen viva ni fichero,
+/// último recurso: el PNG reducido que ya está en memoria (`shot.png()`).
 pub fn original_png(shot: &Shot, id: &str) -> io::Result<Vec<u8>> {
-    match resolve_original_in(shot, id, &history::history_dir())? {
-        Original::Live(img) => Ok(img.to_png()),
-        Original::Stored(p) => fs::read(p),
+    match resolve_original_in(shot, id, &history::history_dir()) {
+        Ok(Original::Live(img)) => Ok(img.to_png()),
+        Ok(Original::Stored(p)) => fs::read(p),
+        Err(e) => {
+            let png = shot.png();
+            if png.is_empty() { Err(e) } else { Ok(png.to_vec()) }
+        }
     }
 }
 
@@ -72,10 +78,17 @@ pub fn save_to_dir(shot: &Shot, id: &str, dir: &Path) -> io::Result<PathBuf> {
     write_unique_png(dir, &capture_file_name(), &png)
 }
 
-pub fn copy_original(shot: &Shot, id: &str) -> io::Result<()> {
-    match resolve_original_in(shot, id, &history::history_dir())? {
-        Original::Live(img) => copy_image(&img),
-        Original::Stored(p) => copy_image(&Image::from_png(&fs::read(p)?)?),
+pub fn copy_original(shot: &Shot, id: &str, owner: HWND) -> io::Result<()> {
+    match resolve_original_in(shot, id, &history::history_dir()) {
+        Ok(Original::Live(img)) => copy_image(&img, owner),
+        Ok(Original::Stored(p)) => copy_image(&Image::from_png(&fs::read(p)?)?, owner),
+        Err(_) => {
+            let png = shot.png();
+            if png.is_empty() {
+                return Err(io::Error::new(io::ErrorKind::NotFound, "la captura ya no está guardada"));
+            }
+            copy_image(&Image::from_png(png)?, owner)
+        }
     }
 }
 
@@ -181,35 +194,6 @@ pub fn dib_bytes(img: &Image) -> Vec<u8> {
     out
 }
 
-/// `BITMAPV5HEADER` con altura negativa: filas de arriba abajo, alfa
-/// opaco y máscaras RGB/A con espacio sRGB (`bV5CSType = 8`).
-pub fn dibv5_bytes(img: &Image) -> Vec<u8> {
-    let header = BITMAPV5HEADER {
-        bV5Size: size_of::<BITMAPV5HEADER>() as u32,
-        bV5Width: img.w as i32,
-        bV5Height: -(img.h as i32),
-        bV5Planes: 1,
-        bV5BitCount: 32,
-        bV5Compression: BI_BITFIELDS,
-        bV5SizeImage: img.w * img.h * 4,
-        bV5RedMask: 0x00FF_0000,
-        bV5GreenMask: 0x0000_FF00,
-        bV5BlueMask: 0x0000_00FF,
-        bV5AlphaMask: 0xFF00_0000,
-        bV5CSType: 8,
-        ..Default::default()
-    };
-    let mut out = Vec::with_capacity(size_of::<BITMAPV5HEADER>() + (img.w * img.h * 4) as usize);
-    out.extend_from_slice(unsafe {
-        std::slice::from_raw_parts(&header as *const _ as *const u8, size_of::<BITMAPV5HEADER>())
-    });
-    for y in 0..img.h {
-        let row = &img.px[(y * img.w * 4) as usize..((y + 1) * img.w * 4) as usize];
-        out.extend_from_slice(row);
-    }
-    out
-}
-
 fn set_clipboard_data(format: u32, bytes: &[u8]) -> io::Result<()> {
     unsafe {
         let h = GlobalAlloc(GHND, bytes.len())
@@ -231,16 +215,37 @@ fn set_clipboard_data(format: u32, bytes: &[u8]) -> io::Result<()> {
     }
 }
 
-pub fn copy_image(img: &Image) -> io::Result<()> {
+pub fn copy_image(img: &Image, owner: HWND) -> io::Result<()> {
+    // Todos los búferes antes de abrir el portapapeles: si la
+    // preparación falla, el contenido anterior no se vacía.
+    let dib = dib_bytes(img);
+    let png_format = unsafe { RegisterClipboardFormatW(w!("PNG")) };
+    let png = if png_format != 0 { Some(img.to_png()) } else { None };
     unsafe {
-        OpenClipboard(None).map_err(|e| io::Error::other(e.message()))?;
+        let mut opened = false;
+        let mut last_err = None;
+        for intento in 0..5 {
+            match OpenClipboard(owner) {
+                Ok(()) => {
+                    opened = true;
+                    break;
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                    if intento < 4 {
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    }
+                }
+            }
+        }
+        if !opened {
+            return Err(io::Error::other(last_err.map(|e| e.message()).unwrap_or_default()));
+        }
         let result = (|| -> io::Result<()> {
             EmptyClipboard().map_err(|e| io::Error::other(e.message()))?;
-            set_clipboard_data(CF_DIB.0 as u32, &dib_bytes(img))?;
-            set_clipboard_data(CF_DIBV5.0 as u32, &dibv5_bytes(img))?;
-            let png_format = RegisterClipboardFormatW(w!("PNG"));
-            if png_format != 0 {
-                set_clipboard_data(png_format, &img.to_png())?;
+            set_clipboard_data(CF_DIB.0 as u32, &dib)?;
+            if let Some(png) = &png {
+                set_clipboard_data(png_format, png)?;
             }
             Ok(())
         })();
@@ -269,11 +274,10 @@ pub fn save_as_dialog(owner: HWND, initial_dir: &Path, suggested: &str) -> SaveA
         if hr != S_OK && hr != S_FALSE {
             return SaveAsOutcome::Error(format!("No se pudo inicializar COM: {}", hr.0));
         }
-        let initialized = hr == S_OK;
+        // S_FALSE también inicializó (en un apartamento ya existente):
+        // exige CoUninitialize.
         let outcome = save_as_dialog_inner(owner, initial_dir, suggested);
-        if initialized {
-            CoUninitialize();
-        }
+        CoUninitialize();
         outcome
     }
 }
@@ -294,13 +298,11 @@ fn save_as_dialog_inner(owner: HWND, initial_dir: &Path, suggested: &str) -> Sav
         if let Ok(opts) = dialog.GetOptions() {
             let _ = dialog.SetOptions(FILEOPENDIALOGOPTIONS(opts.0 | FOS_OVERWRITEPROMPT.0));
         }
+        // Solo la carpeta inicial: si no se puede crear o fijar, el
+        // diálogo se abre en su sitio normal, sin cancelar.
         let dir_w = wide(&initial_dir.to_string_lossy());
-        let item: IShellItem = match SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(dir_w.as_ptr()), None) {
-            Ok(i) => i,
-            Err(_) => return SaveAsOutcome::Error("La carpeta inicial no existe".into()),
-        };
-        if let Err(e) = dialog.SetSaveAsItem(&item) {
-            return SaveAsOutcome::Error(format!("No se pudo abrir el diálogo: {}", e.message()));
+        if let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(dir_w.as_ptr()), None) {
+            let _ = dialog.SetFolder(&item);
         }
         let name_w = wide(suggested);
         let _ = dialog.SetFileName(PCWSTR(name_w.as_ptr()));
@@ -316,10 +318,19 @@ fn save_as_dialog_inner(owner: HWND, initial_dir: &Path, suggested: &str) -> Sav
             Err(e) if e.code() == HRESULT::from_win32(1223) => return SaveAsOutcome::Cancelled,
             Err(e) => return SaveAsOutcome::Error(format!("No se pudo abrir el diálogo: {}", e.message())),
         }
-        let path = match dialog.GetFileName() {
+        // GetFileName devuelve solo el nombre: la ruta completa sale
+        // de GetResult() con SIGDN_FILESYSPATH.
+        let item: IShellItem = match dialog.GetResult() {
+            Ok(i) => i,
+            Err(e) => return SaveAsOutcome::Error(format!("No se pudo leer el destino: {}", e.message())),
+        };
+        let path = match item.GetDisplayName(SIGDN_FILESYSPATH) {
             Ok(p) => pwstr_to_string(p),
             Err(e) => return SaveAsOutcome::Error(format!("No se pudo leer el destino: {}", e.message())),
         };
+        if !Path::new(&path).is_absolute() {
+            return SaveAsOutcome::Error("El destino elegido no es una ruta absoluta".into());
+        }
         let use_as_default = dialog
             .cast::<IFileDialogCustomize>()
             .and_then(|c| c.GetCheckButtonState(1))
@@ -357,22 +368,6 @@ mod tests {
         assert_eq!(get(8), 2, "altura positiva: filas de abajo arriba");
         assert_eq!(&b[40..44], &[255, 0, 0, 255], "primera fila: la de abajo");
         assert_eq!(&b[48..52], &[0, 0, 255, 255], "última fila: la de arriba");
-    }
-
-    #[test]
-    fn dibv5_es_top_down_con_mascaras_y_alfa() {
-        let b = dibv5_bytes(&img_2x2());
-        assert_eq!(b.len(), 124 + 16);
-        let get = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
-        assert_eq!(get(0), 124);
-        assert_eq!(get(8), (-2i32) as u32, "altura negativa: filas de arriba abajo");
-        assert_eq!(get(16), 3, "BI_BITFIELDS");
-        assert_eq!(get(40), 0x00FF_0000);
-        assert_eq!(get(44), 0x0000_FF00);
-        assert_eq!(get(48), 0x0000_00FF);
-        assert_eq!(get(52), 0xFF00_0000);
-        assert_eq!(get(56), 8, "sRGB");
-        assert_eq!(&b[124..128], &[0, 0, 255, 255], "primera fila: la de arriba");
     }
 
     #[test]

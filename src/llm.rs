@@ -596,6 +596,7 @@ pub(crate) fn answer_mode_search<'a>(
     let today = harness::today_local();
     let trace_started = Instant::now();
     if cfg.model.trim().is_empty() {
+        let _ = shot.preserve_full(&crate::history::full_path(&conv.id));
         write_turn_trace(cfg, trace_started, mode, &[], "", &[], "no_model");
         return emit(Event::Error("No hay ningún modelo elegido. Selecciónalo en Ajustes, desde el icono de la bandeja.".into()));
     }
@@ -616,12 +617,14 @@ pub(crate) fn answer_mode_search<'a>(
                     conv.ocr = Some(t);
                 }
                 Err(e) => {
+                    let _ = shot.preserve_full(&crate::history::full_path(&conv.id));
                     write_turn_trace(cfg, trace_started, mode, &[], "", &[], "ocr_failed");
                     return emit(Event::Error(format!("El OCR de Windows ha fallado: {}", e.message())));
                 }
             }
         }
         if !vision && conv.ocr.as_deref() == Some("") {
+            let _ = shot.preserve_full(&crate::history::full_path(&conv.id));
             write_turn_trace(cfg, trace_started, mode, &[], "", &[], "no_text_in_capture");
             return emit(Event::Error(format!(
                 "«{}» no admite imágenes y en la captura no hay texto legible. Para identificar objetos hace falta un modelo con visión; elígelo en Ajustes.",

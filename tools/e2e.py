@@ -5,7 +5,12 @@ ventana de prueba y verifica captura, respuesta con vision, OCR, historial,
 ajustes y cierre limpio. Las capturas PNG quedan en target\\e2e y se
 conservan: solo se borra target\\e2e\\data, al empezar y al terminar.
 
-Uso: python tools\\e2e.py target\\release\\localcompanion.exe
+Uso: python tools\\e2e.py target\\release\\localcompanion.exe [--portapapeles]
+
+Con `--portapapeles` (por defecto desactivado: toca el portapapeles del
+usuario) «Copiar» se comprueba leyendo `CF_DIB` y «PNG» y comparando
+dimensiones y esquinas. Sin él, «Copiar» solo se comprueba presente y
+activado.
 
 Aviso: abre ventanas y toma el foco durante menos de un minuto.
 """
@@ -53,7 +58,7 @@ MN_GETHMENU=481;MNC_EXECUTE=2
 MIIM_STATE=1;MIIM_ID=2;MIIM_SUBMENU=4;MIIM_FTYPE=0x100;MFS_DISABLED=3;MFS_HILITE=0x80;MFT_SEPARATOR=0x8
 CB_ADDSTRING=323;CB_FINDSTRINGEXACT=344;CB_GETCOUNT=326;CB_GETCURSEL=327;CB_GETLBTEXT=328;CB_GETLBTEXTLEN=329;CB_RESETCONTENT=331;CB_SETCURSEL=334;CB_SHOWDROPDOWN=335
 CBN_EDITCHANGE=5;CBN_SELCHANGE=1;BN_CLICKED=0
-BM_GETCHECK=240;BM_SETCHECK=241
+BM_GETCHECK=240;BM_SETCHECK=241;BM_CLICK=242
 PW_RENDERFULLCONTENT=2
 VK_DOWN=40;VK_ESCAPE=27;VK_LEFT=37;VK_RETURN=13;VK_RIGHT=39;VK_SHIFT=16;VK_UP=38
 SM_CXSCREEN=0;SM_CYSCREEN=1;SM_CXVIRTUALSCREEN=78;SM_CYVIRTUALSCREEN=79;SM_XVIRTUALSCREEN=76;SM_YVIRTUALSCREEN=77
@@ -121,7 +126,7 @@ def check_fullscreen():
     # escritorio de entrada, que es la señal fiable.
     if session_locked():sys.exit('sesión bloqueada: desbloquea Windows y repite')
 check_fullscreen()
-here=os.path.dirname(os.path.abspath(__file__));exe=sys.argv[1];out=os.path.join(os.path.dirname(here),'target','e2e');data=os.path.join(out,'data');os.makedirs(out,exist_ok=True);shutil.rmtree(data,ignore_errors=True);os.makedirs(data)
+here=os.path.dirname(os.path.abspath(__file__));CLIPBOARD='--portapapeles' in sys.argv[1:];exe=[a for a in sys.argv[1:] if a!='--portapapeles'][0];out=os.path.join(os.path.dirname(here),'target','e2e');data=os.path.join(out,'data');os.makedirs(out,exist_ok=True);shutil.rmtree(data,ignore_errors=True);os.makedirs(data)
 def grab(h):
     # Captura en memoria con PrintWindow (BGRA, arriba-abajo); no toca disco.
     r=W.RECT();u.GetWindowRect(h,C.byref(r));w,hh=r.right-r.left,r.bottom-r.top;s=u.GetDC(None);d=g.CreateCompatibleDC(s);b=g.CreateCompatibleBitmap(s,w,hh);g.SelectObject(d,b);u.PrintWindow(h,d,PW_RENDERFULLCONTENT)
@@ -266,6 +271,58 @@ def children(h,cls):
         if not nxt:return out
         out.append(nxt);prev=nxt
 def by_text(h,cls,text):return next((c for c in children(h,cls) if txt(c)==text),None)
+# Portapapeles (solo con --portapapeles): leer sin vaciar, con el HWND
+# del chat como dueño.
+u.OpenClipboard.argtypes=[C.c_void_p];u.OpenClipboard.restype=C.c_bool
+u.CloseClipboard.restype=C.c_bool;u.GetClipboardData.argtypes=[C.c_uint];u.GetClipboardData.restype=C.c_void_p
+u.RegisterClipboardFormatW.argtypes=[C.c_wchar_p];u.RegisterClipboardFormatW.restype=C.c_uint
+k.GlobalLock.argtypes=[C.c_void_p];k.GlobalLock.restype=C.c_void_p;k.GlobalUnlock.argtypes=[C.c_void_p];k.GlobalSize.argtypes=[C.c_void_p];k.GlobalSize.restype=C.c_size_t
+def clipboard_bytes(fmt):
+    h=u.GetClipboardData(fmt)
+    if not h:return None
+    p=k.GlobalLock(h);n=k.GlobalSize(h);data=C.string_at(p,n) if p else b'';k.GlobalUnlock(h);return data
+def dib_info(data):
+    # BITMAPINFOHEADER (40 bytes): ancho y alto; filas de abajo arriba si
+    # el alto es positivo. Devuelve (ancho, alto, píxel RGB(x, y) de arriba).
+    w,h=struct.unpack('<ii',data[4:12]);hh=abs(h)
+    def px(x,y):
+        row=hh-1-y if h>0 else y;i=40+(row*w+x)*4;return tuple(data[i:i+3][::-1])
+    return w,hh,px
+def png_pixels(data):
+    # PNG de 8 bits, RGB/RGBA, sin interlazo: basta para lo que guarda
+    # `image.rs` y para lo que se lee del portapapeles.
+    pos=8;idat=b'';w=hh=ct=None
+    while pos<len(data):
+        ln,typ=struct.unpack('>I4s',data[pos:pos+8]);body=data[pos+8:pos+8+ln];pos+=12+ln
+        if typ==b'IHDR':w,hh,_,ct,_,_,_=struct.unpack('>IIBBBBB',body)
+        elif typ==b'IDAT':idat+=body
+        elif typ==b'IEND':break
+    bpp=3 if ct==2 else 4;raw=zlib.decompress(idat);stride=w*bpp;rows=[];prev=bytearray(stride);off=0
+    for _ in range(hh):
+        f=raw[off];off+=1;line=bytearray(raw[off:off+stride]);off+=stride
+        for i in range(stride):
+            a=line[i-bpp] if i>=bpp else 0;b=prev[i];c=prev[i-bpp] if i>=bpp else 0
+            if f==1:line[i]=(line[i]+a)&255
+            elif f==2:line[i]=(line[i]+b)&255
+            elif f==3:line[i]=(line[i]+(a+b)//2)&255
+            elif f==4:
+                p=a+b-c;q=abs(p-a)+abs(p-b)+abs(p-c);r=abs(p-a);s=abs(p-b);line[i]=(line[i]+(a if q<=r and q<=s else b if r<=s else c))&255
+        rows.append(bytes(line));prev=line
+    def px(x,y):
+        i=y*stride+x*bpp;return tuple(rows[y][i:i+3])
+    return w,hh,px
+def clipboard_corners():
+    # Abre el portapapeles solo para leer: no lo vacía ni lo cierra
+    # para otros; al cerrar, el contenido queda intacto.
+    if not u.OpenClipboard(chat()):return None
+    try:
+        dib=clipboard_bytes(2) # CF_DIB
+        fmt=u.RegisterClipboardFormatW('PNG');png=clipboard_bytes(fmt) if fmt else None
+    finally:u.CloseClipboard()
+    if not dib or not png:return None
+    dw,dh,dpx=dib_info(dib);pw,ph,ppx=png_pixels(png)
+    corners=lambda f:[f(0,0),f(pw-1 if f==ppx else dw-1,0),f(0,dh-1 if f==dpx else ph-1),f(dw-1 if f==dpx else pw-1,dh-1)]
+    return (dw,dh)==(pw,ph) and corners(dpx)==corners(ppx),(dw,dh),(pw,ph)
 def set_model(st,name):
     # Busca la entrada por su texto, nunca por un índice fijo.
     model=children(st,'COMBOBOX')[0]
@@ -345,8 +402,8 @@ try:
     time.sleep(.3);shot(chat(),'chat.png');c=convs();check('historial guardado',len(c)==1 and len(c[0]['messages'])==4);check('PNG guardado',len(glob.glob(data+'/history/*.png'))==1)
     # Guardar: con save_dir dentro de los datos de prueba (nunca Imágenes),
     # el botón «Guardar» escribe el original sin sobrescribir y sin diálogo.
-    # «Guardar como…» y «Copiar» solo se comprueban presentes y activados:
-    # el diálogo es modal y «Copiar» tocaría el portapapeles del usuario.
+    # «Guardar como…» se conduce con el diálogo real (abajo); «Copiar» solo
+    # se comprueba presente y activado, salvo con --portapapeles.
     guardados=os.path.join(data,'guardados');conf('vis',save_dir=guardados)
     def save_btns():
         return {txt(b):b for b in children(chat(),'Button') if txt(b) in('Guardar','Guardar como…','Copiar')}
@@ -359,6 +416,45 @@ try:
     u.PostMessageW(chat(),WM_COMMAND,BN_CLICKED<<16|ID_SAVE,save_btns()['Guardar'])
     check('Guardar sin sobrescribir: segundo fichero distinto',wait(lambda:len(saved_pngs())==2 and open(saved_pngs()[0],'rb').read()==primero),str(saved_pngs()))
     check('Guardar: el aviso no pisa el historial',len(convs())==1)
+    # «Guardar como…» con el diálogo real de Windows: se escribe una
+    # ruta completa dentro de los datos de prueba y se acepta.
+    def find_file_dialog():
+        for cls in ('FileDialog','#32770','CabinetWClass'):
+            prev=None
+            while True:
+                nxt=u.FindWindowExW(None,prev,cls,None)
+                if not nxt:return None
+                prev=nxt
+                if nxt not in (chat(),globals().get('main')) and children(nxt,'Edit'):return nxt
+    def click_dialog_button(dlg,texts):
+        for b in children(dlg,'Button'):
+            if txt(b) in texts:
+                u.PostMessageW(dlg,WM_COMMAND,BN_CLICKED<<16|u.GetDlgCtrlID(b),b);return True
+        return False
+    def drive_save_as(target,default=False):
+        u.PostMessageW(chat(),WM_COMMAND,BN_CLICKED<<16|ID_SAVE_AS,save_btns()['Guardar como…'])
+        dlg=wait(lambda:find_file_dialog(),t=6)
+        if not dlg:return False
+        edits=children(dlg,'Edit')
+        if not edits:return False
+        u.SendMessageW(edits[-1],WM_SETTEXT,0,C.create_unicode_buffer(target))
+        if default:
+            for b in children(dlg,'Button'):
+                if 'por defecto' in txt(b):u.PostMessageW(b,BM_CLICK,0,0)
+        return bool(click_dialog_button(dlg,('Guardar','Guardar como','Aceptar'))) and bool(wait(lambda:os.path.isfile(target),t=8))
+    as_dir=os.path.join(data,'guardados-as');os.makedirs(as_dir,exist_ok=True)
+    destino=os.path.join(as_dir,'mi captura.png')
+    check('«Guardar como…» escribe en la ruta completa elegida',drive_save_as(destino) and open(destino,'rb').read(8)==b'\x89PNG\r\n\x1a\n',destino)
+    destino2=os.path.join(as_dir,'con casilla.png')
+    check('«Guardar como…» con casilla fija save_dir',drive_save_as(destino2,default=True) and read_cfg().get('save_dir')==as_dir,read_cfg().get('save_dir'))
+    n_as=len(glob.glob(as_dir+'/*.png'))
+    u.PostMessageW(chat(),WM_COMMAND,BN_CLICKED<<16|ID_SAVE_AS,save_btns()['Guardar como…'])
+    dlg=wait(lambda:find_file_dialog(),t=6)
+    check('«Guardar como…» cancelar no escribe',bool(dlg) and click_dialog_button(dlg,('Cancelar','Cancel')) and wait(lambda:not find_file_dialog() and vis(),t=6) and len(glob.glob(as_dir+'/*.png'))==n_as)
+    if CLIPBOARD:
+        u.PostMessageW(chat(),WM_COMMAND,BN_CLICKED<<16|ID_COPY_CAPTURE,save_btns()['Copiar'])
+        ok_clip=wait(lambda:clipboard_corners() and clipboard_corners()[0],t=6)
+        check('Copiar: CF_DIB y PNG coinciden en dimensiones y esquinas',ok_clip,clipboard_corners())
     conf('txt');n=len(reqs);capture();check('fallback OCR',wait(lambda:len(reqs)==n+2 and 'para más datos' in view() and idle()),reqs[n:])
     o=reqs[-1]['messages'][1]['content'];check('OCR lee el texto','E0599' in o and '48213' in o,o);print('  OCR:',repr(o.split('<captura>')[1][:120]))
     conf('decl');n=len(reqs);capture();check('modelo declarado solo texto: 1 petición sin imagen',wait(lambda:'para más datos' in view() and idle()) and len(reqs)==n+1)

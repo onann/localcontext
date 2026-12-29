@@ -51,6 +51,7 @@ const ID_MENU_COPY_CAPTURE: usize = 103;
 const TIMER_FLUSH: usize = 1;
 const TIMER_HIDE: usize = 2;
 const TIMER_TRIM: usize = 3;
+const TIMER_STATUS: usize = 4;
 
 struct Chat {
     hwnd: HWND,
@@ -122,6 +123,10 @@ fn set_test_dpi(dpi: Option<u32>) {
 /// recrea las fuentes y reposiciona) ya ve la escala nueva en `fonts()`
 /// y `areas()` sin tener que guardar nada al crearla.
 fn dpi_of(hwnd: HWND) -> u32 {
+    #[cfg(test)]
+    if let Some(dpi) = TEST_DPI.with(|c| c.get()) {
+        return dpi;
+    }
     unsafe { GetDpiForWindow(hwnd) }
 }
 
@@ -255,6 +260,7 @@ fn destroy_chat() {
         let _ = KillTimer(hwnd, TIMER_HIDE);
         let _ = KillTimer(hwnd, TIMER_TRIM);
         let _ = KillTimer(hwnd, TIMER_FLUSH);
+        let _ = KillTimer(hwnd, TIMER_STATUS);
         // Vaciar los WM_APP_EVENT en cola, liberando sus Box.
         let mut m = MSG::default();
         while PeekMessageW(&mut m, hwnd, WM_APP_EVENT, WM_APP_EVENT, PM_REMOVE).as_bool() {
@@ -291,6 +297,9 @@ pub fn resume(owner: HWND, conv: Conversation) {
                 c.shot = None;
                 c.thumb = None;
             });
+            // Sin imagen ni miniatura: botones y menú contextual fuera
+            // (open() ya los había habilitado con el blanco).
+            refresh_capture_buttons();
         }
     }
 }
@@ -304,6 +313,7 @@ fn open(owner: HWND, conv: Conversation, shot: Arc<Shot>, near: Option<RECT>) {
         unsafe {
             let _ = KillTimer(h, TIMER_HIDE);
             let _ = KillTimer(h, TIMER_TRIM);
+            let _ = KillTimer(h, TIMER_STATUS);
         }
     }
     let cfg = Config::load();
@@ -518,11 +528,11 @@ fn areas(hwnd: HWND) -> Areas {
     let row = RECT { left: l, top: panel.top - s(36), right: r, bottom: panel.top - s(8) };
     let (save, save_as, copy) = capture_button_rects(l, dpi);
     Areas {
-        thumb: RECT { left: l, top: s(10), right: r, bottom: s(110) },
+        thumb: RECT { left: l, top: s(46), right: r, bottom: s(166) },
         save,
         save_as,
         copy,
-        view: RECT { left: l, top: s(154), right: r, bottom: (row.top - s(6)).max(s(155)) },
+        view: RECT { left: l, top: s(174), right: r, bottom: (row.top - s(6)).max(s(155)) },
         status: RECT { right: r - s(120), ..row },
         again: RECT { left: r - s(112), ..row },
         // A la izquierda de «Nueva captura», sin solaparse a ningún DPI.
@@ -533,16 +543,41 @@ fn areas(hwnd: HWND) -> Areas {
     }
 }
 
-/// Fila de captura sobre la foto: anchos lógicos fijos, hueco 8,
-/// alineada a la izquierda desde `l`. La foto baja a `s(110)` y la
-/// vista empieza en `s(154)`, sin solapes a ningún DPI.
+/// Ancho de un botón de captura: icono `s(30)` + texto medido con la
+/// fuente real (`make_font(12, dpi)`) + `s(8)` de relleno.
+fn capture_button_width(text: &str, dpi: u32) -> i32 {
+    unsafe {
+        let dc = GetDC(None);
+        if dc.0.is_null() {
+            return scale(100, dpi);
+        }
+        let font = make_font(12, dpi, false);
+        let mut t = wide(text);
+        t.pop();
+        let mut sz = SIZE { cx: 0, cy: 0 };
+        let old = SelectObject(dc, font);
+        let _ = GetTextExtentPoint32W(dc, &t, &mut sz);
+        let _ = SelectObject(dc, old);
+        let _ = DeleteObject(font);
+        let _ = ReleaseDC(None, dc);
+        scale(30, dpi) + sz.cx + scale(8, dpi)
+    }
+}
+
+/// Fila de captura ENCIMA de la foto: botones `s(10)`–`s(38)`, hueco 8,
+/// alineada a la izquierda desde `l`. La foto va en `s(46)`–`s(166)`
+/// (120 px) y la vista empieza en `s(174)`, sin solapes a ningún DPI.
 fn capture_button_rects(l: i32, dpi: u32) -> (RECT, RECT, RECT) {
     let s = |v| scale(v, dpi);
-    let (top, bottom) = (s(118), s(146));
+    let (top, bottom) = (s(10), s(38));
+    let gap = s(8);
+    let w1 = capture_button_width("Guardar", dpi);
+    let w2 = capture_button_width("Guardar como…", dpi);
+    let w3 = capture_button_width("Copiar", dpi);
     (
-        RECT { left: l, top, right: l + s(100), bottom },
-        RECT { left: l + s(108), top, right: l + s(256), bottom },
-        RECT { left: l + s(264), top, right: l + s(364), bottom },
+        RECT { left: l, top, right: l + w1, bottom },
+        RECT { left: l + w1 + gap, top, right: l + w1 + gap + w2, bottom },
+        RECT { left: l + w1 + w2 + 2 * gap, top, right: l + w1 + w2 + 2 * gap + w3, bottom },
     )
 }
 
@@ -881,7 +916,7 @@ fn on_save_click() {
     std::thread::spawn(move || {
         let msg = match capture_io::save_to_dir(&shot, &id, &dir) {
             Ok(p) => format!("Guardada en {}", p.display()),
-            Err(_) => "No se pudo guardar la captura".into(),
+            Err(e) => format!("No se pudo guardar la captura: {e}"),
         };
         post_capture_result(HWND(target as *mut _), msg);
     });
@@ -912,16 +947,18 @@ fn on_save_as_click() {
             }
         }
         capture_io::SaveAsOutcome::Chosen(choice) => {
+            // Siempre: `read()` de Ajustes carga `Config::load()` fresco
+            // y no toca `save_dir`, así que al guardar conserva el que
+            // haya en disco en ese momento (esta elección incluida).
             let persist_default = choice.use_as_default
-                && !crate::settings::is_open()
                 && choice.path.parent().is_some_and(|p| !p.as_os_str().is_empty());
             std::thread::spawn(move || {
                 let png = match capture_io::original_png(&shot, &id) {
                     Ok(p) => p,
-                    Err(_) => return post_capture_result(HWND(target as *mut _), "No se pudo guardar la captura".into()),
+                    Err(e) => return post_capture_result(HWND(target as *mut _), format!("No se pudo guardar la captura: {e}")),
                 };
-                if crate::config::write_atomic(&choice.path, &png).is_err() {
-                    return post_capture_result(HWND(target as *mut _), "No se pudo guardar la captura".into());
+                if let Err(e) = crate::config::write_atomic(&choice.path, &png) {
+                    return post_capture_result(HWND(target as *mut _), format!("No se pudo guardar la captura: {e}"));
                 }
                 if persist_default {
                     if let Some(dir) = choice.path.parent() {
@@ -939,12 +976,13 @@ fn on_save_as_click() {
 }
 
 fn on_copy_click() {
-    let Some((target, shot, id)) = with(|c| (c.hwnd.0 as isize, c.shot.clone(), c.conv.id.clone())) else { return };
+    let Some((hwnd, shot, id)) = with(|c| (c.hwnd, c.shot.clone(), c.conv.id.clone())) else { return };
     let Some(shot) = shot else { return };
+    let target = hwnd.0 as isize;
     std::thread::spawn(move || {
-        let msg = match capture_io::copy_original(&shot, &id) {
+        let msg = match capture_io::copy_original(&shot, &id, HWND(target as *mut _)) {
             Ok(()) => "Imagen copiada".into(),
-            Err(_) => "No se pudo copiar la imagen".into(),
+            Err(e) => format!("No se pudo copiar la imagen: {e}"),
         };
         post_capture_result(HWND(target as *mut _), msg);
     });
@@ -1145,9 +1183,9 @@ unsafe fn draw_button(d: &DRAWITEMSTRUCT) {
     match d.CtlID as usize {
         ID_SAVE | ID_SAVE_AS | ID_COPY_CAPTURE => {
             let glyph = match d.CtlID as usize {
-                ID_SAVE => '\u{e74a}',
-                ID_SAVE_AS => '\u{e790}',
-                _ => '\u{e8c6}',
+                ID_SAVE => '\u{e74e}',
+                ID_SAVE_AS => '\u{e792}',
+                _ => '\u{e8c8}',
             };
             let icon_font = unsafe { theme::icon_font(dpi) };
             let irect = RECT { left: r.left + scale(6, dpi), top: r.top, right: r.left + scale(30, dpi), bottom: r.bottom };
@@ -1534,6 +1572,15 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 // Sin pisar el estado de una respuesta en curso.
                 if with(|c| c.cancel.is_none()) == Some(true) {
                     set_status(&msg);
+                    // Vuelve al estado normal a los pocos segundos.
+                    let _ = SetTimer(hwnd, TIMER_STATUS, 4_000, None);
+                }
+                return LRESULT(0);
+            }
+            WM_TIMER if wp.0 == TIMER_STATUS => {
+                let _ = KillTimer(hwnd, TIMER_STATUS);
+                if with(|c| c.cancel.is_none()) == Some(true) {
+                    set_status(&idle_status());
                 }
                 return LRESULT(0);
             }
@@ -1606,7 +1653,7 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             WM_GETMINMAXINFO => {
                 let m = &mut *(lp.0 as *mut MINMAXINFO);
                 let dpi = dpi_of(hwnd);
-                m.ptMinTrackSize = POINT { x: scale(480, dpi), y: scale(420, dpi) };
+                m.ptMinTrackSize = POINT { x: scale(360, dpi), y: scale(420, dpi) };
                 return LRESULT(0);
             }
             WM_DPICHANGED => {
@@ -1711,20 +1758,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn capture_buttons_no_se_solapan_y_quedan_debajo_de_la_foto() {
+    fn capture_buttons_encima_de_la_foto_y_caben_en_360() {
         for dpi in [96u32, 144, 192] {
             let l = scale(14, dpi);
             let (a, b, c) = capture_button_rects(l, dpi);
-            assert_eq!((a.right - a.left, b.right - b.left, c.right - c.left),
-                       (scale(100, dpi), scale(148, dpi), scale(100, dpi)), "dpi {dpi}");
-            assert_eq!(a.top, scale(118, dpi));
-            assert_eq!(a.bottom, scale(146, dpi));
+            // Botones encima de la foto: s(10)–s(38); la foto, s(46)–s(166).
+            assert_eq!((a.top, a.bottom), (scale(10, dpi), scale(38, dpi)), "dpi {dpi}");
+            assert_eq!(a.left, l);
             assert!(a.right < b.left && b.right < c.left, "dpi {dpi}: {a:?} {b:?} {c:?}");
-            assert!(a.bottom < scale(154, dpi), "la vista empieza en 154");
-            assert!(c.right <= l + scale(364, dpi));
-            // La miniatura (hasta s(110)) nunca llega a la fila.
-            let r = drawn_thumb_rect(RECT { left: l, top: scale(10, dpi), right: l + scale(300, dpi), bottom: scale(110, dpi) }, 100, 90);
-            assert!(r.bottom <= scale(110, dpi) && r.left == l, "dpi {dpi}: {r:?}");
+            // Encima de la foto de 120 px: el último botón termina antes
+            // de que empiece la foto y la vista empieza en s(174).
+            assert!(c.bottom <= scale(46, dpi), "boton.bottom <= foto.top (dpi {dpi})");
+            assert!(c.right <= l + scale(316, dpi), "dpi {dpi}: {c:?}");
+            // La miniatura (s(46)–s(166), 120 px) nunca llega a la vista.
+            let r = drawn_thumb_rect(RECT { left: l, top: scale(46, dpi), right: l + scale(300, dpi), bottom: scale(166, dpi) }, 100, 90);
+            assert!(r.bottom <= scale(166, dpi) && r.left == l, "dpi {dpi}: {r:?}");
         }
     }
 
@@ -2202,6 +2250,24 @@ mod tests {
         drain_queue();
     }
 
+    /// Captura sintética reconocible: cuatro esquinas de colores
+    /// distintos (rojo, verde, azul, amarillo en BGRA).
+    fn synthetic_image(w: u32, h: u32) -> Image {
+        let mut px = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let color = match (x * 2 >= w, y * 2 >= h) {
+                    (false, false) => [0u8, 0, 255, 255],
+                    (true, false) => [0, 255, 0, 255],
+                    (false, true) => [255, 0, 0, 255],
+                    (true, true) => [0, 255, 255, 255],
+                };
+                px.extend_from_slice(&color);
+            }
+        }
+        Image { w, h, px }
+    }
+
     #[ignore = "genera PNG de las capturas de interfaz en target/ui"]
     #[test]
     fn chat_screenshots() {
@@ -2234,7 +2300,7 @@ mod tests {
                 ),
             ];
             set_test_dpi(Some(dpi));
-            open(HWND::default(), conv, Arc::new(Shot::new(Image { w: 1, h: 1, px: vec![0, 0, 0, 255] })), None);
+            open(HWND::default(), conv, Arc::new(Shot::new(synthetic_image(480, 240))), None);
             let hwnd = with(|c| c.hwnd).expect("ventana de chat con cita");
             unsafe {
                 let _ = SetWindowPos(hwnd, None, -2000, -2000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
@@ -2251,7 +2317,7 @@ mod tests {
                 msg("assistant", "Probablemente es esto[?].", Vec::new()),
             ];
             set_test_dpi(Some(dpi));
-            open(HWND::default(), conv, Arc::new(Shot::new(Image { w: 1, h: 1, px: vec![0, 0, 0, 255] })), None);
+            open(HWND::default(), conv, Arc::new(Shot::new(synthetic_image(240, 480))), None);
             let hwnd = with(|c| c.hwnd).expect("ventana de chat sin verificar");
             unsafe {
                 let _ = SetWindowPos(hwnd, None, -2000, -2000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
@@ -2270,7 +2336,7 @@ mod tests {
                 msg("assistant", "Es un texto en inglés.", Vec::new()),
             ];
             set_test_dpi(Some(dpi));
-            open(HWND::default(), conv, Arc::new(Shot::new(Image { w: 1, h: 1, px: vec![0, 0, 0, 255] })), None);
+            open(HWND::default(), conv, Arc::new(Shot::new(synthetic_image(480, 240))), None);
             let hwnd = with(|c| c.hwnd).expect("ventana de chat con botón Traducir");
             unsafe {
                 let _ = SetWindowPos(hwnd, None, -2000, -2000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
@@ -2279,6 +2345,22 @@ mod tests {
             capture_png(hwnd, &dir.join(format!("chat-traducir-{name}dpi.png")));
             close_chat();
         }
+        // Ancho mínimo (360 lógicos a 96 ppp): los botones medidos caben.
+        set_test_dpi(Some(96));
+        let mut conv = Conversation::new();
+        conv.ocr = Some("El precio es el mismo y no tienes que pagar por eso".into());
+        conv.messages = vec![
+            msg("user", "¿Qué es París?", Vec::new()),
+            msg("assistant", "París es la capital de Francia.", Vec::new()),
+        ];
+        open(HWND::default(), conv, Arc::new(Shot::new(synthetic_image(480, 240))), None);
+        let hwnd = with(|c| c.hwnd).expect("ventana de chat de ancho mínimo");
+        unsafe {
+            let _ = SetWindowPos(hwnd, None, -2000, -2000, scale(360, 96), scale(420, 96), SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        drain_queue();
+        capture_png(hwnd, &dir.join("chat-minimo-96dpi.png"));
+        close_chat();
         set_test_dpi(None);
         let _ = std::fs::remove_dir_all(&data_dir);
     }

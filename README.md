@@ -10,6 +10,7 @@ Companion para Windows que vive en la bandeja: seleccionas una zona de la pantal
 - La captura se analiza sola; después puedes seguir preguntando (`Intro` envía, `Mayús+Intro` salto de línea, `Esc` oculta).
 - **Clic derecho**: historial, ajustes, iniciar con Windows y salir.
 - **Guardar o copiar la captura**: sobre la foto hay «Guardar», «Guardar como…» y «Copiar» (también con el clic derecho sobre la miniatura). Siempre a tamaño original, no a la versión reducida que se envía al modelo. «Guardar» escribe en la carpeta configurada (`save_dir` en `config.json`; si está vacía, Imágenes de Windows + `LocalCompanion`) con nombre `Captura AAAA-MM-DD HH.MM.SS.png` y sin sobrescribir. «Guardar como…» abre el diálogo nativo y puede fijar esa carpeta por defecto.
+- En las respuestas, las palabras en **negrita** o en `código` son enlaces: un clic busca el término en el navegador predeterminado. Las URL sueltas y los enlaces Markdown abren su dirección. Al seleccionar texto aparece «Buscar en el navegador» (o «Abrir enlace» si la selección es una URL); el clic derecho sobre una selección también ofrece buscarla, copiarla o preguntar sobre ella. El buscador se elige en Ajustes → «Captura y chat» (vacío usa Google).
 
 ## Modelo
 

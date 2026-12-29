@@ -1,5 +1,12 @@
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, fs, io, path::PathBuf};
+use std::{
+    collections::HashMap,
+    fs,
+    io::{self, Write},
+    path::PathBuf,
+    sync::atomic::{AtomicUsize, Ordering},
+    time::{SystemTime, UNIX_EPOCH},
+};
 use windows::Win32::{
     Foundation::{LocalFree, HLOCAL},
     Security::Cryptography::{
@@ -145,14 +152,54 @@ pub fn data_dir() -> PathBuf {
     PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("LocalCompanion")
 }
 
+static TMP_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+/// Nombre temporal único en la misma carpeta que el destino, con
+/// creación exclusiva: nunca se toca un `<nombre>.tmp` ajeno.
+fn unique_tmp_path(path: &std::path::Path) -> PathBuf {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let stem = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "fichero".into());
+    let dir = path
+        .parent()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    dir.join(format!(".{stem}.tmp-{}-{stamp}-{seq}", std::process::id()))
+}
+
 /// Escritura atómica: un corte a medias no deja el fichero corrupto.
+/// El temporal se crea en exclusiva en la misma carpeta y se renombra
+/// al destino; si algo falla, se borra el temporal.
 pub fn write_atomic(path: &std::path::Path, data: &[u8]) -> io::Result<()> {
     if let Some(p) = path.parent() {
         fs::create_dir_all(p)?;
     }
-    let tmp = path.with_extension("tmp");
-    fs::write(&tmp, data)?;
-    fs::rename(tmp, path)
+    for _ in 0..100 {
+        let tmp = unique_tmp_path(path);
+        let mut f = match fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        };
+        if let Err(e) = f.write_all(data) {
+            drop(f);
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+        drop(f);
+        if let Err(e) = fs::rename(&tmp, path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+        return Ok(());
+    }
+    Err(io::Error::other("no se pudo reservar un temporal libre"))
 }
 
 impl Config {
@@ -447,6 +494,23 @@ mod tests {
         let s = serde_json::to_string(&c).unwrap();
         let back: Config = serde_json::from_str(&s).unwrap();
         assert_eq!(back.search_providers, c.search_providers);
+    }
+
+    #[test]
+    fn write_atomic_no_toca_un_tmp_ajeno_y_sobrescribe_el_destino() {
+        let d = std::env::temp_dir().join(format!("lc-atomic-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let dest = d.join("config.json");
+        fs::write(d.join("config.tmp"), b"foto ajena").unwrap();
+        write_atomic(&dest, b"uno").unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"uno");
+        assert_eq!(fs::read(d.join("config.tmp")).unwrap(), b"foto ajena");
+        write_atomic(&dest, b"dos").unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"dos");
+        let leftovers: Vec<_> = fs::read_dir(&d).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(leftovers, vec!["config.json", "config.tmp"]);
+        let _ = fs::remove_dir_all(&d);
     }
 
     #[test]

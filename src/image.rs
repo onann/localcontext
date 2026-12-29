@@ -122,11 +122,16 @@ impl Shot {
         self.full.lock().map(|g| *g).unwrap_or(FullState::Unknown)
     }
 
+    /// El `Arc` de la captura sin comprimir, sin clonar los píxeles.
+    pub fn img_arc(&self) -> Option<Arc<Image>> {
+        self.img.lock().ok()?.clone()
+    }
+
     pub fn preserve_full(&self, dest: &Path) -> bool {
         if matches!(self.full_state(), FullState::Saved | FullState::NotNeeded) {
             return true;
         }
-        let Some(img) = self.with_img(|i| i.clone()) else { return true };
+        let Some(img) = self.img_arc() else { return true };
         if img.w.max(img.h) <= MAX_SEND {
             if let Ok(mut g) = self.full.lock() { *g = FullState::NotNeeded; }
             return true;

@@ -147,12 +147,6 @@ pub fn window() -> HWND {
     ui().map(|u| u.hwnd).unwrap_or_default()
 }
 
-/// Ajustes abierto: guardar `save_dir` desde el chat no debe pisar una
-/// ventana de Ajustes ya cargada.
-pub fn is_open() -> bool {
-    !window().0.is_null()
-}
-
 pub fn declared_vision(endpoint: &str, model: &str) -> Option<bool> {
     DECLARED.with_borrow(|d| d.get(&format!("{}|{}", endpoint.trim(), model.trim())).copied().flatten())
 }
@@ -1216,6 +1210,9 @@ fn is_hot(h: HWND) -> bool {
 }
 
 fn read(u: &Ui) -> Result<Config, (&'static str, usize, HWND)> {
+    // `Config::load()` fresco: al guardar se conserva el `save_dir` que
+    // haya en disco en ese momento (p. ej. el fijado desde el chat
+    // mientras Ajustes está abierto). No se asigna nunca aquí.
     let mut c = Config::load();
     c.endpoint = window_text(u.endpoint).trim().into();
     c.model = window_text(u.model).trim().into();
@@ -2721,6 +2718,23 @@ mod tests {
         let cfg = Config::load();
         assert_eq!(cfg.search_providers.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), ["camofox", "tavily", "firecrawl"]);
         assert!(!cfg.search_providers.iter().find(|p| p.id == "firecrawl").unwrap().enabled);
+    }
+
+    #[test]
+    fn guardar_con_ajustes_abierto_conserva_el_save_dir_de_disco() {
+        let _guard = test_guard();
+        write_fictional_config(None);
+        let mut cfg = Config::load();
+        cfg.save_dir = "C:\\Guardados\\inicial".into();
+        cfg.save().unwrap();
+        open_impl(HWND::default(), Some(96), true);
+        // Mientras Ajustes está abierto, el chat fija otra carpeta.
+        let mut cfg = Config::load();
+        cfg.save_dir = "C:\\Guardados\\desde-el-chat".into();
+        cfg.save().unwrap();
+        save(ui().unwrap());
+        assert!(ui().is_none(), "Guardar cierra la ventana");
+        assert_eq!(Config::load().save_dir, "C:\\Guardados\\desde-el-chat");
     }
 
     #[test]

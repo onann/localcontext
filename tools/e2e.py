@@ -224,6 +224,25 @@ def wait(f,t=8):
         if r:return r
         time.sleep(.03)
     return None
+def wait_exact_file(path,expected,t=8):
+    # Espera hasta `t` s a que `path` exista con exactamente `expected`:
+    # el diálogo de Windows crea un fichero de prueba efímero que borra
+    # y la app escribe el PNG en segundo plano (write_atomic), así que
+    # `os.path.isfile` puede dar True antes de que el contenido exista.
+    # Tolera OSError en cada intento y devuelve (ok, diagnóstico)
+    # distinguiendo «no existe», «vacío» y «contenido distinto».
+    fin=time.time()+t;diag='no existe'
+    while time.time()<fin:
+        try:
+            with open(path,'rb') as f:d=f.read()
+        except FileNotFoundError:
+            diag='no existe';time.sleep(.03);continue
+        except OSError as e:
+            diag=f'no legible: {e}';time.sleep(.03);continue
+        if d==expected:return True,''
+        diag='vacío' if not d else f'contenido distinto ({len(d)} != {len(expected)} bytes)'
+        time.sleep(.03)
+    return False,diag
 def window_pid(h):
     p=C.c_uint();u.GetWindowThreadProcessId(h,C.byref(p));return p.value
 def app_pid():
@@ -581,15 +600,22 @@ try:
     check('fila de captura: botones activados con captura',all(u.IsWindowEnabled(b) and u.GetDlgCtrlID(b)==i for b,i in ((save_btns().get('Guardar'),ID_SAVE),(save_btns().get('Guardar como…'),ID_SAVE_AS),(save_btns().get('Copiar'),ID_COPY_CAPTURE))),str({k:u.GetDlgCtrlID(v) for k,v in save_btns().items()}))
     def saved_pngs():return sorted(glob.glob(guardados+'/Captura *.png'))
     u.PostMessageW(chat(),WM_COMMAND,BN_CLICKED<<16|ID_SAVE,save_btns()['Guardar'])
-    check('Guardar escribe PNG en save_dir',wait(lambda:len(saved_pngs())==1 and open(saved_pngs()[0],'rb').read(8)==b'\x89PNG\r\n\x1a\n'),str(saved_pngs()))
+    def _png8(p):
+        try:return open(p,'rb').read(8)==b'\x89PNG\r\n\x1a\n'
+        except OSError:return False
+    check('Guardar escribe PNG en save_dir',wait(lambda:len(saved_pngs())==1 and _png8(saved_pngs()[0])),str(saved_pngs()))
     shot(chat(),'guardada.png') # Con el aviso «Guardada en …» en la barra de estado.
-    primero=open(saved_pngs()[0],'rb').read() if saved_pngs() else b''
+    try:primero=open(saved_pngs()[0],'rb').read() if saved_pngs() else b''
+    except OSError:primero=b''
     u.PostMessageW(chat(),WM_COMMAND,BN_CLICKED<<16|ID_SAVE,save_btns()['Guardar'])
-    check('Guardar sin sobrescribir: segundo fichero distinto',wait(lambda:len(saved_pngs())==2 and open(saved_pngs()[0],'rb').read()==primero),str(saved_pngs()))
+    def _same_first():
+        try:return len(saved_pngs())==2 and open(saved_pngs()[0],'rb').read()==primero
+        except OSError:return False
+    check('Guardar sin sobrescribir: segundo fichero distinto',wait(_same_first),str(saved_pngs()))
     check('Guardar: el aviso no pisa el historial',len(convs())==1)
     # «Guardar como…» con el diálogo real de Windows: se escribe una
     # ruta completa dentro de los datos de prueba y se acepta.
-    def drive_save_as(target,default=False):
+    def drive_save_as(target,default=False,expected=None):
         # Hipótesis (no hecho comprobado): poner el nombre antes de la
         # casilla puede dejar el diálogo con el nombre sugerido si el
         # diálogo aún se estaba construyendo. Por eso la casilla va
@@ -613,8 +639,11 @@ try:
             u.SendMessageW(edit,WM_SETTEXT,0,C.create_unicode_buffer(target))
             if txt(edit)!=target:return False,'el Edit del nombre no contiene la ruta destino: '+diagnose_dialog(dlg)
             if not press_dialog_id(dlg,IDOK):return False,'sin botón IDOK: '+diagnose_dialog(dlg)
-            # El diagnóstico «sin fichero» solo si falta: si el fichero
-            # está, el fallo (si lo hay) es otro y debe verse su valor.
+            if expected is not None:
+                # No basta `os.path.isfile`: el diálogo deja un fichero
+                # de prueba efímero y la escritura real va en segundo
+                # plano. Se exige el contenido exacto esperado.
+                return wait_exact_file(target,expected,t=8)
             hallado=bool(wait(lambda:os.path.isfile(target),t=8))
             return hallado,'' if hallado else 'sin fichero tras IDOK'
         finally:
@@ -622,11 +651,11 @@ try:
                 close_dialog(dlg)
     as_dir=os.path.join(data,'guardados-as');os.makedirs(as_dir,exist_ok=True)
     destino=os.path.join(as_dir,'mi captura.png')
-    ok_save_as,diag_save_as=drive_save_as(destino)
-    check('«Guardar como…» escribe en la ruta completa elegida',ok_save_as and open(destino,'rb').read()==primero,diag_save_as or destino)
+    ok_save_as,diag_save_as=drive_save_as(destino,expected=primero)
+    check('«Guardar como…» escribe en la ruta completa elegida',ok_save_as,diag_save_as or destino)
     destino2=os.path.join(as_dir,'con casilla.png')
     save_dir_previo=read_cfg().get('save_dir')
-    ok_casilla,diag_casilla=drive_save_as(destino2,default=True)
+    ok_casilla,diag_casilla=drive_save_as(destino2,default=True,expected=primero)
     # La app escribe primero el PNG y después config.json: el fichero
     # puede existir antes de que `save_dir` quede guardado. Se espera
     # hasta 5 s tolerando una lectura fallida si el JSON está a medio
@@ -635,9 +664,10 @@ try:
         try:return read_cfg().get('save_dir')
         except Exception:return None
     ok_save_dir=bool(wait(lambda:save_dir_actual()==as_dir,t=5))
+    # `ok_casilla` ya garantiza el contenido exacto de destino2
+    # (wait_exact_file en drive_save_as): este check no relee el fichero.
     check('«Guardar como…» con casilla fija save_dir',
-          ok_casilla and os.path.isfile(destino2) and open(destino2,'rb').read()==primero
-          and save_dir_previo!=as_dir and ok_save_dir,
+          ok_casilla and save_dir_previo!=as_dir and ok_save_dir,
           diag_casilla or str(save_dir_actual()))
     n_as=len(glob.glob(as_dir+'/*.png'))
     u.PostMessageW(chat(),WM_COMMAND,BN_CLICKED<<16|ID_SAVE_AS,save_btns()['Guardar como…'])

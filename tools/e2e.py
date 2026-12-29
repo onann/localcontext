@@ -12,6 +12,8 @@ Aviso: abre ventanas y toma el foco durante menos de un minuto.
 
 import ctypes as C,ctypes.wintypes as W,json,os,sys,time,threading,subprocess,struct,zlib,shutil,base64,glob,re
 from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
+try:sys.stdout.reconfigure(encoding='utf-8',errors='replace')
+except Exception:pass # La consola heredada (cp1252) no codifica U+200B ni otros caracteres de view().
 u=C.WinDLL('user32',use_last_error=True);g=C.WinDLL('gdi32');k=C.WinDLL('kernel32')
 u.SetProcessDpiAwarenessContext.argtypes=[C.c_void_p];u.SetProcessDpiAwarenessContext(C.c_void_p(-4))
 for f in('FindWindowW','FindWindowExW','GetDC','GetWindow'):getattr(u,f).restype=C.c_void_p
@@ -151,7 +153,10 @@ class Hd(BaseHTTPRequestHandler):
                 w(b'data: [DONE]\n\n');s.wfile.write(b'0\r\n\r\n')
             except OSError:reqs.append('closed')
             return
-        text=SEARCH_ANS if b.get('tools') else (VS_ANS if m=='vs' else (UNV_ANS if m=='unv' else ANS))
+        # Tras el resultado de la herramienta se responde con la cita: la
+        # última ronda de Rápido va sin `tools`, así que el discriminante
+        # es el mensaje de herramienta, no la presencia de `tools`.
+        text=SEARCH_ANS if any(m2.get('role')=='tool' for m2 in b['messages']) else (VS_ANS if m=='vs' else (UNV_ANS if m=='unv' else ANS))
         s.send_response(200);s.send_header('Transfer-Encoding','chunked');s.end_headers()
         def w(x):s.wfile.write(b'%x\r\n'%len(x)+x+b'\r\n');s.wfile.flush()
         n=600 if m=='slow' else 1
@@ -165,7 +170,9 @@ def conf(m,**x):
     json.dump({"endpoint":f"http://127.0.0.1:{srv.server_port}/v1","model":m,"hotkey":"",**x},open(os.path.join(data,'config.json'),'w'))
 ok=True
 def check(n,c,extra=''):
-    global ok;ok&=bool(c);print('OK  ' if c else 'FAIL',n,extra if not c else '',flush=True)
+    global ok;ok&=bool(c)
+    try:print('OK  ' if c else 'FAIL',n,extra if not c else '',flush=True)
+    except UnicodeEncodeError:print('OK  ' if c else 'FAIL',n,extra.encode('ascii','backslashreplace').decode('ascii') if not c else '',flush=True)
 DEADLINE=time.time()+100 # Límite global de 100 s: cierra todo y falla con mensaje claro.
 def wait(f,t=8):
     e=time.time()+t
@@ -316,8 +323,12 @@ try:
     check('búsqueda: consulta sin imagen ni OCR',bool(search_reqs) and search_reqs[-1].get('query')=='capital de Francia' and set(search_reqs[-1])=={'query','limit','_auth'} and 'data:image' not in json.dumps(search_reqs[-1]) and 'E0599' not in json.dumps(search_reqs[-1]) and '<captura>' not in json.dumps(search_reqs[-1]),search_reqs[-1:] if search_reqs else '')
     check('búsqueda: resultado vuelve al modelo',len(reqs)>n+1 and any(m.get('role')=='tool' and 'ejemplo.test/paris' in str(m.get('content','')) for m in reqs[n+1].get('messages',[])),reqs[n+1:] if len(reqs)>n+1 else '')
     # (a) La respuesta tras buscar cita «[1]»: en la vista se ve el
-    # número como superíndice, sin corchetes y sin la URL escrita.
-    check('cita [1]: número visible sin corchetes ni URL',wait(lambda:re.search(r'París\s*1',view()) and idle()) and '[1]' not in view() and 'ejemplo.test' not in view() and 'https://' not in view(),view())
+    # número como superíndice, sin corchetes y sin la URL escrita. Solo
+    # se mira el turno tras buscar: `view()` acumula toda la conversación
+    # y turnos anteriores ya muestran «https://www.seat.es».
+    def search_segment():
+        v=view();i=v.rfind('Respuesta tras buscar');return v[i:] if i>=0 else ''
+    check('cita [1]: número visible sin corchetes ni URL',wait(lambda:re.search(r'París\s*1',search_segment()) and idle()) and '[1]' not in search_segment() and 'ejemplo.test' not in search_segment() and 'https://' not in search_segment(),search_segment())
     conf('vis',web_search=False);n2=len(reqs);capture();check('sin búsqueda no hay tools',wait(lambda:len(reqs)>n2 and idle()) and 'tools' not in reqs[-1] and 'buscar_web' not in reqs[-1]['messages'][0]['content'],reqs[-1:] if reqs else '')
     # (b) «[?]» sin buscar ni fuentes: se ve «Sin verificar».
     conf('unv',web_search=False);capture();check('[?] sin buscar muestra «Sin verificar»',wait(lambda:'Sin verificar' in view() and idle()) and '[?]' not in view(),view())

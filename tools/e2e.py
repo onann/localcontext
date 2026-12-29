@@ -50,7 +50,7 @@ WM_APP=32768;WM_APP_TRAY=WM_APP+1;WM_APP_CAPTURE=WM_APP+2
 WM_CHAR=258;WM_CLOSE=16;WM_COMMAND=273;WM_DESTROY=2;WM_GETTEXT=13;WM_GETTEXTLENGTH=14
 WM_KEYDOWN=256;WM_LBUTTONDOWN=513;WM_LBUTTONUP=514;WM_MENUCHAR=288;WM_MOUSEMOVE=512;WM_PAINT=15;WM_SETTEXT=12;WM_TIMER=275
 MN_GETHMENU=481;MNC_EXECUTE=2
-MIIM_STATE=1;MIIM_ID=2;MIIM_SUBMENU=4;MFS_DISABLED=3
+MIIM_STATE=1;MIIM_ID=2;MIIM_SUBMENU=4;MIIM_FTYPE=0x100;MFS_DISABLED=3;MFS_HILITE=0x80;MFT_SEPARATOR=0x8
 CB_ADDSTRING=323;CB_FINDSTRINGEXACT=344;CB_GETCOUNT=326;CB_GETCURSEL=327;CB_GETLBTEXT=328;CB_GETLBTEXTLEN=329;CB_RESETCONTENT=331;CB_SETCURSEL=334;CB_SHOWDROPDOWN=335
 CBN_EDITCHANGE=5;CBN_SELCHANGE=1;BN_CLICKED=0
 BM_GETCHECK=240;BM_SETCHECK=241
@@ -107,7 +107,14 @@ def session_locked():
     finally:
         u.CloseDesktop(desktop)
 def check_fullscreen():
-    st=C.c_int();C.WinDLL('shell32').SHQueryUserNotificationState(C.byref(st));print('estado usuario',st.value)
+    # El estado 2/3/4 puede ser transitorio (p. ej. al cerrarse el
+    # selector): se reintenta hasta 3 s antes de no molestar.
+    end=time.time()+3
+    while True:
+        st=C.c_int();C.WinDLL('shell32').SHQueryUserNotificationState(C.byref(st))
+        if st.value not in(2,3,4) or time.time()>=end:
+            print('estado usuario',st.value);break
+        time.sleep(.1)
     if st.value in(2,3,4):sys.exit('pantalla completa: no molesto')
     # El estado 1 (QUNS_NOT_PRESENT) no basta por sí solo: se ha visto en
     # sesiones desbloqueadas. La sesión bloqueada se confirma por el
@@ -138,7 +145,8 @@ class Hd(BaseHTTPRequestHandler):
         if s.path.rstrip('/').endswith('/v2/search'):
             search_reqs.append(b);return s.js(200,{"success":True,"data":{"web":[{"title":"Capital de Francia","url":"https://ejemplo.test/paris","description":"La capital de Francia es París."}]}})
         reqs.append(b)
-        m=b.get('model','');img=isinstance(b['messages'][1]['content'],list)
+        # probe_vision envía un solo mensaje (el usuario); el chat, dos o más.
+        m=b.get('model','');msgs=b.get('messages',[]);img=bool(msgs) and isinstance((msgs[1] if len(msgs)>1 else msgs[0]).get('content'),list)
         if m=='locked':return s.js(401,{"error":{"message":"Invalid API Key"}})
         if not b.get('stream',True):
             # probe_vision (llm.rs): sin streaming, con imagen. Solo vis la ve.
@@ -178,7 +186,7 @@ def wait(f,t=8):
     e=time.time()+t
     while time.time()<e:
         if time.time()>DEADLINE:
-            for p in(globals().get('app'),globals().get('tk')):
+            for p in(globals().get('app'),globals().get('tk'),globals().get('tk2')):
                 if p is not None:p.kill()
             sys.exit('TIEMPO AGOTADO: límite global de 100 s alcanzado; cerrando todo')
         r=f()
@@ -295,13 +303,34 @@ class MENUITEMINFOW(C.Structure):
 u.GetMenuItemCount.argtypes=[C.c_void_p];u.GetMenuItemCount.restype=C.c_int
 u.GetMenuItemInfoW.argtypes=[C.c_void_p,C.c_uint,C.c_uint,C.POINTER(MENUITEMINFOW)];u.GetMenuItemInfoW.restype=C.c_bool
 def menu_info(hmenu,pos):
-    mi=MENUITEMINFOW();mi.cbSize=C.sizeof(mi)
+    mi=MENUITEMINFOW();mi.cbSize=C.sizeof(mi);mi.fMask=MIIM_STATE|MIIM_ID|MIIM_SUBMENU|MIIM_FTYPE
     return mi if u.GetMenuItemInfoW(hmenu,pos,True,C.byref(mi)) else None
-def selectable_positions(hmenu):
-    # Posiciones alcanzables con las flechas: las no deshabilitadas.
-    return [i for i in range(u.GetMenuItemCount(hmenu)) if (mi:=menu_info(hmenu,i)) and not (mi.fState & MFS_DISABLED)]
-def press_key(h,key,delay=.25):
-    u.PostMessageW(h,WM_KEYDOWN,key,0);time.sleep(delay)
+def highlighted_pos(hmenu):
+    # Fila resaltada (MFS_HILITE), leída de la app: no se cuenta pulsaciones.
+    for i in range(u.GetMenuItemCount(hmenu)):
+        mi=menu_info(hmenu,i)
+        if mi and mi.fState & MFS_HILITE:return i
+    return None
+def wait_highlighted(hmenu,target,timeout=2.0):
+    e=time.time()+timeout
+    while time.time()<e:
+        if highlighted_pos(hmenu)==target:return True
+        time.sleep(.05)
+    return highlighted_pos(hmenu)==target
+def press_and_highlight(hwin,hmenu,target,max_press):
+    # Pulsa VK_DOWN hasta que el resaltado sea `target` (o se agote el
+    # máximo): Windows puede resaltar filas deshabilitadas, así que la
+    # cuenta de pulsaciones no es fiable.
+    for _ in range(max_press+1):
+        if wait_highlighted(hmenu,target,timeout=.6):return True
+        u.PostMessageW(hwin,WM_KEYDOWN,VK_DOWN,0);time.sleep(.25)
+    return wait_highlighted(hmenu,target,timeout=.6)
+def menu_windows():
+    out=[];prev=None
+    while True:
+        nxt=u.FindWindowExW(None,prev,'#32768',None)
+        if not nxt:return out
+        out.append(nxt);prev=nxt
 def card_title(st):
     c=vision_card(st);return txt(c) if c else ''
 def read_cfg():return json.load(open(os.path.join(data,'config.json'),encoding='utf8'))
@@ -326,9 +355,19 @@ try:
     # número como superíndice, sin corchetes y sin la URL escrita. Solo
     # se mira el turno tras buscar: `view()` acumula toda la conversación
     # y turnos anteriores ya muestran «https://www.seat.es».
-    def search_segment():
-        v=view();i=v.rfind('Respuesta tras buscar');return v[i:] if i>=0 else ''
-    check('cita [1]: número visible sin corchetes ni URL',wait(lambda:re.search(r'París\s*1',search_segment()) and idle()) and '[1]' not in search_segment() and 'ejemplo.test' not in search_segment() and 'https://' not in search_segment(),search_segment())
+    def citation_state():
+        # `view()` (WM_GETTEXT) devuelve el almacén con la instrucción
+        # oculta HYPERLINK de RichEdit: se extrae solo esa instrucción y
+        # se comprueba que apunte exactamente a la URL esperada; el resto
+        # de comprobaciones se hacen sobre el texto sin ella.
+        v=view();i=v.rfind('Respuesta tras buscar');raw=v[i:] if i>=0 else ''
+        matches=re.findall(r'HYPERLINK\s+"([^"]+)"',raw)
+        url=matches[0] if len(matches)==1 else None
+        clean=re.sub(r'HYPERLINK\s+"[^"]+"','',raw,count=1) if len(matches)==1 else raw
+        ok=bool(re.search(r'París\s*1',clean)) and url=='https://ejemplo.test/paris' and '[1]' not in clean and 'ejemplo.test' not in clean and 'https://' not in clean
+        return ok,clean,url
+    check('cita [1]: número visible sin corchetes ni URL',wait(lambda:citation_state()[0] and idle()) and citation_state()[0],f'url={citation_state()[2]!r} texto={citation_state()[1]!r}')
+    if chat():shot(chat(),'cita.png')
     conf('vis',web_search=False);n2=len(reqs);capture();check('sin búsqueda no hay tools',wait(lambda:len(reqs)>n2 and idle()) and 'tools' not in reqs[-1] and 'buscar_web' not in reqs[-1]['messages'][0]['content'],reqs[-1:] if reqs else '')
     # (b) «[?]» sin buscar ni fuentes: se ve «Sin verificar».
     conf('unv',web_search=False);capture();check('[?] sin buscar muestra «Sin verificar»',wait(lambda:'Sin verificar' in view() and idle()) and '[?]' not in view(),view())
@@ -360,21 +399,54 @@ try:
     # Menú owner-draw sin cuentas ciegas: la ventana del menú (clase
     # #32768) responde a MN_GETHMENU y se enumeran sus ítems con
     # GetMenuItemInfoW; WM_MENUCHAR devuelve MNC_EXECUTE | posición.
-    mwin=wait(lambda:u.FindWindowW('#32768',None))
+    wins=wait(lambda:menu_windows() or None)
+    mwin=wins[0] if wins else None
     check('menú de la bandeja abierto',bool(mwin))
-    hmain=u.SendMessageW(mwin,MN_GETHMENU,0,0)
+    hmain=u.SendMessageW(mwin,MN_GETHMENU,0,0) if mwin else 0
     check('MN_GETHMENU devuelve el menú',bool(hmain),str(hmain))
-    r=u.SendMessageW(main,WM_MENUCHAR,ord('h'),hmain)
-    check('WM_MENUCHAR H devuelve posición',r>>16==MNC_EXECUTE and r&0xffff>=0,hex(r))
-    popup=next((i for i in range(u.GetMenuItemCount(hmain)) if (mi:=menu_info(hmain,i)) and mi.hSubMenu),None)
+    r=u.SendMessageW(main,WM_MENUCHAR,ord('h'),hmain) if hmain else 0
+    check('WM_MENUCHAR H devuelve posición',bool(hmain) and r>>16==MNC_EXECUTE and r&0xffff>=0,hex(r))
+    popup=next((i for i in range(u.GetMenuItemCount(hmain)) if (mi:=menu_info(hmain,i)) and mi.hSubMenu),None) if hmain else None
     check('submenú de historial localizado por MIIM_SUBMENU',popup is not None and popup==(r&0xffff),f'popup={popup} pos={r&0xffff}')
-    sel=selectable_positions(hmain)
-    check('cabecera no seleccionable',bool(sel) and sel[0]==1,f'selected={sel}')
-    for _ in range(sel.index(popup)+1):press_key(mwin,VK_DOWN)
-    press_key(mwin,VK_RIGHT);time.sleep(.4)
-    press_key(mwin,VK_DOWN);press_key(mwin,VK_RETURN)
-    check('retomar desde historial',wait(vis) and 'Seat' in view());conf('vis');n=len(reqs);ask('sigue');check('continuar retomada',wait(lambda:len(reqs)>n and idle()) and isinstance(reqs[n]['messages'][1]['content'],list))
-    subprocess.run([exe],env={**os.environ,'LOCALCOMPANION_DATA':data},timeout=5);check('segunda instancia captura',wait(ov));u.PostMessageW(ov(),WM_KEYDOWN,VK_ESCAPE,0);check('reaparece el chat al cancelar',wait(vis))
+    mi0=menu_info(hmain,0) if hmain else None;mi1=menu_info(hmain,1) if hmain else None
+    check('cabecera no seleccionable',bool(mi0 and mi0.fState & MFS_DISABLED and mi1 and not (mi1.fState & MFS_DISABLED)),f'mi0={mi0.fState if mi0 else None} mi1={mi1.fState if mi1 else None}')
+    # Fila del submenú que garantiza «Seat»: la primera, de más reciente a
+    # más antigua (orden de history::list), con captura y «Seat» en sus
+    # mensajes. En el submenú las conversaciones van en posiciones 0..K-1.
+    recent=sorted(convs(),key=lambda c:c.get('updated',0),reverse=True)
+    target_pos=next((idx for idx,c in enumerate(recent) if os.path.exists(os.path.join(data,'history',str(c.get('id',''))+'.png')) and any('Seat' in str(m.get('text','')) for m in c.get('messages',[]))),None)
+    check('historial: hay conversación con «Seat» y captura',target_pos is not None,f'conversaciones={[(c.get("id"),c.get("updated")) for c in recent]}')
+    if popup is None or not hmain or not mwin:
+        check('retomar desde historial',False,'sin submenú de historial localizado')
+    elif target_pos is None:
+        check('retomar desde historial',False,'sin fila con «Seat» en el historial')
+    else:
+        hsub=(menu_info(hmain,popup).hSubMenu if menu_info(hmain,popup) else 0)
+        check('submenú: GetMenuItemInfoW devuelve hSubMenu',bool(hsub),str(hsub))
+        if not hsub:
+            check('retomar desde historial',False,'hSubMenu vacío')
+        elif not press_and_highlight(mwin,hmain,popup,u.GetMenuItemCount(hmain)+2):
+            check('navegación al submenú de historial por MFS_HILITE',False,f'hilite={highlighted_pos(hmain)} popup={popup}')
+            check('retomar desde historial',False,'no se llegó al submenú de historial')
+        else:
+            check('navegación al submenú de historial por MFS_HILITE',True)
+            u.PostMessageW(mwin,WM_KEYDOWN,VK_RIGHT,0);time.sleep(.4)
+            sub_win=wait(lambda:next((w for w in menu_windows() if w!=mwin),None),t=3)
+            check('submenú abierto',bool(sub_win),f'ventanas={menu_windows()}')
+            if not sub_win:
+                check('retomar desde historial',False,'ventana del submenú no encontrada')
+            else:
+                mit=menu_info(hsub,target_pos)
+                es_conversacion=bool(mit and mit.wID==100+target_pos and not (mit.fState & MFS_DISABLED) and not (mit.fType & MFT_SEPARATOR))
+                nav2=press_and_highlight(sub_win,hsub,target_pos,u.GetMenuItemCount(hsub)+2)
+                check('submenú: resaltado es una conversación (no cabecera, separador ni «borrar»)',nav2 and es_conversacion,f'hilite={highlighted_pos(hsub)} objetivo={target_pos} wID={mit.wID if mit else None} fState={mit.fState if mit else None} fType={mit.fType if mit else None}')
+                if nav2 and es_conversacion:
+                    u.PostMessageW(sub_win,WM_KEYDOWN,VK_RETURN,0)
+                    check('retomar desde historial',wait(vis) and 'Seat' in view(),view() if vis() else 'chat no visible')
+                    conf('vis');n=len(reqs);ask('sigue');check('continuar retomada',wait(lambda:len(reqs)>n and idle()) and isinstance(reqs[n]['messages'][1]['content'],list))
+    subprocess.run([exe],env={**os.environ,'LOCALCOMPANION_DATA':data},timeout=5);ov_ok=bool(wait(ov));check('segunda instancia captura',ov_ok)
+    if ov_ok:u.PostMessageW(ov(),WM_KEYDOWN,VK_ESCAPE,0)
+    check('reaparece el chat al cancelar',ov_ok and wait(vis))
     check('sigue viva',app.poll() is None)
     p=C.POINTER(C.c_char);u.PostMessageW(main,WM_DESTROY,0,0);check('sale limpia',wait(lambda:app.poll()==0))
     conf('');app=subprocess.Popen([exe],env={**os.environ,'LOCALCOMPANION_DATA':data});st=wait(lambda:u.FindWindowW('LocalCompanionSettings',None));check('sin modelo abre Ajustes',st);time.sleep(.8);shot(st,'settings.png')
@@ -403,7 +475,8 @@ try:
     nav_b=by_text(st,'Button','Búsqueda web');u.PostMessageW(st,WM_COMMAND,32,nav_b);time.sleep(.3)
     up_btn=next((c for c in children(st,'Button') if u.GetDlgCtrlID(c)==107),None)
     check('ajustes: botón Subir de Camofox localizado',bool(up_btn))
-    u.PostMessageW(st,WM_COMMAND,107,up_btn);time.sleep(.3)
+    if up_btn:u.PostMessageW(st,WM_COMMAND,107,up_btn)
+    time.sleep(.3)
     u.PostMessageW(st,WM_COMMAND,1,by_text(st,'Button','Guardar'))
     check('ajustes: Guardar cierra Ajustes tras reordenar',wait(lambda:not u.FindWindowW('LocalCompanionSettings',None)))
     check('ajustes: reordenar guarda search_providers',[p['id'] for p in read_cfg().get('search_providers',[])]==['tavily','camofox','firecrawl'],str(read_cfg().get('search_providers')))
@@ -414,13 +487,16 @@ try:
     nav_b=by_text(st,'Button','Búsqueda web');u.PostMessageW(st,WM_COMMAND,32,nav_b);time.sleep(.3)
     def top_of(h):
         r=W.RECT();u.GetWindowRect(h,C.byref(r));return r.top
-    heads=[c for c in children(st,'STATIC') if txt(c).split('. ',1)[0].isdigit() and txt(c).split('. ',1)[1] in('Tavily','Firecrawl','Camofox')]
+    heads=[]
+    for c in children(st,'STATIC'):
+        partes=txt(c).split('. ',1)
+        if len(partes)==2 and partes[0].isdigit() and partes[1] in('Tavily','Firecrawl','Camofox'):heads.append(c)
     heads.sort(key=top_of)
     check('ajustes: orden de buscadores conservado al reabrir',[txt(h) for h in heads]==['1. Tavily','2. Camofox','3. Firecrawl'],str([txt(h) for h in heads]))
 finally:
     # También se llega aquí si capture() detecta la sesión bloqueada a
     # mitad de la prueba: ningún proceso de prueba debe quedar vivo.
-    for _p in(globals().get('app'),globals().get('tk')):
+    for _p in(globals().get('app'),globals().get('tk'),globals().get('tk2')):
         if _p is not None:
             try:_p.kill()
             except Exception:pass

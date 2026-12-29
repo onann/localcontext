@@ -1,0 +1,49 @@
+# Configuración
+
+Los ajustes se guardan en `config.json`, dentro de la carpeta de datos.
+Por defecto es `%LOCALAPPDATA%\LocalCompanion`; la variable de entorno
+`LOCALCOMPANION_DATA` la cambia (por ejemplo, para pruebas, sin tocar los
+datos reales). La escritura es atómica: el contenido se escribe en un
+temporal de la misma carpeta y se renombra al destino, así que un corte a
+medias no deja un `config.json` corrupto.
+
+Los campos con `*_protected` no contienen la clave en claro: guardan el
+valor cifrado con DPAPI y en base64, y solo lo descifra el mismo usuario
+de Windows. Si Windows no puede cifrar una clave, no se guarda. Los campos
+que no están en un `config.json` antiguo se rellenan con los valores por
+defecto de la tabla.
+
+| Campo | Significado | Valor por defecto |
+| --- | --- | --- |
+| `endpoint` | URL base compatible con OpenAI, incluido `/v1` | `http://127.0.0.1:9931/v1` |
+| `model` | Nombre del modelo | (vacío) |
+| `api_key_protected` | Clave del endpoint, cifrada con DPAPI | (vacía) |
+| `use_vision` | Enviar la imagen si el modelo la admite; si no, OCR | `true` |
+| `hotkey` | Atajo para capturar, por ejemplo `Ctrl+Shift+Space` | `Ctrl+Shift+Space` |
+| `auto_prompt` | Primera pregunta automática al capturar; vacía espera al usuario | «Identifica lo que aparece en la captura y dame la información más útil sobre ello.» |
+| `system_prompt` | Instrucción base enviada al modelo | Ver el texto completo en `src/config.rs` |
+| `web_search` | Activar la herramienta `buscar_web` | `false` |
+| `tavily_key_protected` | Clave de Tavily, cifrada con DPAPI | (vacía) |
+| `firecrawl_url` | URL base de Firecrawl; la nube oficial por defecto. Sin clave sirve un servidor propio | `https://api.firecrawl.dev` |
+| `firecrawl_key_protected` | Clave de Firecrawl, cifrada con DPAPI | (vacía) |
+| `camofox_url` | URL base de Camofox (servidor local). Vacía = sin Camofox | (vacía) |
+| `camofox_key_protected` | Clave de Camofox, cifrada con DPAPI | (vacía) |
+| `vision_checked` | Resultado de «Comprobar visión» por `endpoint\|modelo`; manda sobre `/v1/models` | `{}` |
+| `browser_search_url` | Plantilla del buscador con `{q}` para la consulta codificada. Sin `{q}` o sin `http`/`https`, se usa la por defecto | `https://www.google.com/search?q={q}` |
+| `search_providers` | Proveedores de búsqueda (`tavily`, `firecrawl`, `camofox`), con `enabled` y en el orden elegido | Los tres activados, en ese orden |
+| `harness_trace` | Trazas JSON por línea de cada turno (arnés 4), sin claves ni imágenes | `false` |
+| `save_dir` | Carpeta por defecto de «Guardar»; vacía usa Imágenes de Windows + `LocalCompanion` | (vacía) |
+
+## Notas
+
+- `search_providers` se normaliza al cargar: se descartan ids desconocidos
+  y repetidos (queda el primero) y los que falten se añaden al final
+  desactivados. Una lista vacía equivale a la por defecto.
+- El historial y las capturas se guardan sin cifrar en la carpeta de
+  datos y se borran a los 7 días de la última actividad. Las trazas del
+  arnés siguen la misma retención.
+- Con la búsqueda web activada, a internet solo sale el texto de la
+  consulta (máximo 300 caracteres), nunca la imagen ni el OCR completo.
+- «Guardar» escribe con nombre `Captura AAAA-MM-DD HH.MM.SS.png` y sin
+  sobrescribir nunca; «Guardar como…» abre el diálogo nativo y puede fijar
+  `save_dir` como carpeta por defecto.

@@ -274,11 +274,17 @@ pub fn is_open() -> bool {
     STATE.with_borrow(|s| s.is_some())
 }
 
+/// Texto de ayuda del selector en español, el único idioma de la app en
+/// esta rama. Las capturas de demostración reciben el texto como
+/// parámetro para poder regenerarlas cuando la app tenga selector.
+pub const HINT_ES: &str = "Arrastra para seleccionar   ·   Esc para cancelar";
+
 /// Pinta el rectángulo sucio en el DC de destino por bandas de `BAND_H`
 /// filas: oscurece, texto de ayuda, selección y borde, y copia la banda
 /// desde `back` (de ancho `bright.w`) con `BitBlt`. Lo usan `WM_PAINT`
 /// y las pruebas, con exactamente el mismo código.
-unsafe fn paint_bands(dc: HDC, dirty: RECT, bright: &mut Dib, back: &mut Dib, font: HFONT, origin: POINT, sel: Option<RECT>) {
+#[allow(clippy::too_many_arguments)]
+unsafe fn paint_bands(dc: HDC, dirty: RECT, bright: &mut Dib, back: &mut Dib, font: HFONT, origin: POINT, sel: Option<RECT>, hint: &str) {
     let (w, h) = (dirty.right - dirty.left, dirty.bottom - dirty.top);
     if w <= 0 || h <= 0 {
         return;
@@ -300,7 +306,7 @@ unsafe fn paint_bands(dc: HDC, dirty: RECT, bright: &mut Dib, back: &mut Dib, fo
                 let old = SelectObject(back.dc, font);
                 SetBkMode(back.dc, TRANSPARENT);
                 SetTextColor(back.dc, COLORREF(0xffffff));
-                let mut t = wide("Arrastra para seleccionar   ·   Esc para cancelar");
+                let mut t = wide(hint);
                 t.pop();
                 DrawTextW(back.dc, &mut t, &mut rc, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
                 SelectObject(back.dc, old);
@@ -369,7 +375,7 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     }
                     let Some(back) = s.back.as_mut() else { return };
                     let bright = &mut s.bright;
-                    paint_bands(dc, r, bright, back, s.font, origin, sel);
+                    paint_bands(dc, r, bright, back, s.font, origin, sel, HINT_ES);
                 });
                 let _ = EndPaint(hwnd, &ps);
                 return LRESULT(0);
@@ -558,6 +564,133 @@ mod tests {
         }
     }
 
+    /// Escritorio ficticio 1000x563 con una terminal: fondo oscuro y la
+    /// terminal con el error E0599. Solo alimenta `demo.gif`.
+    fn desktop_image(w: i32, h: i32) -> Image {
+        unsafe {
+            let info = bitmap_info(w, h);
+            let mut bits_ptr: *mut c_void = std::ptr::null_mut();
+            let bmp = CreateDIBSection(HDC::default(), &info, DIB_RGB_COLORS, &mut bits_ptr, HANDLE::default(), 0)
+                .expect("sección DIB del escritorio");
+            let dc = CreateCompatibleDC(HDC::default());
+            let old_bmp = SelectObject(dc, bmp);
+            let bg = CreateSolidBrush(COLORREF(0x00231a17));
+            let _ = FillRect(dc, &RECT { left: 0, top: 0, right: w, bottom: h }, bg);
+            let _ = DeleteObject(bg);
+            // Terminal: rectángulo oscuro con borde y barra de título.
+            let term = RECT { left: 70, top: 70, right: 930, bottom: 440 };
+            let fill = CreateSolidBrush(COLORREF(0x1a1a1a));
+            let _ = FillRect(dc, &term, fill);
+            let _ = DeleteObject(fill);
+            let pen = CreatePen(PS_SOLID, 1, COLORREF(0x3a3a3a));
+            let old_pen = SelectObject(dc, pen);
+            let _ = Rectangle(dc, term.left, term.top, term.right, term.bottom);
+            SelectObject(dc, old_pen);
+            let _ = DeleteObject(pen);
+            let title_font = CreateFontW(-20, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, w!("Segoe UI"));
+            let old_font = SelectObject(dc, title_font);
+            let _ = SetBkMode(dc, TRANSPARENT);
+            let _ = SetTextColor(dc, COLORREF(0x00b0a5a5));
+            let mut t = wide("Windows PowerShell");
+            t.pop();
+            let _ = DrawTextW(dc, &mut t, &mut RECT { left: 92, top: 82, right: 900, bottom: 110 }, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
+            SelectObject(dc, old_font);
+            let _ = DeleteObject(title_font);
+            let font = CreateFontW(-26, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, w!("Consolas"));
+            let old_font = SelectObject(dc, font);
+            const FG_TERM: COLORREF = COLORREF(0x00ece8e8);
+            const ERROR_TERM: COLORREF = COLORREF(0x00808aff);
+            const GREEN_TERM: COLORREF = COLORREF(0x006ec86e);
+            const MUTED_TERM: COLORREF = COLORREF(0x009a9ba5);
+            const LINES: &[(&str, COLORREF)] = &[
+                ("PS C:\\demo> cargo build", GREEN_TERM),
+                ("   Compiling demo v0.1.0 (C:\\demo)", MUTED_TERM),
+                ("error[E0599]: no method named `guardar`", ERROR_TERM),
+                (" --> src\\captura.rs:42:14", FG_TERM),
+                ("42 |     captura.guardar(ruta);", FG_TERM),
+                ("  |            ^^^^^^^ method not found", ERROR_TERM),
+                ("error: could not compile `demo` due to", ERROR_TERM),
+                ("1 previous error", ERROR_TERM),
+            ];
+            for (i, (line, color)) in LINES.iter().enumerate() {
+                let _ = SetTextColor(dc, *color);
+                let mut r = RECT {
+                    left: 100,
+                    top: 122 + i as i32 * 34,
+                    right: 900,
+                    bottom: 122 + i as i32 * 34 + 34,
+                };
+                let mut t = wide(line);
+                t.pop();
+                let _ = DrawTextW(dc, &mut t, &mut r, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
+            }
+            SelectObject(dc, old_font);
+            let _ = DeleteObject(font);
+            let px = std::slice::from_raw_parts(bits_ptr as *const u8, (w * h * 4) as usize).to_vec();
+            SelectObject(dc, old_bmp);
+            let _ = DeleteObject(bmp);
+            let _ = DeleteDC(dc);
+            Image { w: w as u32, h: h as u32, px }
+        }
+    }
+
+    /// Pinta un estado del selector con el código real (`paint_bands`) y
+    /// guarda el fotograma. `cursor` dibuja una cruz en el punto dado.
+    fn render_demo_stage(bright_px: &[u8], sel: Option<RECT>, cursor: Option<POINT>, hint: &str, path: &std::path::Path) {
+        unsafe {
+            let (w, h) = (1000i32, 563i32);
+            let mut bright = Dib::new(w, h).expect("Dib brillante");
+            bright.bytes().copy_from_slice(bright_px);
+            let mut back = Dib::new(w, BAND_H).expect("Dib trasero");
+            let mut out = Dib::new(w, h).expect("Dib de salida");
+            let font = make_font(15, system_dpi(), true);
+            paint_bands(out.dc, RECT { left: 0, top: 0, right: w, bottom: h }, &mut bright, &mut back, font, POINT { x: 0, y: 0 }, sel, hint);
+            let _ = DeleteObject(font);
+            if let Some(p) = cursor {
+                let pen = CreatePen(PS_SOLID, 2, COLORREF(0xffffff));
+                let old_pen = SelectObject(out.dc, pen);
+                let _ = MoveToEx(out.dc, p.x - 14, p.y, None);
+                let _ = LineTo(out.dc, p.x + 14, p.y);
+                let _ = MoveToEx(out.dc, p.x, p.y - 14, None);
+                let _ = LineTo(out.dc, p.x, p.y + 14);
+                SelectObject(out.dc, old_pen);
+                let _ = DeleteObject(pen);
+            }
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            std::fs::write(path, Image { w: w as u32, h: h as u32, px: out.bytes().to_vec() }.to_png()).expect("fotograma del demo");
+        }
+    }
+
+    /// Fotogramas de escritorio para `demo.gif`: escritorio, oscurecido y
+    /// arrastre creciente del rectángulo. Sin ventanas visibles.
+    #[ignore = "genera los fotogramas de escritorio de demo.gif en target/ui/demo"]
+    #[test]
+    fn demo_desktop_frames() {
+        // Idioma de la demostración: `LC_DEMO_LANG=es|en` (por defecto es).
+        // La tabla solo alimenta a las capturas; la app usa `HINT_ES`.
+        let (dir, hint) = match std::env::var("LC_DEMO_LANG").as_deref().unwrap_or("es") {
+            "en" => ("target/ui/demo-en", "Drag to select   ·   Esc to cancel"),
+            other => {
+                assert_eq!(other, "es", "LC_DEMO_LANG solo admite es|en");
+                ("target/ui/demo", HINT_ES)
+            }
+        };
+        let dir = std::path::Path::new(dir);
+        let bright = desktop_image(1000, 563);
+        let stages: [(Option<RECT>, Option<POINT>); 5] = [
+            (None, None),
+            (None, Some(POINT { x: 300, y: 150 })),
+            (Some(RECT { left: 300, top: 150, right: 430, bottom: 230 }), Some(POINT { x: 430, y: 230 })),
+            (Some(RECT { left: 300, top: 150, right: 590, bottom: 310 }), Some(POINT { x: 590, y: 310 })),
+            (Some(RECT { left: 300, top: 150, right: 760, bottom: 400 }), Some(POINT { x: 760, y: 400 })),
+        ];
+        for (i, (sel, cursor)) in stages.into_iter().enumerate() {
+            render_demo_stage(&bright.px, sel, cursor, hint, &dir.join(format!("desk-{i}.png")));
+        }
+    }
+
     /// Medición de un repintado completo de 5120x1440. Solo con `-- --ignored`.
     #[test]
     #[ignore = "medición larga de 5120x1440"]
@@ -574,7 +707,7 @@ mod tests {
             let dst = Dib::new(w, h).expect("Dib");
             let font = make_font(15, system_dpi(), true);
             let t = std::time::Instant::now();
-            paint_bands(dst.dc, RECT { left: 0, top: 0, right: w, bottom: h }, &mut bright, &mut back, font, POINT { x: 0, y: 0 }, Some(r(100, 100, 900, 700)));
+            paint_bands(dst.dc, RECT { left: 0, top: 0, right: w, bottom: h }, &mut bright, &mut back, font, POINT { x: 0, y: 0 }, Some(r(100, 100, 900, 700)), HINT_ES);
             println!("5120x1440 paint_bands: {:.1} ms", t.elapsed().as_secs_f64() * 1000.0);
             let _ = DeleteObject(font);
         }
@@ -596,7 +729,7 @@ mod tests {
             let origin = POINT { x: 0, y: 0 };
             let full = RECT { left: 0, top: 0, right: w, bottom: h };
             let mut screen = Dib::new(w, h).expect("Dib");
-            paint_bands(screen.dc, full, &mut bright, &mut back, font, origin, None);
+            paint_bands(screen.dc, full, &mut bright, &mut back, font, origin, None, HINT_ES);
             let seq = [
                 r(80, 40, 260, 150),
                 r(100, 50, 300, 180),
@@ -616,13 +749,13 @@ mod tests {
                         bottom: strip.bottom.min(h),
                     };
                     if !rect_empty(clipped) {
-                        paint_bands(screen.dc, clipped, &mut bright, &mut back, font, origin, Some(next));
+                        paint_bands(screen.dc, clipped, &mut bright, &mut back, font, origin, Some(next), HINT_ES);
                     }
                 }
                 prev = next;
             }
             let mut expected = Dib::new(w, h).expect("Dib");
-            paint_bands(expected.dc, full, &mut bright, &mut back_expected, font, origin, Some(seq[seq.len() - 1]));
+            paint_bands(expected.dc, full, &mut bright, &mut back_expected, font, origin, Some(seq[seq.len() - 1]), HINT_ES);
             let (a, b) = (screen.bytes().to_vec(), expected.bytes().to_vec());
             for p in 0..(w * h) as usize {
                 if a[p * 4..p * 4 + 3] != b[p * 4..p * 4 + 3] {

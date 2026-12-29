@@ -3,6 +3,7 @@ name = "localcompanion"
 version = "0.1.0"
 edition = "2021"
 description = "Companion de bandeja para Windows: selecciona una zona de la pantalla y pregunta a tu modelo local"
+license = "MIT"
 
 [dependencies]
 base64 = "0.22"

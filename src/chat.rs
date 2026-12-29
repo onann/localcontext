@@ -2433,6 +2433,43 @@ mod tests {
         let _ = std::fs::remove_dir_all(&data_dir);
     }
 
+    /// Idioma de las demostraciones: `LC_DEMO_LANG=es|en` (por defecto es).
+    /// Solo cambia el texto ficticio de usuario y asistente; los botones y
+    /// etiquetas del chat salen de `open()`, con la interfaz de la app.
+    fn demo_lang() -> &'static str {
+        match std::env::var("LC_DEMO_LANG").as_deref().unwrap_or("es") {
+            "en" => "en",
+            other => {
+                assert_eq!(other, "es", "LC_DEMO_LANG solo admite es|en");
+                "es"
+            }
+        }
+    }
+
+    /// Diálogo ficticio de la portada y del demo: primera pregunta,
+    /// respuesta parcial, respuesta completa, seguimiento y respuesta
+    /// con el bloque `impl` comprobado con `rustc`. El código del bloque
+    /// no cambia de idioma: `guardar` es un nombre de método.
+    fn demo_dialogue(lang: &str) -> (String, String, String, String, String) {
+        let code = "```rust\nimpl Captura {\n    fn guardar(&self, ruta: &std::path::Path) -> std::io::Result<()> {\n        std::fs::write(ruta, self.to_png())\n    }\n}\n```";
+        match lang {
+            "en" => (
+                "What error is this?".into(),
+                "**E0599**: the `guardar` method is missing on the type.".into(),
+                "**E0599**: the `guardar` method is missing on the type. Add the method to the type or fix the name you are calling.".into(),
+                "How do I fix it?".into(),
+                format!("Add this method to the type:\n\n{code}"),
+            ),
+            _ => (
+                "¿Qué error es este?".into(),
+                "**E0599**: falta el método `guardar` en el tipo.".into(),
+                "**E0599**: falta el método `guardar` en el tipo. Añade el método al tipo o corrige el nombre que llamas.".into(),
+                "¿Cómo lo arreglo?".into(),
+                format!("Añade este método al tipo:\n\n{code}"),
+            ),
+        }
+    }
+
     /// Portada del README: conversación ficticia sobre una terminal con
     /// error E0599, a 144 ppp y sin mostrar la ventana en pantalla.
     #[ignore = "genera la portada del README en target/ui/readme-chat.png"]
@@ -2460,21 +2497,14 @@ mod tests {
         )
         .expect("config.json temporal de la portada");
 
+        let (q1, _parcial, a1, q2, a2) = demo_dialogue(demo_lang());
         set_test_dpi(Some(144));
         let mut conv = Conversation::new();
         conv.messages = vec![
-            msg("user", "¿Qué error es este?", Vec::new()),
-            msg(
-                "assistant",
-                "**E0599**: el método `guardar` no existe en ese tipo. Define `guardar` en la captura o usa el nombre correcto, por ejemplo `to_png()` para obtener el PNG. Detalle en [error E0599](https://doc.rust-lang.org/error_codes/E0599.html).",
-                Vec::new(),
-            ),
-            msg("user", "¿Y cómo lo compruebo sin tocar el proyecto?", Vec::new()),
-            msg(
-                "assistant",
-                "Copia la llamada a un ejemplo aparte, compila con `cargo build` y si el error desaparece, el problema estaba en el tipo, no en la ruta.",
-                Vec::new(),
-            ),
+            msg("user", &q1, Vec::new()),
+            msg("assistant", &a1, Vec::new()),
+            msg("user", &q2, Vec::new()),
+            msg("assistant", &a2, Vec::new()),
         ];
         open(HWND::default(), conv, Arc::new(Shot::new(terminal_image(960, 320))), None);
         let (hwnd, view) = with(|c| (c.hwnd, c.view)).expect("ventana de chat de la portada");
@@ -2483,9 +2513,174 @@ mod tests {
         }
         zoom_view_144(view);
         drain_queue();
-        capture_png(hwnd, std::path::Path::new("target/ui/readme-chat.png"));
+        let out = if demo_lang() == "en" {
+            std::path::Path::new("target/ui/readme-chat-en.png")
+        } else {
+            std::path::Path::new("target/ui/readme-chat.png")
+        };
+        capture_png(hwnd, out);
         close_chat();
         set_test_dpi(None);
         let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    /// Estados del chat para `demo.gif`: respuesta parcial, completa,
+    /// pregunta de seguimiento y respuesta con bloque `impl` (comprobado
+    /// con `rustc`). Sin ventanas visibles ni red.
+    #[ignore = "genera los estados del chat de demo.gif en target/ui/demo"]
+    #[test]
+    fn demo_chat_frames() {
+        // La clase solo se registra en `main()`: aquí, una vez, como allí.
+        unsafe {
+            let _ = RegisterClassW(&WNDCLASSW {
+                lpfnWndProc: Some(wndproc),
+                hInstance: instance(),
+                hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+                lpszClassName: CLASS,
+                ..Default::default()
+            });
+        }
+        let data_dir = std::env::temp_dir().join(format!("localcompanion-demo-chat-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&data_dir);
+        std::env::set_var("LOCALCOMPANION_DATA", &data_dir);
+        std::fs::write(
+            data_dir.join("config.json"),
+            r#"{"model":"modelo-ficticio","use_vision":false,"browser_search_url":"https://www.google.com/search?q={q}"}"#,
+        )
+        .expect("config.json temporal del demo");
+
+        let (q1_t, a1_parcial_t, a1_t, q2_t, a2_t) = demo_dialogue(demo_lang());
+        let q1 = msg("user", &q1_t, Vec::new());
+        let a1_parcial = msg("assistant", &a1_parcial_t, Vec::new());
+        let a1 = msg("assistant", &a1_t, Vec::new());
+        let q2 = msg("user", &q2_t, Vec::new());
+        let a2 = msg("assistant", &a2_t, Vec::new());
+        let states: [Vec<Message>; 4] = [
+            vec![q1.clone(), a1_parcial],
+            vec![q1.clone(), a1.clone()],
+            vec![q1.clone(), a1.clone(), q2.clone()],
+            vec![q1, a1, q2, a2],
+        ];
+        set_test_dpi(Some(144));
+        let dir = if demo_lang() == "en" {
+            std::path::Path::new("target/ui/demo-en")
+        } else {
+            std::path::Path::new("target/ui/demo")
+        };
+        for (i, messages) in states.into_iter().enumerate() {
+            let mut conv = Conversation::new();
+            conv.messages = messages;
+            open(HWND::default(), conv, Arc::new(Shot::new(terminal_image(960, 320))), None);
+            let (hwnd, view) = with(|c| (c.hwnd, c.view)).expect("ventana de chat del demo");
+            unsafe {
+                let _ = SetWindowPos(hwnd, None, -2000, -2000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+            zoom_view_144(view);
+            drain_queue();
+            capture_png(hwnd, &dir.join(format!("chat-{i}.png")));
+            close_chat();
+        }
+        set_test_dpi(None);
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    /// Social preview 1280x640 para los ajustes de GitHub (no va en el
+    /// README). Reutiliza `target/ui/readme-chat.png`, que debe existir:
+    /// primero `readme_chat_screenshot`. Márgenes de 40 px y texto medido
+    /// para que no se salga del área izquierda.
+    #[ignore = "genera docs/img/social-preview.png desde target/ui/readme-chat.png"]
+    #[test]
+    fn social_preview() {
+        // Idioma de la portada de origen y de los textos de la cabecera:
+        // `LC_DEMO_LANG=es|en` (por defecto es).
+        let lang = demo_lang();
+        let (hook1, hook2, footer) = match lang {
+            "en" => ("Point at anything on your screen.", "Your local AI tells you what it is.", "Windows  ·  Rust  ·  no webview"),
+            _ => ("Señala cualquier cosa de tu pantalla.", "Tu IA local te dice qué es.", "Windows  ·  Rust  ·  sin webview"),
+        };
+        let src = if lang == "en" { "target/ui/readme-chat-en.png" } else { "target/ui/readme-chat.png" };
+        // `capture_png` escribe RGBA y `Image::from_png` solo lee RGB:
+        // se decodifica aquí y se pasa a BGRA.
+        let chat = {
+            let bytes = std::fs::read(src).expect("readme-chat.png previo");
+            let mut reader = png::Decoder::new(&bytes[..]).read_info().expect("cabecera de la portada");
+            let mut buf = vec![0u8; reader.output_buffer_size()];
+            let info = reader.next_frame(&mut buf).expect("datos de la portada");
+            assert_eq!(info.color_type, png::ColorType::Rgba);
+            let (w, h) = (info.width, info.height);
+            let mut px = Vec::with_capacity((w * h * 4) as usize);
+            for p in buf[..(w * h * 4) as usize].as_chunks::<4>().0 {
+                px.extend_from_slice(&[p[2], p[1], p[0], p[3]]);
+            }
+            Image { w, h, px }
+        };
+        let (w, h) = (1280i32, 640i32);
+        unsafe {
+            let info = crate::util::bitmap_info(w, h);
+            let mut bits_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+            let bmp = CreateDIBSection(HDC::default(), &info, DIB_RGB_COLORS, &mut bits_ptr, HANDLE::default(), 0)
+                .expect("sección DIB de la social preview");
+            let dc = CreateCompatibleDC(HDC::default());
+            let old_bmp = SelectObject(dc, bmp);
+            // Fondo #0d1117 y texto claro #e6edf3 (contraste > 14:1).
+            let bg = CreateSolidBrush(COLORREF(0x17110d));
+            let _ = FillRect(dc, &RECT { left: 0, top: 0, right: w, bottom: h }, bg);
+            let _ = DeleteObject(bg);
+            let _ = SetBkMode(dc, TRANSPARENT);
+            // Icono: cuadrado azul #2563eb con «L», como `assets/icon.svg`.
+            let mut icon_r = RECT { left: 40, top: 40, right: 112, bottom: 112 };
+            let ib = CreateSolidBrush(COLORREF(0xeb6325));
+            let ip = CreatePen(PS_SOLID, 1, COLORREF(0xeb6325));
+            let ob = SelectObject(dc, ib);
+            let op = SelectObject(dc, ip);
+            let _ = RoundRect(dc, icon_r.left, icon_r.top, icon_r.right, icon_r.bottom, 28, 28);
+            SelectObject(dc, ob);
+            SelectObject(dc, op);
+            let _ = DeleteObject(ib);
+            let _ = DeleteObject(ip);
+            let icon_font = CreateFontW(-44, 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0, w!("Segoe UI"));
+            let old_font = SelectObject(dc, icon_font);
+            let _ = SetTextColor(dc, COLORREF(0xffffff));
+            let mut t = wide("L");
+            t.pop();
+            let _ = DrawTextW(dc, &mut t, &mut icon_r, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            SelectObject(dc, old_font);
+            let _ = DeleteObject(icon_font);
+            // Textos: se miden y se exige que quepan en 800 px desde x=40.
+            let draw_text = |text: &str, px: i32, semibold: bool, y: i32, color: COLORREF| {
+                let font = CreateFontW(-px, 0, 0, 0, if semibold { 600 } else { 400 }, 0, 0, 0, 1, 0, 0, 5, 0, w!("Segoe UI"));
+                let old = SelectObject(dc, font);
+                let _ = SetTextColor(dc, color);
+                let mut sz = SIZE::default();
+                let mut t = wide(text);
+                let _ = GetTextExtentPoint32W(dc, &t[..t.len() - 1], &mut sz);
+                assert!(sz.cx <= 800, "{text:?} mide {} px: no cabe en el área izquierda", sz.cx);
+                let mut r = RECT { left: 40, top: y, right: 840, bottom: y + px + 16 };
+                t.pop();
+                let _ = DrawTextW(dc, &mut t, &mut r, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
+                SelectObject(dc, old);
+                let _ = DeleteObject(font);
+            };
+            draw_text("LocalCompanion", 56, true, 150, COLORREF(0xf3ede6));
+            draw_text(hook1, 30, false, 235, COLORREF(0xf3ede6));
+            draw_text(hook2, 30, false, 280, COLORREF(0xf3ede6));
+            draw_text(footer, 22, false, 345, COLORREF(0xb2a49a));
+            // Chat a la derecha: alto 507, margen derecho de 40 px.
+            let chat_img = chat.resized(364, 507);
+            let _ = SetDIBitsToDevice(dc, 876, 66, 364, 507, 0, 0, 0, 507, chat_img.px.as_ptr() as _, &crate::util::bitmap_info(364, 507), DIB_RGB_COLORS);
+            let px = std::slice::from_raw_parts(bits_ptr as *const u8, (w * h * 4) as usize).to_vec();
+            SelectObject(dc, old_bmp);
+            let _ = DeleteObject(bmp);
+            let _ = DeleteDC(dc);
+            let out = if lang == "en" {
+                std::path::Path::new("target/ui/social-preview-en.png")
+            } else {
+                std::path::Path::new("docs/img/social-preview.png")
+            };
+            if let Some(parent) = out.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            std::fs::write(out, Image { w: w as u32, h: h as u32, px }.to_png()).expect("social-preview.png");
+        }
     }
 }

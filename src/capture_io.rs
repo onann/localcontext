@@ -400,6 +400,43 @@ mod tests {
     }
 
     #[test]
+    fn original_durante_el_guardado_asincrono_siempre_es_el_original() {
+        // `resolve_original_in` es lo que usan Guardar y Copiar, con un
+        // directorio explícito: sin depender de LOCALCOMPANION_DATA,
+        // que otros tests fijan en paralelo.
+        let d = std::env::temp_dir().join(format!("lc-orig-async-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let id = format!("async-{}", std::process::id());
+        let mut px = Vec::new();
+        for y in 0..2000u32 {
+            for x in 0..2000u32 {
+                px.extend([((x + y) % 256) as u8, (x % 256) as u8, (y % 256) as u8, 255]);
+            }
+        }
+        let shot = Shot::new(Image { w: 2000, h: 2000, px });
+        assert!(!shot.preserve_full_async(&d.join(format!("{id}-full.png"))), "guardado en curso");
+        // En cualquier momento del intervalo (imagen viva o `-full.png`
+        // ya escrito) Guardar/Copiar ven el original, nunca el reducido.
+        for _ in 0..5 {
+            match resolve_original_in(&shot, &id, &d).unwrap() {
+                Original::Live(img) => assert_eq!((img.w, img.h), (2000, 2000)),
+                Original::Stored(p) => {
+                    assert_eq!(p.file_name().unwrap().to_string_lossy(), format!("{id}-full.png"));
+                    assert_eq!((Image::from_png(&fs::read(&p).unwrap()).unwrap().w, Image::from_png(&fs::read(&p).unwrap()).unwrap().h), (2000, 2000));
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        shot.wait_preserve();
+        match resolve_original_in(&shot, &id, &d).unwrap() {
+            Original::Stored(p) => assert_eq!(p.file_name().unwrap().to_string_lossy(), format!("{id}-full.png")),
+            Original::Live(_) => panic!("tras el guardado, el original debe ser el `-full.png`"),
+        }
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn resolve_prefiere_viva_luego_full_luego_reducido() {
         let d = std::env::temp_dir().join(format!("lc-resolve-{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);

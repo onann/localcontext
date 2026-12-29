@@ -559,10 +559,10 @@ fn write_turn_trace(
     });
 }
 
-/// Une el guardado asíncrono de `preserve_full_async` y libera el BGRA
-/// al salir de `answer_mode_search`, por cualquier retorno. Sin él, un
-/// `return` en mitad de la petición dejaría el guardado sin unir y el
-/// BGRA sin soltar (o soltado a medias).
+/// Une el guardado asíncrono de `preserve_full_async` al salir de
+/// `answer_mode_search`, por cualquier retorno. No libera el BGRA: eso
+/// lo hace el propio hilo de guardado al escribir el `-full.png`, o
+/// `release_img` de inmediato para las capturas que no lo necesitan.
 struct PreserveGuard<'a> {
     shot: &'a Shot,
 }
@@ -570,7 +570,6 @@ struct PreserveGuard<'a> {
 impl Drop for PreserveGuard<'_> {
     fn drop(&mut self) {
         self.shot.wait_preserve();
-        self.shot.release_img();
     }
 }
 
@@ -649,11 +648,14 @@ pub(crate) fn answer_mode_search<'a>(
         // El PNG ya existe y el OCR, si hizo falta, se hizo a tamaño
         // completo. Si la captura supera `MAX_SEND`, se conserva el
         // original en `-full.png` en un hilo propio, en paralelo a la
-        // petición: la primera respuesta no espera a codificarlo. El
-        // guard une ese hilo y libera el BGRA al salir por cualquier
-        // retorno (éxito, error o cancelación), sin perder el original
-        // si la app se cierra con normalidad.
-        let _ = shot.preserve_full_async(&crate::history::full_path(&conv.id));
+        // petición: la primera respuesta no espera a codificarlo, y el
+        // propio hilo suelta el BGRA en cuanto el archivo está escrito.
+        // Si no lo necesita (o ya está guardado), el BGRA se suelta
+        // aquí, antes de la petición, como antes. El guard solo une el
+        // hilo al salir por cualquier retorno.
+        if shot.preserve_full_async(&crate::history::full_path(&conv.id)) {
+            shot.release_img();
+        }
         let _preserve_guard = PreserveGuard { shot };
         if cancel.load(Ordering::Relaxed) {
             write_turn_trace(cfg, trace_started, mode, &[], "", &[], "cancelled");
@@ -1047,6 +1049,109 @@ mod tests {
         let _ = chat;
         answer_mode(&cfg, conv, &shot, &cancel, &emit, forced);
         events.into_inner().unwrap()
+    }
+
+    /// Servidor que marca la petición recibida y tarda 1,5 s en responder:
+    /// permite comprobar que el BGRA se suelta antes de la respuesta.
+    fn slow_server() -> (String, std::sync::Arc<AtomicBool>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let received = std::sync::Arc::new(AtomicBool::new(false));
+        let flag = received.clone();
+        std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else { return };
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+            let mut raw = Vec::new();
+            let mut byte = [0u8; 1];
+            let mut content_len = 0usize;
+            loop {
+                if stream.read(&mut byte).unwrap_or(0) == 0 {
+                    break;
+                }
+                raw.push(byte[0]);
+                if raw.ends_with(b"\r\n\r\n") {
+                    for line in String::from_utf8_lossy(&raw).lines() {
+                        if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                    break;
+                }
+            }
+            let mut body = vec![0u8; content_len];
+            if content_len > 0 {
+                let _ = stream.read_exact(&mut body);
+            }
+            flag.store(true, Ordering::Relaxed);
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+            let body = sse(vec![content_delta("hola")]);
+            let _ = stream.write_all(
+                format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes(),
+            );
+        });
+        (base, received)
+    }
+
+    #[test]
+    fn bgra_se_suelta_antes_de_que_responda_el_servidor() {
+        for (w, h) in [(100u32, 100u32), (1600, 1000)] {
+            let (base, received) = slow_server();
+            let data = std::env::temp_dir().join(format!("lc-llm-slow-{w}-{h}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&data);
+            let _ = std::fs::create_dir_all(&data);
+            std::env::set_var("LOCALCOMPANION_DATA", &data);
+            let shot = std::sync::Arc::new(crate::image::Shot::new(crate::image::Image {
+                w,
+                h,
+                px: vec![7; (w * h * 4) as usize],
+            }));
+            let mut cfg = test_cfg(&format!("{base}/v1"));
+            cfg.web_search = false;
+            let conv = Conversation {
+                id: format!("slow-{w}-{h}"),
+                updated: 0,
+                ocr: Some("captura".into()),
+                messages: vec![crate::history::Message {
+                    role: "user".into(),
+                    text: "Identifica lo que aparece".into(),
+                    auto: false,
+                    ..Default::default()
+                }],
+            };
+            let cancel = AtomicBool::new(false);
+            let events: Mutex<Vec<String>> = Default::default();
+            let emit = |e: Event| {
+                let s = match e {
+                    Event::Status(s) => format!("status:{s}"),
+                    Event::Delta(t) => format!("delta:{t}"),
+                    Event::Sources(s) => format!("sources:{}", s.iter().map(|x| x.number.to_string()).collect::<Vec<_>>().join(",")),
+                    Event::Done => "done".into(),
+                    Event::Error(e) => format!("error:{e}"),
+                    Event::Ocr(t) => format!("ocr:{t}"),
+                };
+                events.lock().unwrap().push(s);
+            };
+            std::thread::scope(|scope| {
+                let handle = scope.spawn(|| answer_mode(&cfg, conv, &shot, &cancel, &emit, Some(harness::Mode::Fast)));
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while !received.load(Ordering::Relaxed) && std::time::Instant::now() < deadline {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                assert!(received.load(Ordering::Relaxed), "el servidor no recibió la petición");
+                // La respuesta tarda 1,5 s: el BGRA debe soltarse
+                // antes, ya sea de inmediato (pequeña) o al terminar
+                // el guardado (grande), no al terminar la respuesta.
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                while shot.with_img(|_| ()).is_some() && std::time::Instant::now() < deadline {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                assert!(shot.with_img(|_| ()).is_none(), "captura {w}x{h}: el BGRA se retiene durante la respuesta");
+                handle.join().unwrap();
+            });
+            assert!(events.lock().unwrap().iter().any(|e| e == "done"), "{:?}", events.lock().unwrap());
+            let _ = std::fs::remove_dir_all(&data);
+        }
     }
 
     #[test]

@@ -72,7 +72,7 @@ SM_CXSCREEN=0;SM_CYSCREEN=1;SM_CXVIRTUALSCREEN=78;SM_CYVIRTUALSCREEN=79;SM_XVIRT
 ID_CHECK=21;ID_SEND=10;ID_TRANSLATE=14;ID_SAVE=20;ID_SAVE_AS=21;ID_COPY_CAPTURE=22
 GW_OWNER=4;GW_CHILD=5;IDOK=1;IDCANCEL=2;GWL_STYLE=-16;GWLP_ID=-12
 WS_POPUP=0x80000000;WS_VISIBLE=0x10000000;WS_CHILD=0x40000000;WS_EX_TOOLWINDOW=0x00000080;WS_VSCROLL=0x200000
-BS_AUTOCHECKBOX=0x9
+BS_AUTOCHECKBOX=3;BS_TYPEMASK=0xF
 def desktop_name(desktop):
     # Nombre de un escritorio abierto (UOI_NAME = 2, no 4). No cierra el
     # handle: lo hace quien lo abrió. Devuelve None si no se puede leer.
@@ -323,7 +323,11 @@ def dialog_buttons(dlg):return [h for h in descendants(dlg) if class_of(h)=='But
 def dialog_checkboxes(dlg):
     out=[]
     for h in dialog_buttons(dlg):
-        if (u.GetWindowLongW(h,GWL_STYLE)&BS_AUTOCHECKBOX)==BS_AUTOCHECKBOX or 'por defecto' in txt(h).lower():
+        # BS_TYPEMASK (0xF): 2=BS_CHECKBOX, 3=BS_AUTOCHECKBOX. No vale
+        # comparar con BS_AUTOCHECKBOX directamente: 9 es
+        # BS_AUTORADIOBUTTON y 0xB es owner-draw. Entre las casillas,
+        # solo la de «por defecto»: no se marca ninguna otra.
+        if (u.GetWindowLongW(h,GWL_STYLE)&BS_TYPEMASK) in (2,3) and 'por defecto' in txt(h).lower():
             out.append(h)
     return out
 def diagnose_dialog(dlg):
@@ -478,6 +482,12 @@ def selftest_dialog_search():
     cont=mk(dlg,'Static','',WS_CHILD)
     name_cb=mk(cont,'ComboBox','',WS_CHILD|WS_VISIBLE|WS_VSCROLL|2);name_edit=children(name_cb,'Edit')[0]
     inner=mk(cont,'Static','',WS_CHILD);box=mk(inner,'Button','Usar como carpeta por defecto',WS_CHILD|WS_VISIBLE|BS_AUTOCHECKBOX)
+    # Señuelos: autoradio (9) y owner-draw (0xB) con texto de «por
+    # defecto», casilla sin ese texto y botón normal con ese texto.
+    mk(cont,'Button','por defecto señuelo radio',WS_CHILD|WS_VISIBLE|9)
+    mk(cont,'Button','por defecto señuelo owner-draw',WS_CHILD|WS_VISIBLE|0xB)
+    mk(cont,'Button','Otra opción',WS_CHILD|WS_VISIBLE|2)
+    mk(cont,'Button','por defecto señuelo push',WS_CHILD|WS_VISIBLE|0)
     ok_b=mk(cont,'Button','Guardar',WS_CHILD|WS_VISIBLE,IDOK);cancel_b=mk(cont,'Button','Cancelar',WS_CHILD|WS_VISIBLE,IDCANCEL)
     try:
         assert find_file_dialog(owner,os.getpid())==dlg, 'no se encuentra el diálogo propio'
@@ -496,6 +506,7 @@ if '--selftest-dialogo' in sys.argv[1:]:
         if _p is not None:_p.kill()
     sys.exit(0)
 try:
+    check('Esc cancela',capture(True) and not vis())
     print('captura->overlay ms',capture(drag=True))
     check('respuesta con visión',wait(lambda:'para más datos' in view() and idle()),view());check('envía imagen',isinstance(reqs[-1]['messages'][1]['content'],list))
     check('markdown aplicado','**' not in view() and '##' not in view(),view());check('sin clave no hay cabecera',reqs[-1]['_auth'] is None)
@@ -533,7 +544,9 @@ try:
                 boxes=dialog_checkboxes(dlg)
                 if not boxes:return False,'casilla no expuesta como Button hijo: '+diagnose_dialog(dlg)
                 u.PostMessageW(boxes[0],BM_CLICK,0,0)
-                if u.SendMessageW(boxes[0],BM_GETCHECK,0,0)!=1:
+                # El BM_CLICK publicado se atiende después: leer enseguida
+                # con SendMessage vería aún «no marcada». Se espera.
+                if not wait(lambda:u.SendMessageW(boxes[0],BM_GETCHECK,0,0)==1,t=3):
                     return False,'la casilla no quedó marcada: '+diagnose_dialog(dlg)
             if not press_dialog_id(dlg,IDOK):return False,'sin botón IDOK: '+diagnose_dialog(dlg)
             return bool(wait(lambda:os.path.isfile(target),t=8)),'sin fichero tras IDOK'

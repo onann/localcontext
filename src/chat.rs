@@ -2250,6 +2250,74 @@ mod tests {
         drain_queue();
     }
 
+    /// Terminal ficticia dibujada con GDI: un error E0599 de Rust. Sin
+    /// rutas de usuario ni datos reales; solo alimenta la miniatura de la
+    /// captura de portada (`readme-chat.png`).
+    fn terminal_image(w: u32, h: u32) -> Image {
+        unsafe {
+            let info = crate::util::bitmap_info(w as i32, h as i32);
+            let mut bits_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+            let bmp = CreateDIBSection(HDC::default(), &info, DIB_RGB_COLORS, &mut bits_ptr, HANDLE::default(), 0)
+                .expect("sección DIB de la terminal");
+            let dc = CreateCompatibleDC(HDC::default());
+            let old_bmp = SelectObject(dc, bmp);
+            let brush = CreateSolidBrush(COLORREF(0x1a1a1a));
+            let _ = FillRect(dc, &RECT { left: 0, top: 0, right: w as i32, bottom: h as i32 }, brush);
+            let _ = DeleteObject(brush);
+            let font = CreateFontW(-26, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, w!("Consolas"));
+            let old_font = SelectObject(dc, font);
+            let _ = SetBkMode(dc, TRANSPARENT);
+            // COLORREF es 0x00BBGGRR.
+            const FG_TERM: COLORREF = COLORREF(0x00ece8e8);
+            const ERROR_TERM: COLORREF = COLORREF(0x00808aff);
+            const GREEN_TERM: COLORREF = COLORREF(0x006ec86e);
+            const MUTED_TERM: COLORREF = COLORREF(0x009a9ba5);
+            const LINES: &[(&str, COLORREF)] = &[
+                ("PS C:\\demo> cargo build", GREEN_TERM),
+                ("   Compiling demo v0.1.0 (C:\\demo)", MUTED_TERM),
+                ("error[E0599]: no method named `guardar`", ERROR_TERM),
+                (" --> src\\captura.rs:42:14", FG_TERM),
+                ("42 |     captura.guardar(ruta);", FG_TERM),
+                ("  |            ^^^^^^^ method not found", ERROR_TERM),
+                ("error: could not compile `demo` due to", ERROR_TERM),
+                ("1 previous error", ERROR_TERM),
+                ("PS C:\\demo>", GREEN_TERM),
+            ];
+            for (i, (line, color)) in LINES.iter().enumerate() {
+                let _ = SetTextColor(dc, *color);
+                let mut r = RECT {
+                    left: 28,
+                    top: 20 + i as i32 * 32,
+                    right: w as i32 - 28,
+                    bottom: 20 + i as i32 * 32 + 32,
+                };
+                let mut t = wide(line);
+                t.pop();
+                let _ = DrawTextW(dc, &mut t, &mut r, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
+            }
+            let _ = SelectObject(dc, old_font);
+            let _ = DeleteObject(font);
+            let px = std::slice::from_raw_parts(bits_ptr as *const u8, (w * h * 4) as usize).to_vec();
+            let _ = SelectObject(dc, old_bmp);
+            let _ = DeleteObject(bmp);
+            let _ = DeleteDC(dc);
+            Image { w, h, px }
+        }
+    }
+
+    /// El RTF de `markdown.rs` fija `\\fs20` en puntos físicos: a 144 ppp
+    /// el texto del RichEdit sale sin escalar frente al resto. Solo en la
+    /// captura de portada se activa el zoom (3/2) con el estilo extendido
+    /// `ES_EX_ZOOMABLE` (`0x0010`, no expuesto por `windows` 0.58).
+    fn zoom_view_144(view: HWND) {
+        unsafe {
+            const ES_EX_ZOOMABLE: usize = 0x0010;
+            send(view, EM_SETEXTENDEDSTYLE, ES_EX_ZOOMABLE, ES_EX_ZOOMABLE as isize);
+            send(view, EM_SETZOOM, 3, 2);
+            let _ = InvalidateRect(view, None, true);
+        }
+    }
+
     /// Captura sintética reconocible: cuatro esquinas de colores
     /// distintos (rojo, verde, azul, amarillo en BGRA).
     fn synthetic_image(w: u32, h: u32) -> Image {
@@ -2360,6 +2428,62 @@ mod tests {
         }
         drain_queue();
         capture_png(hwnd, &dir.join("chat-minimo-96dpi.png"));
+        close_chat();
+        set_test_dpi(None);
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    /// Portada del README: conversación ficticia sobre una terminal con
+    /// error E0599, a 144 ppp y sin mostrar la ventana en pantalla.
+    #[ignore = "genera la portada del README en target/ui/readme-chat.png"]
+    #[test]
+    fn readme_chat_screenshot() {
+        // La clase solo se registra en `main()`: aquí, una vez, como allí.
+        unsafe {
+            let _ = RegisterClassW(&WNDCLASSW {
+                lpfnWndProc: Some(wndproc),
+                hInstance: instance(),
+                hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+                lpszClassName: CLASS,
+                ..Default::default()
+            });
+        }
+        // Datos ficticios y temporales: nunca la carpeta real del usuario.
+        // Solo el modelo y sin visión: el estado muestra el modelo y no se
+        // lanza el OCR de fondo de `open()`.
+        let data_dir = std::env::temp_dir().join(format!("localcompanion-readme-chat-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&data_dir);
+        std::env::set_var("LOCALCOMPANION_DATA", &data_dir);
+        std::fs::write(
+            data_dir.join("config.json"),
+            r#"{"model":"modelo-ficticio","use_vision":false,"browser_search_url":"https://www.google.com/search?q={q}"}"#,
+        )
+        .expect("config.json temporal de la portada");
+
+        set_test_dpi(Some(144));
+        let mut conv = Conversation::new();
+        conv.messages = vec![
+            msg("user", "¿Qué error es este?", Vec::new()),
+            msg(
+                "assistant",
+                "**E0599**: el método `guardar` no existe en ese tipo. Define `guardar` en la captura o usa el nombre correcto, por ejemplo `to_png()` para obtener el PNG. Detalle en [error E0599](https://doc.rust-lang.org/error_codes/E0599.html).",
+                Vec::new(),
+            ),
+            msg("user", "¿Y cómo lo compruebo sin tocar el proyecto?", Vec::new()),
+            msg(
+                "assistant",
+                "Copia la llamada a un ejemplo aparte, compila con `cargo build` y si el error desaparece, el problema estaba en el tipo, no en la ruta.",
+                Vec::new(),
+            ),
+        ];
+        open(HWND::default(), conv, Arc::new(Shot::new(terminal_image(960, 320))), None);
+        let (hwnd, view) = with(|c| (c.hwnd, c.view)).expect("ventana de chat de la portada");
+        unsafe {
+            let _ = SetWindowPos(hwnd, None, -2000, -2000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        zoom_view_144(view);
+        drain_queue();
+        capture_png(hwnd, std::path::Path::new("target/ui/readme-chat.png"));
         close_chat();
         set_test_dpi(None);
         let _ = std::fs::remove_dir_all(&data_dir);

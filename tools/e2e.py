@@ -499,8 +499,11 @@ def model_combo(st):
         if u.SendMessageW(c,CB_FINDSTRINGEXACT,0xFFFFFFFF,C.create_unicode_buffer('vis'))>=0:return c
     return None
 def set_model(st,name):
-    # Busca la entrada por su texto, nunca por un índice fijo.
-    model=model_combo(st)
+    # Busca la entrada por su texto, nunca por un índice fijo. El
+    # combo puede no tener «vis» hasta que la lista llega por la
+    # red (WM_APP_MODELS), así que se espera por condición; si se
+    # agota, se marca FALLO sin tocar el control.
+    model=wait(lambda:model_combo(st))
     if not model:check(f'ajustes: modelo {name} encontrado en la lista',False,'combo de modelo no localizado');return
     idx=u.SendMessageW(model,CB_FINDSTRINGEXACT,0xFFFFFFFF,C.create_unicode_buffer(name))
     if idx<0:
@@ -895,10 +898,11 @@ try:
         check('idioma en: botones del chat en inglés sin reiniciar',wait(lambda:vis() and {'Send','Save','Save as…','Copy','New screenshot'}<=set(txt(b) for b in children(chat(),'Button'))),str([txt(b) for b in children(chat(),'Button')] if vis() else None))
     p=C.POINTER(C.c_char);u.PostMessageW(main,WM_DESTROY,0,0);check('sale limpia',wait(lambda:app.poll()==0))
     conf('');app=subprocess.Popen([exe],env={**os.environ,'LOCALCOMPANION_DATA':data});st=wait(lambda:find_one('LocalCompanionSettings'));check('sin modelo abre Ajustes',st);time.sleep(.8);shot(st,'settings.png')
-    model=model_combo(st)
+    model=wait(lambda:model_combo(st))
     # El servidor simulado devuelve 5 modelos (vis, txt, decl, falso,
-    # unv); se exige el recuento exacto, no solo «al menos 3».
-    check('ajustes: lista de modelos cargada',bool(model) and bool(wait(lambda:model and u.SendMessageW(model,CB_GETCOUNT,0,0)==5)))
+    # unv); se exige el recuento exacto, no solo «al menos 3». Si el
+    # combo no llegó, el check falla con diagnóstico y no se usa.
+    check('ajustes: lista de modelos cargada',bool(model) and bool(wait(lambda:u.SendMessageW(model,CB_GETCOUNT,0,0)==5)),'combo no localizado' if not model else f'count={u.SendMessageW(model,CB_GETCOUNT,0,0)}')
     # Orden del servidor simulado: vis (text+image), txt (sin declarar nada),
     # decl (solo text). vis -> Tiene visión; txt y decl -> Visión sin
     # confirmar (decl se comprobará en la primera captura).
@@ -912,7 +916,10 @@ try:
     set_model(st,'txt');u.PostMessageW(st,WM_COMMAND,ID_CHECK,check_btn)
     check('ajustes: Comprobar txt = no',wait(lambda:card_title(st)=='Sin visión'),card_title(st))
     check('ajustes: Comprobar txt guarda no',read_cfg().get('vision_checked',{}).get(f'{ep}|txt') is False,read_cfg().get('vision_checked'))
-    before=read_cfg();u.SendMessageW(model,WM_SETTEXT,0,C.create_unicode_buffer('locked'));time.sleep(.1);u.PostMessageW(st,WM_COMMAND,ID_CHECK,check_btn)
+    before=read_cfg();model=wait(lambda:model_combo(st))
+    if model:u.SendMessageW(model,WM_SETTEXT,0,C.create_unicode_buffer('locked'))
+    else:check('ajustes: modelo locked tecleado',False,'combo de modelo no localizado')
+    time.sleep(.1);u.PostMessageW(st,WM_COMMAND,ID_CHECK,check_btn)
     # El 401 se avisa en la nota (STATIC) y la tarjeta queda sin confirmar,
     # sin escribir vision_checked para locked.
     check('ajustes: Comprobar locked 401 no cambia estado',wait(lambda:any('API key' in txt(c) for c in children(st,'STATIC')) and card_title(st)=='Visión sin confirmar' and read_cfg().get('vision_checked',{}).get(f'{ep}|locked') is None),f"tarjeta={card_title(st)} cfg={read_cfg().get('vision_checked')}")

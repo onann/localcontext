@@ -1,33 +1,37 @@
 <p align="center">
-  <img src="assets/icon.svg" width="64" height="64" alt="LocalCompanion icon">
+  <img src="assets/icon.svg" width="96" height="96" alt="LocalCompanion icon">
 </p>
 
 <h1 align="center">LocalCompanion</h1>
 
+<h3 align="center">Point at anything on your screen. Your local AI tells you what it is.</h3>
+
 <p align="center">
   <img src="assets/badges/windows-10-plus.svg" alt="Windows 10 or later">
-  <img src="assets/badges/rust-nativo.svg" alt="Native Rust">
-  <img src="assets/badges/sin-webview.svg" alt="No webview">
+  <img src="assets/badges/rust-native.svg" alt="Native Rust">
+  <img src="assets/badges/no-webview.svg" alt="No webview">
   <img src="assets/badges/mit.svg" alt="MIT license">
 </p>
 
 <p align="center">
-  <strong>English</strong> &middot; <a href="README.es.md">Espa&ntilde;ol</a>
-</p>
-
-<p align="center">
-  Point at anything on your screen. Your local AI tells you what it is.
+  <strong>English</strong> · <a href="README.es.md">Español</a>
 </p>
 
 <p align="center">
   Interface in English, Spanish and Galician. Licensed under <a href="LICENSE">MIT</a>.
 </p>
 
+<p align="center">
+  <a href="#quick-start">Quick start</a> · <a href="#use-cases">Use cases</a> · <a href="#privacy">Privacy</a> · <a href="#configuration">Configuration</a>
+</p>
+
 ![Demo: selecting a terminal error and asking about it](docs/img/demo.gif)
 
-*Demo with fictional data and a fictional model. The screens are in Spanish; the interface translations are pending on this branch.*
+*Demo with fictional data and a fictional model.*
 
-- **Local by default**: requests go to the OpenAI-compatible endpoint you configure. "Local" depends on that endpoint being local.
+<!-- TODO: remove this note when the interface translations land on this branch. -->
+
+- **Your captures go only to the server you configure.** If it is on your machine, they never leave it. Web search is optional and off by default; when enabled, it only sends the query.
 - **Lightweight**: about 1.1 MB executable and about 12 MB idle (working set, measured on one machine).
 - **It converses, not just describes**: ask a follow-up in the same chat.
 - **Works without vision**: text models get local Windows OCR instead of the image.
@@ -43,54 +47,76 @@ There is no prebuilt binary yet: build it from source.
    .\target\release\localcompanion.exe
    ```
 
-2. **Start a model server.** Any OpenAI-compatible server works, e.g. `llama-server` with vision:
+2. **Start a model server.** Any OpenAI-compatible server works, for example `llama-server` with vision:
 
    ```powershell
-   llama-server -m modelo.gguf --mmproj mmproj.gguf --port 9931
+   llama-server -m model.gguf --mmproj mmproj.gguf --port 9931
    ```
 
-   Without `--mmproj` the model is text-only and OCR is used. In Settings &rarr; Model, set the address (default `http://127.0.0.1:9931/v1`) and the model name.
+   Without `--mmproj` the model is text-only and OCR is used. In Settings → Model, set the address (default `http://127.0.0.1:9931/v1`) and the model name.
 
 3. **Capture.** Press `Ctrl+Shift+Space`, drag a rectangle and release. The app appears in the system tray.
 
-## What it is for
+## Use cases
 
-- **Explain a compiler error** from a terminal, editor or log.
-- **Translate** selected text on the fly.
-- **Identify an object** in a photo or screenshot (needs a vision model).
-- **Ask about a chart** or diagram: what the axes show, what changed, what stands out.
+The chat below uses fictional captures drawn by code, with short answers. To translate, the **Translate** button translates the text from the capture, read with OCR.
+
+<table>
+  <tr>
+    <th align="center">Compiler error</th>
+    <th align="center">Sign in another language</th>
+    <th align="center">Chart</th>
+  </tr>
+  <tr>
+    <td align="center"><img src="docs/img/caso-error-en.png" width="280" alt="Chat answering about a terminal error: E0599, the guardar method is missing"></td>
+    <td align="center"><img src="docs/img/caso-traduccion-en.png" width="280" alt="Chat translating a sign in French"></td>
+    <td align="center"><img src="docs/img/caso-grafico-en.png" width="280" alt="Chat reading a bar chart: January 42, February 58, March 51"></td>
+  </tr>
+  <tr>
+    <td align="center">It names the missing method and the fix.</td>
+    <td align="center">It translates the sign: open, Monday to Sunday, 9:00 a.m. to 6:00 p.m.</td>
+    <td align="center">It reads the values and says February is the highest, with 58.</td>
+  </tr>
+</table>
 
 ## Screenshots
 
-| Settings: model and vision | Settings: web search |
-| --- | --- |
-| ![Settings: model and vision](docs/img/ajustes-modelo-vision-144dpi.png) | ![Settings: web search](docs/img/ajustes-busqueda-144dpi.png) |
+<table>
+  <tr>
+    <th align="center">Settings: model and vision</th>
+    <th align="center">Settings: web search</th>
+    <th align="center">Tray menu</th>
+  </tr>
+  <tr>
+    <td align="center"><img src="docs/img/ajustes-modelo-vision-144dpi.png" width="320" alt="Settings: model and vision"></td>
+    <td align="center"><img src="docs/img/ajustes-busqueda-144dpi.png" width="320" alt="Settings: web search"></td>
+    <td align="center"><img src="docs/img/menu-resaltado-144dpi.png" width="320" alt="Tray menu with a highlighted entry"></td>
+  </tr>
+</table>
 
-<p align="center">
-  <img src="docs/img/menu-resaltado-144dpi.png" alt="Tray menu with a highlighted entry" width="420">
-</p>
-
-<p align="center"><em>Real screenshots of the interface (in Spanish). The cover conversation uses fictional data.</em></p>
+<p align="center"><em>Real screenshots of the interface. The gallery and the demo conversation use fictional data.</em></p>
 
 ## Privacy
 
 | What | Where it goes | When |
 | --- | --- | --- |
 | Question and capture | The endpoint you configure (image, or OCR text) | When you send |
-| Web search query (max. 300 characters) | The search provider you choose | Only if the model calls `buscar_web` |
-| Image or full OCR text | Never to a search provider | &mdash; |
+| Web search query (max. 300 characters) | The search provider you choose | Only if web search is enabled and the model calls `buscar_web` |
+| Image or full OCR text | Never to a search provider | — |
 | Links from the model | Your default browser | Only when you click |
 | History and captures | Locally, in `%LOCALAPPDATA%\LocalCompanion` (or `LOCALCOMPANION_DATA`) | Deleted after 7 days |
-| API keys | Stored encrypted with DPAPI, decryptable only by your Windows user | &mdash; |
+| API keys | Stored encrypted with DPAPI, decryptable only by your Windows user | — |
 
 Saving and copying always use the original size, not the version reduced for the model. The image sent to the model is reduced to at most 1568 px on its longest side.
 
-## Harness and development
+## Configuration
+
+Full reference: [`docs/CONFIGURACION.md`](docs/CONFIGURACION.md). Harness details: [`docs/ARNES.md`](docs/ARNES.md).
 
 <details>
 <summary>Harness</summary>
 
-The harness decides what the model should not decide: the response mode, how many searches it may make, and how sources are cited. Full details in [`docs/ARNES.md`](docs/ARNES.md).
+The harness decides what the model should not decide: the response mode, how many searches it may make, and how sources are cited.
 
 | Mode | Max. searches | Max. rounds |
 | --- | --- | --- |
@@ -111,8 +137,6 @@ cargo build --release
 
 `Cargo.lock` is versioned. The target is `x86_64-pc-windows-gnu` and `windows` 0.58 ships prebuilt import libs.
 
-Full configuration reference: [`docs/CONFIGURACION.md`](docs/CONFIGURACION.md). Code map: [`AGENTS.md`](AGENTS.md).
-
 The interface test `python tools\e2e.py target\release\localcompanion.exe` opens windows and takes focus: only with explicit permission. The screenshots on this page are generated by `#[ignore]` tests that never show visible windows.
 
 </details>
@@ -126,4 +150,4 @@ The interface test `python tools\e2e.py target\release\localcompanion.exe` opens
 
 ## Contributing
 
-Open an issue or a pull request. Keep changes consistent with the surrounding code and run `cargo test` and `cargo clippy --all-targets` before submitting.
+Open an issue or a pull request. Run `cargo test` and `cargo clippy --all-targets` before submitting, and keep changes consistent with the surrounding code.

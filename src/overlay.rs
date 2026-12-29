@@ -564,6 +564,45 @@ mod tests {
         }
     }
 
+    // Colores de la terminal ficticia (COLORREF 0x00BBGGRR). Su contraste
+    // sobre el fondo #1a1a1a se comprueba en `demo_desktop_frames`.
+    const FG_TERM: COLORREF = COLORREF(0x00ece8e8);
+    const ERROR_TERM: COLORREF = COLORREF(0x00808aff);
+    const GREEN_TERM: COLORREF = COLORREF(0x006ec86e);
+    const MUTED_TERM: COLORREF = COLORREF(0x009a9ba5);
+    /// Rectángulo final de la selección de demo: abarca las cuatro líneas
+    /// del error (y=190..326, x desde 100). `chat::tests` dibuja la
+    /// miniatura como exactamente este recorte.
+    const DEMO_SEL: RECT = RECT { left: 88, top: 178, right: 800, bottom: 338 };
+
+    /// Icono real de la app (PNG dentro de `assets/icon.ico`), redimensionado.
+    fn real_icon(size: u32) -> Image {
+        let ico = std::fs::read("assets/icon.ico").expect("assets/icon.ico");
+        let count = u16::from_le_bytes([ico[4], ico[5]]) as usize;
+        for i in 0..count {
+            let e = 6 + i * 16;
+            let (sz, off) = (u32::from_le_bytes([ico[e + 8], ico[e + 9], ico[e + 10], ico[e + 11]]) as usize,
+                            u32::from_le_bytes([ico[e + 12], ico[e + 13], ico[e + 14], ico[e + 15]]) as usize);
+            if ico[off..].starts_with(&[0x89, b'P', b'N', b'G']) {
+                let mut reader = png::Decoder::new(&ico[off..off + sz]).read_info().expect("cabecera del icono");
+                let mut buf = vec![0u8; reader.output_buffer_size()];
+                let info = reader.next_frame(&mut buf).expect("datos del icono");
+                let mut px = Vec::with_capacity((info.width * info.height * 4) as usize);
+                for p in buf[..(info.width * info.height * 4) as usize].as_chunks::<4>().0 {
+                    px.extend_from_slice(&[p[2], p[1], p[0], p[3]]);
+                }
+                return Image { w: info.width, h: info.height, px }.resized(size, size);
+            }
+        }
+        panic!("sin PNG en assets/icon.ico");
+    }
+
+    fn blit_icon(dc: HDC, img: &Image, x: i32, y: i32) {
+        unsafe {
+            let _ = SetDIBitsToDevice(dc, x, y, img.w, img.h, 0, 0, 0, img.h, img.px.as_ptr() as _, &bitmap_info(img.w as i32, img.h as i32), DIB_RGB_COLORS);
+        }
+    }
+
     /// Escritorio ficticio 1000x563 con una terminal: fondo oscuro y la
     /// terminal con el error E0599. Solo alimenta `demo.gif`.
     fn desktop_image(w: i32, h: i32) -> Image {
@@ -574,19 +613,29 @@ mod tests {
                 .expect("sección DIB del escritorio");
             let dc = CreateCompatibleDC(HDC::default());
             let old_bmp = SelectObject(dc, bmp);
-            let bg = CreateSolidBrush(COLORREF(0x00231a17));
-            let _ = FillRect(dc, &RECT { left: 0, top: 0, right: w, bottom: h }, bg);
-            let _ = DeleteObject(bg);
+            // Degradado vertical sobrio: de #2b3440 arriba a #1c222b abajo.
+            for y in 0..h {
+                let t = y as f32 / (h - 1).max(1) as f32;
+                let (r, g, b) = (43.0 + (28.0 - 43.0) * t, 52.0 + (34.0 - 52.0) * t, 64.0 + (43.0 - 64.0) * t);
+                let brush = CreateSolidBrush(COLORREF(((b as u32) << 16) | ((g as u32) << 8) | (r as u32)));
+                let _ = FillRect(dc, &RECT { left: 0, top: y, right: w, bottom: y + 1 }, brush);
+                let _ = DeleteObject(brush);
+            }
             // Terminal: rectángulo oscuro con borde y barra de título.
             let term = RECT { left: 70, top: 70, right: 930, bottom: 440 };
             let fill = CreateSolidBrush(COLORREF(0x1a1a1a));
             let _ = FillRect(dc, &term, fill);
-            let _ = DeleteObject(fill);
             let pen = CreatePen(PS_SOLID, 1, COLORREF(0x3a3a3a));
             let old_pen = SelectObject(dc, pen);
+            // `FillRect` no selecciona el pincel en el DC y `Rectangle`
+            // rellena con el pincel actual (el blanco de reserva): hay
+            // que seleccionarlo antes de dibujar el rectángulo.
+            let old_brush = SelectObject(dc, fill);
             let _ = Rectangle(dc, term.left, term.top, term.right, term.bottom);
+            SelectObject(dc, old_brush);
             SelectObject(dc, old_pen);
             let _ = DeleteObject(pen);
+            let _ = DeleteObject(fill);
             let title_font = CreateFontW(-20, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, w!("Segoe UI"));
             let old_font = SelectObject(dc, title_font);
             let _ = SetBkMode(dc, TRANSPARENT);
@@ -598,10 +647,6 @@ mod tests {
             let _ = DeleteObject(title_font);
             let font = CreateFontW(-26, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, w!("Consolas"));
             let old_font = SelectObject(dc, font);
-            const FG_TERM: COLORREF = COLORREF(0x00ece8e8);
-            const ERROR_TERM: COLORREF = COLORREF(0x00808aff);
-            const GREEN_TERM: COLORREF = COLORREF(0x006ec86e);
-            const MUTED_TERM: COLORREF = COLORREF(0x009a9ba5);
             const LINES: &[(&str, COLORREF)] = &[
                 ("PS C:\\demo> cargo build", GREEN_TERM),
                 ("   Compiling demo v0.1.0 (C:\\demo)", MUTED_TERM),
@@ -626,6 +671,15 @@ mod tests {
             }
             SelectObject(dc, old_font);
             let _ = DeleteObject(font);
+            // Barra de tareas genérica (sin logotipos): botón simple a la
+            // izquierda e icono real de la app en la bandeja, a la derecha.
+            let taskbar = CreateSolidBrush(COLORREF(0x2b2f37));
+            let _ = FillRect(dc, &RECT { left: 0, top: h - 40, right: w, bottom: h }, taskbar);
+            let _ = DeleteObject(taskbar);
+            let btn = CreateSolidBrush(COLORREF(0x3a3f44));
+            let _ = FillRect(dc, &RECT { left: 10, top: h - 32, right: 46, bottom: h - 8 }, btn);
+            let _ = DeleteObject(btn);
+            blit_icon(dc, &real_icon(28), w - 48, h - 34);
             let px = std::slice::from_raw_parts(bits_ptr as *const u8, (w * h * 4) as usize).to_vec();
             SelectObject(dc, old_bmp);
             let _ = DeleteObject(bmp);
@@ -634,18 +688,24 @@ mod tests {
         }
     }
 
-    /// Pinta un estado del selector con el código real (`paint_bands`) y
-    /// guarda el fotograma. `cursor` dibuja una cruz en el punto dado.
-    fn render_demo_stage(bright_px: &[u8], sel: Option<RECT>, cursor: Option<POINT>, hint: &str, path: &std::path::Path) {
+    /// Pinta un estado del selector con el código real (`paint_bands`)
+    /// y devuelve el fotograma. Sin `dim`, copia el escritorio tal cual
+    /// (primer fotograma y tras soltar, sin velo). `cursor` dibuja una
+    /// cruz en el punto dado.
+    fn render_demo_stage(bright_px: &[u8], sel: Option<RECT>, cursor: Option<POINT>, hint: &str, dim: bool) -> Image {
         unsafe {
             let (w, h) = (1000i32, 563i32);
-            let mut bright = Dib::new(w, h).expect("Dib brillante");
-            bright.bytes().copy_from_slice(bright_px);
-            let mut back = Dib::new(w, BAND_H).expect("Dib trasero");
             let mut out = Dib::new(w, h).expect("Dib de salida");
-            let font = make_font(15, system_dpi(), true);
-            paint_bands(out.dc, RECT { left: 0, top: 0, right: w, bottom: h }, &mut bright, &mut back, font, POINT { x: 0, y: 0 }, sel, hint);
-            let _ = DeleteObject(font);
+            if dim {
+                let mut bright = Dib::new(w, h).expect("Dib brillante");
+                bright.bytes().copy_from_slice(bright_px);
+                let mut back = Dib::new(w, BAND_H).expect("Dib trasero");
+                let font = make_font(15, system_dpi(), true);
+                paint_bands(out.dc, RECT { left: 0, top: 0, right: w, bottom: h }, &mut bright, &mut back, font, POINT { x: 0, y: 0 }, sel, hint);
+                let _ = DeleteObject(font);
+            } else {
+                out.bytes().copy_from_slice(bright_px);
+            }
             if let Some(p) = cursor {
                 let pen = CreatePen(PS_SOLID, 2, COLORREF(0xffffff));
                 let old_pen = SelectObject(out.dc, pen);
@@ -656,10 +716,40 @@ mod tests {
                 SelectObject(out.dc, old_pen);
                 let _ = DeleteObject(pen);
             }
-            if let Some(parent) = path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            std::fs::write(path, Image { w: w as u32, h: h as u32, px: out.bytes().to_vec() }.to_png()).expect("fotograma del demo");
+            Image { w: w as u32, h: h as u32, px: out.bytes().to_vec() }
+        }
+    }
+
+    fn pixel(img: &Image, x: i32, y: i32) -> [u8; 4] {
+        let p = ((y * img.w as i32 + x) * 4) as usize;
+        img.px[p..p + 4].try_into().expect("píxel")
+    }
+
+    /// Contraste WCAG entre un COLORREF y el fondo #1a1a1a.
+    fn contrast_vs_terminal(c: COLORREF) -> f64 {
+        let lum = |v: u8| {
+            let v = v as f32 / 255.0;
+            if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+        };
+        let (r, g, b) = (lum((c.0 & 0xff) as u8), lum(((c.0 >> 8) & 0xff) as u8), lum(((c.0 >> 16) & 0xff) as u8));
+        let l1 = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        let l2 = 0.2126 * lum(0x1a) + 0.7152 * lum(0x1a) + 0.0722 * lum(0x1a);
+        ((l1.max(l2) + 0.05) / (l1.min(l2) + 0.05)) as f64
+    }
+
+    /// Ancho medido de una línea de la terminal (Consolas 26 px).
+    fn term_line_width(text: &str) -> i32 {
+        unsafe {
+            let font = CreateFontW(-26, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, w!("Consolas"));
+            let dc = CreateCompatibleDC(HDC::default());
+            let old = SelectObject(dc, font);
+            let t = wide(text);
+            let mut sz = SIZE::default();
+            let _ = GetTextExtentPoint32W(dc, &t[..t.len() - 1], &mut sz);
+            SelectObject(dc, old);
+            let _ = DeleteObject(font);
+            let _ = DeleteDC(dc);
+            sz.cx
         }
     }
 
@@ -678,17 +768,51 @@ mod tests {
             }
         };
         let dir = std::path::Path::new(dir);
+        let _ = std::fs::create_dir_all(dir);
         let bright = desktop_image(1000, 563);
-        let stages: [(Option<RECT>, Option<POINT>); 5] = [
-            (None, None),
-            (None, Some(POINT { x: 300, y: 150 })),
-            (Some(RECT { left: 300, top: 150, right: 430, bottom: 230 }), Some(POINT { x: 430, y: 230 })),
-            (Some(RECT { left: 300, top: 150, right: 590, bottom: 310 }), Some(POINT { x: 590, y: 310 })),
-            (Some(RECT { left: 300, top: 150, right: 760, bottom: 400 }), Some(POINT { x: 760, y: 400 })),
-        ];
-        for (i, (sel, cursor)) in stages.into_iter().enumerate() {
-            render_demo_stage(&bright.px, sel, cursor, hint, &dir.join(format!("desk-{i}.png")));
+        // Fondo de terminal oscuro y contraste de los cuatro colores.
+        // El canal alfa de un DIB de 32 bpp no se usa: se comprueba el RGB.
+        assert_eq!(&pixel(&bright, 880, 120)[..3], [0x1a, 0x1a, 0x1a]);
+        for c in [FG_TERM, ERROR_TERM, GREEN_TERM, MUTED_TERM] {
+            assert!(contrast_vs_terminal(c) >= 4.5, "contraste de {c:?} sobre #1a1a1a");
         }
+        // La selección final no corta ninguna de las cuatro líneas del
+        // error (x desde 100, y 190..326, separadas 34 px).
+        for line in [
+            "error[E0599]: no method named `guardar`",
+            " --> src\\captura.rs:42:14",
+            "42 |     captura.guardar(ruta);",
+            "  |            ^^^^^^^ method not found",
+        ] {
+            assert!(100 + term_line_width(line) <= DEMO_SEL.right - 12, "línea {line:?} cortada por la selección");
+        }
+        const {
+            assert!(DEMO_SEL.left <= 88 && DEMO_SEL.top <= 190 - 12 && DEMO_SEL.bottom >= 292 + 34 + 12);
+        }
+        let stages: [(Option<RECT>, Option<POINT>, bool); 6] = [
+            (None, None, false), // escritorio normal, sin velo
+            (None, Some(POINT { x: 300, y: 150 }), true), // oscurecido, cursor en cruz
+            (Some(RECT { left: DEMO_SEL.left, top: DEMO_SEL.top, right: 320, bottom: 260 }), Some(POINT { x: 320, y: 260 }), true),
+            (Some(RECT { left: DEMO_SEL.left, top: DEMO_SEL.top, right: 540, bottom: DEMO_SEL.bottom }), Some(POINT { x: 540, y: DEMO_SEL.bottom }), true),
+            (Some(DEMO_SEL), Some(POINT { x: DEMO_SEL.right, y: DEMO_SEL.bottom }), true),
+            (None, None, false), // al soltar: sin velo ni selección
+        ];
+        let mut frames = Vec::new();
+        for (i, (sel, cursor, dim)) in stages.into_iter().enumerate() {
+            let frame = render_demo_stage(&bright.px, sel, cursor, hint, dim);
+            std::fs::write(dir.join(format!("desk-{i}.png")), frame.to_png()).expect("fotograma del demo");
+            frames.push(frame);
+        }
+        // Sin velo en el primer fotograma ni tras soltar: idénticos al
+        // escritorio original, píxel a píxel. El oscurecido sí atenúa.
+        assert_eq!(frames[0].px, bright.px);
+        assert_eq!(frames[5].px, bright.px);
+        let orig = pixel(&bright, 10, 10);
+        let dimmed = pixel(&frames[1], 10, 10);
+        assert_eq!(dimmed[0], ((orig[0] as u16 * 115) >> 8) as u8);
+        assert_eq!(dimmed[1], ((orig[1] as u16 * 115) >> 8) as u8);
+        assert_eq!(dimmed[2], ((orig[2] as u16 * 115) >> 8) as u8);
+        println!("demo_desktop_frames: fondo terminal 0x1a1a1a, contraste ok, selección {}x{}", DEMO_SEL.right - DEMO_SEL.left, DEMO_SEL.bottom - DEMO_SEL.top);
     }
 
     /// Medición de un repintado completo de 5120x1440. Solo con `-- --ignored`.

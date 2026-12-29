@@ -1,8 +1,10 @@
 <p align="center">
-  <img src="assets/icon.svg" width="64" height="64" alt="Icono de LocalCompanion">
+  <img src="assets/icon.svg" width="96" height="96" alt="Icono de LocalCompanion">
 </p>
 
 <h1 align="center">LocalCompanion</h1>
+
+<h3 align="center">Señala cualquier cosa de tu pantalla. Tu IA local te dice qué es.</h3>
 
 <p align="center">
   <img src="assets/badges/windows-10-plus.svg" alt="Windows 10 o posterior">
@@ -12,29 +14,29 @@
 </p>
 
 <p align="center">
-  <a href="README.md">English</a> &middot; <strong>Espa&ntilde;ol</strong>
+  <a href="README.md">English</a> · <strong>Español</strong>
 </p>
 
 <p align="center">
-  Se&ntilde;ala cualquier cosa de tu pantalla. Tu IA local te dice qu&eacute; es.
+  Interfaz en inglés, español y galego. Licencia <a href="LICENSE">MIT</a>.
 </p>
 
 <p align="center">
-  Interfaz en ingl&eacute;s, espa&ntilde;ol y galego. Licencia <a href="LICENSE">MIT</a>.
+  <a href="#inicio-rápido">Inicio rápido</a> · <a href="#casos-de-uso">Casos de uso</a> · <a href="#privacidad">Privacidad</a> · <a href="#configuración">Configuración</a>
 </p>
 
-![Demostraci&oacute;n: se selecciona un error de terminal y se pregunta por &eacute;l](docs/img/demo.gif)
+![Demostración: se selecciona un error de terminal y se pregunta por él](docs/img/demo.gif)
 
-*Demostraci&oacute;n con datos ficticios y un modelo ficticio. Todas las capturas de esta p&aacute;gina usan datos inventados.*
+*Demostración con datos ficticios y un modelo ficticio.*
 
-- **Local por defecto**: las peticiones van al endpoint compatible con OpenAI que configures. «Local» depende de que ese endpoint lo sea.
+- **Tus capturas van solo al servidor que tú configures.** Si está en tu equipo, no salen de él. La búsqueda web es opcional y está desactivada por defecto; cuando se activa, solo envía la consulta.
 - **Ligera**: unos 1,1 MB de ejecutable y unos 12 MB en reposo (conjunto de trabajo, medido en un equipo).
-- **Conversa, no solo describe**: haz una pregunta de seguimiento en la misma conversaci&oacute;n.
-- **Funciona sin visi&oacute;n**: los modelos de solo texto reciben el texto extra&iacute;do con el OCR de Windows, en local.
+- **Conversa, no solo describe**: haz una pregunta de seguimiento en la misma conversación.
+- **Funciona sin visión**: los modelos de solo texto reciben el texto extraído con el OCR de Windows, en local.
 
-## Inicio r&aacute;pido
+## Inicio rápido
 
-A&uacute;n no hay binario compilado listo: se compila desde el c&oacute;digo.
+Aún no hay binario compilado listo: se compila desde el código.
 
 1. **Compilar y ejecutar.** Requiere Windows 10 o posterior y `rustup` con el target `x86_64-pc-windows-gnu` (no hace falta el SDK de Windows).
 
@@ -43,60 +45,82 @@ A&uacute;n no hay binario compilado listo: se compila desde el c&oacute;digo.
    .\target\release\localcompanion.exe
    ```
 
-2. **Arrancar un servidor de modelo.** Vale cualquier servidor compatible con OpenAI, por ejemplo `llama-server` con visi&oacute;n:
+2. **Arrancar un servidor de modelo.** Vale cualquier servidor compatible con OpenAI, por ejemplo `llama-server` con visión:
 
    ```powershell
-   llama-server -m modelo.gguf --mmproj mmproj.gguf --port 9931
+   llama-server -m model.gguf --mmproj mmproj.gguf --port 9931
    ```
 
-   Sin `--mmproj`, el modelo es de solo texto y se usa el OCR. En Ajustes &rarr; Modelo, indica la direcci&oacute;n (por defecto `http://127.0.0.1:9931/v1`) y el nombre del modelo.
+   Sin `--mmproj`, el modelo es de solo texto y se usa el OCR. En Ajustes → Modelo, indica la dirección (por defecto `http://127.0.0.1:9931/v1`) y el nombre del modelo.
 
-3. **Capturar.** Pulsa `Ctrl+Shift+Space`, arrastra un rect&aacute;ngulo y suelta. La app aparece en la bandeja de Windows.
+3. **Capturar.** Pulsa `Ctrl+Shift+Space`, arrastra un rectángulo y suelta. La app aparece en la bandeja de Windows.
 
 ## Casos de uso
 
-- **Explicar un error de compilaci&oacute;n** de una terminal, un editor o un registro.
-- **Traducir** texto seleccionado al momento.
-- **Identificar un objeto** de una foto o una captura (necesita un modelo con visi&oacute;n).
-- **Preguntar por un gr&aacute;fico** o un diagrama: qu&eacute; muestran los ejes, qu&eacute; ha cambiado, qu&eacute; destaca.
+El chat de abajo usa capturas ficticias dibujadas por código, con respuestas cortas. Para traducir, el botón «Traducir» traduce el texto de la captura, leído con OCR.
+
+<table>
+  <tr>
+    <th align="center">Error de compilación</th>
+    <th align="center">Cartel en otro idioma</th>
+    <th align="center">Gráfico</th>
+  </tr>
+  <tr>
+    <td align="center"><img src="docs/img/caso-error.png" width="280" alt="Chat respondiendo sobre un error de terminal: E0599, falta el método guardar"></td>
+    <td align="center"><img src="docs/img/caso-traduccion.png" width="280" alt="Chat traduciendo un cartel en francés"></td>
+    <td align="center"><img src="docs/img/caso-grafico.png" width="280" alt="Chat leyendo un gráfico de barras: enero 42, febrero 58, marzo 51"></td>
+  </tr>
+  <tr>
+    <td align="center">Nombra el método que falta y la corrección.</td>
+    <td align="center">Traduce el cartel: abierto, de lunes a domingo, de 9:00 a 18:00.</td>
+    <td align="center">Lee los valores y dice que febrero es el mayor, con 58.</td>
+  </tr>
+</table>
 
 ## Capturas
 
-| Ajustes: modelo y visi&oacute;n | Ajustes: b&uacute;squeda web |
-| --- | --- |
-| ![Ajustes: modelo y visi&oacute;n](docs/img/ajustes-modelo-vision-144dpi.png) | ![Ajustes: b&uacute;squeda web](docs/img/ajustes-busqueda-144dpi.png) |
+<table>
+  <tr>
+    <th align="center">Ajustes: modelo y visión</th>
+    <th align="center">Ajustes: búsqueda web</th>
+    <th align="center">Menú de la bandeja</th>
+  </tr>
+  <tr>
+    <td align="center"><img src="docs/img/ajustes-modelo-vision-144dpi.png" width="320" alt="Ajustes: modelo y visión"></td>
+    <td align="center"><img src="docs/img/ajustes-busqueda-144dpi.png" width="320" alt="Ajustes: búsqueda web"></td>
+    <td align="center"><img src="docs/img/menu-resaltado-144dpi.png" width="320" alt="Menú de la bandeja con una entrada resaltada"></td>
+  </tr>
+</table>
 
-<p align="center">
-  <img src="docs/img/menu-resaltado-144dpi.png" alt="Men&uacute; de la bandeja con una entrada resaltada" width="420">
-</p>
-
-<p align="center"><em>Capturas reales de la interfaz. La conversaci&oacute;n de portada usa datos ficticios.</em></p>
+<p align="center"><em>Capturas reales de la interfaz. La galería y la conversación de la demostración usan datos ficticios.</em></p>
 
 ## Privacidad
 
-| Qu&eacute; | D&oacute;nde va | Cu&aacute;ndo |
+| Qué | Dónde va | Cuándo |
 | --- | --- | --- |
 | Pregunta y captura | El endpoint que configures (imagen o texto de OCR) | Al enviar |
-| Consulta de b&uacute;squeda web (m&aacute;x. 300 caracteres) | El proveedor de b&uacute;squeda elegido | Solo si el modelo llama a `buscar_web` |
-| Imagen o texto OCR completo | Nunca a un proveedor de b&uacute;squeda | &mdash; |
+| Consulta de búsqueda web (máx. 300 caracteres) | El proveedor de búsqueda elegido | Solo si la búsqueda web está activada y el modelo llama a `buscar_web` |
+| Imagen o texto OCR completo | Nunca a un proveedor de búsqueda | — |
 | Enlaces del modelo | Tu navegador predeterminado | Solo al pulsar |
-| Historial y capturas | Localmente, en `%LOCALAPPDATA%\LocalCompanion` (o `LOCALCOMPANION_DATA`) | Se borran a los 7 d&iacute;as |
-| Claves de API | Guardadas cifradas con DPAPI, solo descifrables por tu usuario de Windows | &mdash; |
+| Historial y capturas | Localmente, en `%LOCALAPPDATA%\LocalCompanion` (o `LOCALCOMPANION_DATA`) | Se borran a los 7 días |
+| Claves de API | Guardadas cifradas con DPAPI, solo descifrables por tu usuario de Windows | — |
 
-Guardar y copiar siempre usan el tama&ntilde;o original, no la versi&oacute;n reducida para el modelo. La imagen que se env&iacute;a al modelo se reduce a un m&aacute;ximo de 1568 px de lado.
+Guardar y copiar siempre usan el tamaño original, no la versión reducida para el modelo. La imagen que se envía al modelo se reduce a un máximo de 1568 px de lado.
 
-## Arn&eacute;s y desarrollo
+## Configuración
+
+Referencia completa: [`docs/CONFIGURACION.md`](docs/CONFIGURACION.md). Detalle del arnés: [`docs/ARNES.md`](docs/ARNES.md).
 
 <details>
-<summary>Arn&eacute;s</summary>
+<summary>Arnés</summary>
 
-El arn&eacute;s decide lo que el modelo no debe decidir: el modo de respuesta, cu&aacute;ntas veces puede buscar y c&oacute;mo se citan las fuentes. En detalle, en [`docs/ARNES.md`](docs/ARNES.md).
+El arnés decide lo que el modelo no debe decidir: el modo de respuesta, cuántas veces puede buscar y cómo se citan las fuentes.
 
-| Modo | B&uacute;squedas m&aacute;x. | Rondas m&aacute;x. |
+| Modo | Búsquedas máx. | Rondas máx. |
 | --- | --- | --- |
-| R&aacute;pido | 1 | 2 |
+| Rápido | 1 | 2 |
 | Contrastado | 3 | 4 |
-| Acci&oacute;n directa (traducci&oacute;n) | 0 | 1 |
+| Acción directa (traducción) | 0 | 1 |
 
 </details>
 
@@ -111,19 +135,17 @@ cargo build --release
 
 `Cargo.lock` se versiona. El target es `x86_64-pc-windows-gnu` y `windows` 0.58 trae las import libs precompiladas.
 
-Referencia completa de configuraci&oacute;n: [`docs/CONFIGURACION.md`](docs/CONFIGURACION.md). Mapa del c&oacute;digo: [`AGENTS.md`](AGENTS.md).
-
-La prueba de interfaz `python tools\e2e.py target\release\localcompanion.exe` abre ventanas y toma el foco: solo con permiso expl&iacute;cito. Las capturas de esta p&aacute;gina se generan con tests `#[ignore]` que no abren ventanas visibles.
+La prueba de interfaz `python tools\e2e.py target\release\localcompanion.exe` abre ventanas y toma el foco: solo con permiso explícito. Las capturas de esta página se generan con tests `#[ignore]` que no abren ventanas visibles.
 
 </details>
 
 ## Limitaciones
 
 - Solo Windows.
-- El OCR de solo texto lee texto; no identifica objetos ni entiende im&aacute;genes.
-- Sin endpoint ni modelo configurado no hay respuesta; la b&uacute;squeda web necesita al menos un proveedor configurado.
-- El tama&ntilde;o y la memoria indicados arriba son de un equipo concreto, no una garant&iacute;a.
+- El OCR de solo texto lee texto; no identifica objetos ni entiende imágenes.
+- Sin endpoint ni modelo configurado no hay respuesta; la búsqueda web necesita al menos un proveedor configurado.
+- El tamaño y la memoria indicados arriba son de un equipo concreto, no una garantía.
 
 ## Contribuir
 
-Abre un issue o un pull request. Mant&eacute;n los cambios en consonancia con el c&oacute;digo de alrededor y ejecuta `cargo test` y `cargo clippy --all-targets` antes de enviarlos.
+Abre un issue o un pull request. Ejecuta `cargo test` y `cargo clippy --all-targets` antes de enviarlo, y mantén los cambios en consonancia con el código de alrededor.

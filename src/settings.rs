@@ -1570,6 +1570,32 @@ mod tests {
     /// vez entre sí. Todas las rutas son temporales (nunca la carpeta real).
     static DATA_LOCK: Mutex<()> = Mutex::new(());
 
+    /// Guard que además toma un mutex nombrado global: con varias
+    /// ejecuciones de la suite en paralelo, las ventanas de prueba
+    /// quedarían una sobre otra en la misma posición fuera de pantalla
+    /// y `WindowFromPoint` resolvería a la de otro proceso.
+    struct TestGuard {
+        _inner: std::sync::MutexGuard<'static, ()>,
+        handle: HANDLE,
+    }
+    impl Drop for TestGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(self.handle);
+            }
+        }
+    }
+    fn test_guard() -> TestGuard {
+        unsafe {
+            let handle = windows::Win32::System::Threading::CreateMutexW(None, false, w!("LocalCompanionUiTestLock"))
+                .unwrap_or_default();
+            if !handle.0.is_null() {
+                let _ = windows::Win32::System::Threading::WaitForSingleObject(handle, windows::Win32::System::Threading::INFINITE);
+            }
+            TestGuard { _inner: DATA_LOCK.lock().unwrap(), handle }
+        }
+    }
+
     fn unique_data_dir() -> std::path::PathBuf {
         static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         std::env::temp_dir().join(format!(
@@ -1723,7 +1749,7 @@ mod tests {
     #[ignore = "genera PNG de las capturas de interfaz en target/ui"]
     #[test]
     fn settings_screenshots() {
-        let _guard = DATA_LOCK.lock().unwrap();
+        let _guard = test_guard();
         let dir = std::path::Path::new("target/ui");
         for (name, dpi) in [("96", 96), ("144", 144)] {
             write_fictional_config(None);
@@ -1783,7 +1809,7 @@ mod tests {
 
     #[test]
     fn vision_state_for_usa_el_modelo_dado_no_el_anterior() {
-        let _guard = DATA_LOCK.lock().unwrap();
+        let _guard = test_guard();
         write_fictional_config(None);
         DECLARED.with_borrow_mut(|d| {
             d.insert("http://127.0.0.1:9931/v1|vis".into(), Some(true));
@@ -1854,7 +1880,7 @@ mod tests {
 
     #[test]
     fn comprobar_queda_dentro_de_la_tarjeta_con_ventana_real() {
-        let _guard = DATA_LOCK.lock().unwrap();
+        let _guard = test_guard();
         for dpi in [96u32, 144] {
             let s = |v| scale(v, dpi);
             write_fictional_config(None);
@@ -1915,7 +1941,7 @@ mod tests {
 
     #[test]
     fn geometria_controles_reales_sin_solapes_ni_fuera_del_cliente() {
-        let _guard = DATA_LOCK.lock().unwrap();
+        let _guard = test_guard();
         for dpi in [96u32, 144] {
             let s = |v| scale(v, dpi);
             write_fictional_config(None);
@@ -2033,7 +2059,7 @@ mod tests {
 
     #[test]
     fn marcos_de_proveedores_en_las_6_permutaciones() {
-        let _guard = DATA_LOCK.lock().unwrap();
+        let _guard = test_guard();
         let perms: Vec<[&str; 3]> = vec![
             ["tavily", "firecrawl", "camofox"],
             ["tavily", "camofox", "firecrawl"],
@@ -2098,7 +2124,7 @@ mod tests {
 
     #[test]
     fn anillo_del_desplegable_es_field() {
-        let _guard = DATA_LOCK.lock().unwrap();
+        let _guard = test_guard();
         for dpi in [96u32, 144] {
             write_fictional_config(None);
             open_impl(HWND::default(), Some(dpi), true);
@@ -2147,7 +2173,7 @@ mod tests {
 
     #[test]
     fn texto_de_botones_cabe_en_su_rectangulo() {
-        let _guard = DATA_LOCK.lock().unwrap();
+        let _guard = test_guard();
         for dpi in [96u32, 120, 144, 192] {
             let s = |v| scale(v, dpi);
             write_fictional_config(None);
@@ -2186,7 +2212,7 @@ mod tests {
 
     #[test]
     fn avisos_fijos_caben_enteros_en_su_rectangulo() {
-        let _guard = DATA_LOCK.lock().unwrap();
+        let _guard = test_guard();
         // Todos los avisos fijos de Ajustes: deben caber enteros en una
         // línea del rectángulo de la nota (sin elipsis) a cualquier dpi.
         const FIXOS: &[&str] = &[
@@ -2223,7 +2249,7 @@ mod tests {
 
     #[test]
     fn aviso_variable_se_recorta_con_elipsis() {
-        let _guard = DATA_LOCK.lock().unwrap();
+        let _guard = test_guard();
         for dpi in [96u32, 144, 192] {
             write_fictional_config(None);
             open_impl(HWND::default(), Some(dpi), true);
@@ -2244,7 +2270,7 @@ mod tests {
 
     #[test]
     fn aviso_sin_proveedor_no_tapa_tercera_tarjeta_ni_botones() {
-        let _guard = DATA_LOCK.lock().unwrap();
+        let _guard = test_guard();
         for dpi in [96u32, 144] {
             write_fictional_config(None);
             open_impl(HWND::default(), Some(dpi), true);
@@ -2273,7 +2299,7 @@ mod tests {
 
     #[test]
     fn aviso_sin_buscadores_activos_es_corto() {
-        let _guard = DATA_LOCK.lock().unwrap();
+        let _guard = test_guard();
         write_fictional_config(None);
         open_impl(HWND::default(), Some(96), true);
         PROVIDERS.with_borrow_mut(|v| { for p in v.iter_mut() { p.enabled = false; } });
@@ -2285,7 +2311,7 @@ mod tests {
 
     #[test]
     fn tarjetas_proveedores_reordenan_y_guardan() {
-        let _guard = DATA_LOCK.lock().unwrap();
+        let _guard = test_guard();
         write_fictional_config(None);
         open_impl(HWND::default(), Some(96), true);
         show_section(SECTION_BUSQUEDA);
@@ -2323,7 +2349,7 @@ mod tests {
 
     #[test]
     fn buscador_del_navegador_invalido_no_guarda() {
-        let _guard = DATA_LOCK.lock().unwrap();
+        let _guard = test_guard();
         write_fictional_config(None);
         open_impl(HWND::default(), Some(96), true);
         let u = ui().unwrap();
@@ -2353,7 +2379,7 @@ mod tests {
 
     #[test]
     fn dialog_intro_guarda_y_esc_cancela_por_isdialogmessage() {
-        let _guard = DATA_LOCK.lock().unwrap();
+        let _guard = test_guard();
         // Intro con el foco en un EDIT: guarda y destruye.
         write_fictional_config(None);
         open_impl(HWND::default(), Some(96), true);
@@ -2381,7 +2407,7 @@ mod tests {
 
     #[test]
     fn ajustes_abrir_cerrar_sin_fugas_de_recursos() {
-        let _guard = DATA_LOCK.lock().unwrap();
+        let _guard = test_guard();
         write_fictional_config(None);
         for _ in 0..2 {
             open_impl(HWND::default(), None, true);

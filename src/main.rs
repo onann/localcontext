@@ -8,6 +8,7 @@ mod eval;
 mod harness;
 mod history;
 mod hotkey;
+mod i18n;
 mod image;
 mod language;
 mod links;
@@ -65,6 +66,7 @@ fn main() {
             return;
         }
         history::purge();
+        i18n::set_from_config_value(&Config::load().ui_language);
 
         let register = |name: PCWSTR, proc: WNDPROC, brush: isize| {
             RegisterClassW(&WNDCLASSW {

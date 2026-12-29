@@ -536,7 +536,7 @@ fn build_messages(cfg: &Config, conv: &Conversation, image: Option<&str>) -> Vec
 fn build_messages_for(cfg: &Config, conv: &Conversation, image: Option<&str>, mode: harness::Mode, today: &str, search_available: bool) -> Vec<Value> {
     let system = format!(
         "{}\n\n{BOLD_INSTRUCTION}\n\n{}",
-        cfg.system_prompt,
+        crate::i18n::effective_system_prompt(cfg),
         harness::instruction(mode, search_available, today)
     );
     let mut msgs = vec![json!({"role": "system", "content": system})];
@@ -621,10 +621,11 @@ fn finalize_tool_calls(acc: &BTreeMap<usize, PendingCall>) -> Vec<PendingCall> {
 /// Al reintentar sin `tools`, el mensaje system vuelve al prompt guardado
 /// más la instrucción de negrita (que sí debe quedar) y la del modo sin
 /// búsqueda: sin la búsqueda el modelo no debe creer tener herramienta.
-fn strip_search_instruction(messages: &mut [Value], system_prompt: &str, mode: harness::Mode, today: &str) {
+fn strip_search_instruction(messages: &mut [Value], cfg: &Config, mode: harness::Mode, today: &str) {
     if let Some(first) = messages.first_mut() {
         first["content"] = json!(format!(
-            "{system_prompt}\n\n{BOLD_INSTRUCTION}\n\n{}",
+            "{}\n\n{BOLD_INSTRUCTION}\n\n{}",
+            crate::i18n::effective_system_prompt(cfg),
             harness::instruction(mode, false, today)
         ));
     }
@@ -983,7 +984,7 @@ pub(crate) fn answer_mode_search<'a>(
             }
             if with_tools && rejects_tools(status, &err) {
                 tools_disabled = true;
-                strip_search_instruction(&mut messages, &cfg.system_prompt, mode, &today);
+                strip_search_instruction(&mut messages, cfg, mode, &today);
                 continue;
             }
             write_turn_trace(cfg, trace_started, mode, &trace_attempts, &turn_text, &sources, "http_error");
@@ -1099,7 +1100,7 @@ mod tests {
         // Al quitar la instrucción de búsqueda, la de negrita queda y la
         // del modo pasa a la versión sin búsqueda.
         msgs[0]["content"] = json!(format!("{BOLD_INSTRUCTION}\n\nbuscar_web"));
-        strip_search_instruction(&mut msgs, &cfg.system_prompt, harness::Mode::Fast, "2026-12-29");
+        strip_search_instruction(&mut msgs, &cfg, harness::Mode::Fast, "2026-12-29");
         assert_eq!(
             msgs[0]["content"].as_str().unwrap(),
             format!("Prompt base.\n\n{BOLD_INSTRUCTION}\n\n{}", harness::instruction(harness::Mode::Fast, false, "2026-12-29"))

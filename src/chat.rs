@@ -280,8 +280,9 @@ fn destroy_chat() {
 pub fn start(owner: HWND, img: Image, rect: RECT) {
     let cfg = Config::load();
     open(owner, Conversation::new(), Arc::new(Shot::new(img)), Some(rect));
-    if !cfg.auto_prompt.trim().is_empty() {
-        ask(cfg.auto_prompt, true);
+    let auto = crate::i18n::effective_auto_prompt(&cfg);
+    if !auto.trim().is_empty() {
+        ask(auto, true);
     }
 }
 

@@ -575,9 +575,24 @@ mod tests {
     /// miniatura como exactamente este recorte.
     const DEMO_SEL: RECT = RECT { left: 88, top: 178, right: 800, bottom: 338 };
 
+    /// Mezcla una imagen BGRA con alfa sobre `bg` (RGB) antes de
+    /// reescalar: `resized` promedia solo RGB e ignora el alfa, y
+    /// `SetDIBitsToDevice` con `DIB_RGB_COLORS` también lo ignora, así
+    /// que sin esta mezcla las zonas transparentes saldrían negras.
+    fn blend_over(src: &Image, bg: [u8; 3]) -> Image {
+        let mut px = Vec::with_capacity(src.px.len());
+        for p in src.px.as_chunks::<4>().0 {
+            let a = p[3] as u32;
+            let mix = |c: u8, bg_c: u8| ((c as u32 * a + bg_c as u32 * (255 - a) + 127) / 255) as u8;
+            px.extend_from_slice(&[mix(p[0], bg[2]), mix(p[1], bg[1]), mix(p[2], bg[0]), 255]);
+        }
+        Image { w: src.w, h: src.h, px }
+    }
+
     /// Icono real de la app (PNG dentro de `assets/icon.ico`), la
-    /// entrada mayor (256 px), redimensionado.
-    fn real_icon(size: u32) -> Image {
+    /// entrada mayor (256 px), redimensionado. Se mezcla con alfa
+    /// sobre `bg` (RGB) antes de reescalar.
+    fn real_icon(size: u32, bg: [u8; 3]) -> Image {
         let ico = std::fs::read("assets/icon.ico").expect("assets/icon.ico");
         let count = u16::from_le_bytes([ico[4], ico[5]]) as usize;
         let mut best: Option<Image> = None;
@@ -599,7 +614,8 @@ mod tests {
                 }
             }
         }
-        best.expect("sin PNG en assets/icon.ico").resized(size, size)
+        let best = best.expect("sin PNG en assets/icon.ico");
+        blend_over(&best, bg).resized(size, size)
     }
 
     fn blit_icon(dc: HDC, img: &Image, x: i32, y: i32) {
@@ -697,10 +713,13 @@ mod tests {
             let taskbar = CreateSolidBrush(COLORREF(0x004c4238));
             let _ = FillRect(dc, &RECT { left: 0, top: h - 40, right: w, bottom: h }, taskbar);
             let _ = DeleteObject(taskbar);
-            let btn = CreateSolidBrush(COLORREF(0x3a3f44));
+            // Botón simple a la izquierda, gris azulado acorde con la
+            // barra: RGB 76,86,96 (COLORREF 0x0060564c, más azul que
+            // rojo), no marrón.
+            let btn = CreateSolidBrush(COLORREF(0x0060564c));
             let _ = FillRect(dc, &RECT { left: 10, top: h - 32, right: 46, bottom: h - 8 }, btn);
             let _ = DeleteObject(btn);
-            blit_icon(dc, &real_icon(28), w - 48, h - 34);
+            blit_icon(dc, &real_icon(28, [56, 66, 76]), w - 48, h - 34);
             let px = std::slice::from_raw_parts(bits_ptr as *const u8, (w * h * 4) as usize).to_vec();
             SelectObject(dc, old_bmp);
             let _ = DeleteObject(bmp);
@@ -799,6 +818,16 @@ mod tests {
         let taskbar_px = pixel(&bright, 500, 660);
         assert_eq!(&taskbar_px[..3], [0x4c, 0x42, 0x38]);
         assert!(taskbar_px[0] > taskbar_px[2], "la barra de tareas no es azulada: {taskbar_px:?}");
+        // Botón izquierdo de la barra, gris azulado (BGRA 0x60,0x56,
+        // 0x4c): más azul que rojo, no marrón.
+        let btn_px = pixel(&bright, 28, 660);
+        assert_eq!(&btn_px[..3], [0x60, 0x56, 0x4c]);
+        assert!(btn_px[0] > btn_px[2], "el botón de la barra no es azulado: {btn_px:?}");
+        // Icono de la bandeja (952,646)-(980,674), compuesto con alfa
+        // sobre la barra: cada esquina debe ser la barra, no negro.
+        for (x, y) in [(952i32, 646i32), (979, 646), (952, 673), (979, 673)] {
+            assert_eq!(&pixel(&bright, x, y)[..3], [0x4c, 0x42, 0x38], "esquina ({x},{y}) del icono de la bandeja no es la barra");
+        }
         for c in [FG_TERM, ERROR_TERM, GREEN_TERM, MUTED_TERM] {
             assert!(contrast_vs_terminal(c) >= 4.5, "contraste de {c:?} sobre #1a1a1a");
         }

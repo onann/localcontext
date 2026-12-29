@@ -2170,6 +2170,15 @@ mod tests {
         assert!(all.is_empty(), "fallos: {all:?}");
     }
 
+    /// Posición de un carácter en la vista: `EM_POSFROMCHAR` la
+    /// devuelve codificada en el valor de retorno (palabra baja = x,
+    /// alta = y); el `POINT` del `lParam` queda en (0, 0).
+    fn char_pos(view: HWND, cp: i32) -> POINT {
+        let mut pt = POINT::default();
+        let ret = send(view, EM_POSFROMCHAR, cp as usize, &mut pt as *mut _ as isize);
+        POINT { x: (ret & 0xffff) as i16 as i32, y: ((ret >> 16) & 0xffff) as i16 as i32 }
+    }
+
     /// Vacía la cola de mensajes (pintados y notificaciones pendientes).
     fn drain_queue() {
         unsafe {
@@ -2448,31 +2457,26 @@ mod tests {
     }
 
     /// Diálogo ficticio de la portada y del demo: primera pregunta,
-    /// respuesta parcial, respuesta completa, seguimiento y respuesta
-    /// con el bloque `impl` (comprobado con `rustc`). El bloque va en
-    /// tres líneas: la firma en una, para que quepa entera en el
-    /// fotograma final. Los nombres del código también cambian de
-    /// idioma: `guardar`/`Captura` en español, `save`/`Capture` en inglés.
+    /// respuesta parcial, respuesta completa, seguimiento y segunda
+    /// respuesta en una sola línea (máximo dos con el salto): sin
+    /// bloque de código, para que el fotograma final la muestre
+    /// entera. Los nombres del código también cambian de idioma:
+    /// `guardar`/`Captura` en español, `save`/`Capture` en inglés.
     fn demo_dialogue(lang: &str) -> (String, String, String, String, String) {
-        let code = if lang == "en" {
-            "```rust\nimpl Capture {\n    fn save(&self, path: &std::path::Path) -> std::io::Result<()> { std::fs::write(path, self.to_png()) }\n}\n```"
-        } else {
-            "```rust\nimpl Captura {\n    fn guardar(&self, ruta: &std::path::Path) -> std::io::Result<()> { std::fs::write(ruta, self.to_png()) }\n}\n```"
-        };
         match lang {
             "en" => (
                 "What error is this?".into(),
                 "**E0599**: the `save` method is missing on the type.".into(),
                 "**E0599**: the `save` method is missing on the type. Add the method to the type or fix the name you are calling.".into(),
                 "How do I fix it?".into(),
-                format!("Add this method to the type:\n\n{code}"),
+                "Add `fn save(&self, path: &Path)` inside `impl Capture`.".into(),
             ),
             _ => (
                 "¿Qué error es este?".into(),
                 "**E0599**: falta el método `guardar` en el tipo.".into(),
                 "**E0599**: falta el método `guardar` en el tipo. Añade el método al tipo o corrige el nombre que llamas.".into(),
                 "¿Cómo lo arreglo?".into(),
-                format!("Añade este método al tipo:\n\n{code}"),
+                "Añade `fn guardar(&self, ruta: &Path)` dentro de `impl Captura`.".into(),
             ),
         }
     }
@@ -2494,9 +2498,10 @@ mod tests {
         }
     }
 
-    /// Introducción de la segunda respuesta, antes del bloque `impl`.
+    /// Introducción de la segunda respuesta, antes de la firma: el
+    /// estado previo al final, para que el demo no salte de golpe.
     fn demo_answer_intro(lang: &str) -> &'static str {
-        if lang == "en" { "Add this method to the type:" } else { "Añade este método al tipo:" }
+        if lang == "en" { "Add `fn save(&self, path: &Path)`" } else { "Añade `fn guardar(&self, ruta: &Path)`" }
     }
 
     /// Configuración ficticia de las capturas de demo: solo el modelo y
@@ -2614,8 +2619,8 @@ mod tests {
     }
 
     /// Estados del chat para `demo.gif`: respuesta parcial, completa,
-    /// pregunta de seguimiento y respuesta con bloque `impl` (comprobado
-    /// con `rustc`). Sin ventanas visibles ni red.
+    /// pregunta de seguimiento y respuesta final en una línea. Sin
+    /// ventanas visibles ni red.
     #[ignore = "genera los estados del chat de demo.gif en target/ui/demo"]
     #[test]
     fn demo_chat_frames() {
@@ -2643,7 +2648,8 @@ mod tests {
         let a2 = msg("assistant", &a2_t, Vec::new());
         let a2_intro = msg("assistant", demo_answer_intro(lang), Vec::new());
         // Ocho estados: la primera respuesta aparece en fragmentos y el
-        // seguimiento termina con la introducción y luego el bloque impl.
+        // seguimiento termina con la firma parcial y luego la respuesta
+        // final en una sola línea.
         let mut states: Vec<Vec<Message>> = vec![vec![q1.clone()]];
         for partial in demo_first_answer_partials(lang) {
             states.push(vec![q1.clone(), msg("assistant", &partial, Vec::new())]);
@@ -2666,26 +2672,76 @@ mod tests {
             open(HWND::default(), conv, Arc::new(Shot::new(demo_crop_image(lang))), None);
             let (hwnd, view) = with(|c| (c.hwnd, c.view)).expect("ventana de chat del demo");
             unsafe {
-                // Ventana más baja (480x560): en el GIF el chat ocupa 520 px
-                // de ancho y casi toda la altura, sin recortar el texto.
-                let _ = SetWindowPos(hwnd, None, -2000, -2000, scale(480, 144), scale(560, 144), SWP_NOZORDER | SWP_NOACTIVATE);
+                // Ventana más baja (480x566): en el GIF el chat ocupa 520 px
+                // de ancho y casi toda la altura, sin recortar el texto ni
+                // dejar barra de desplazamiento (el párrafo vacío final
+                // cuenta en `nMax`, así que el alto es el máximo que aún
+                // deja el chat por encima de la barra de tareas en
+                // `tools/demo.py`).
+                let _ = SetWindowPos(hwnd, None, -2000, -2000, scale(480, 144), scale(566, 144), SWP_NOZORDER | SWP_NOACTIVATE);
             }
             zoom_view_144(view);
             drain_queue();
+            capture_png(hwnd, &dir.join(format!("chat-{i}.png")));
             if i + 1 == total_states {
-                // La última línea de la segunda respuesta (el cierre del
-                // bloque `impl`) debe caber en la vista del chat.
+                // Sobre la MISMA ventana que acaba de generar
+                // `chat-7.png` y tras la última redimensión/zoom: la
+                // última línea, con su altura, debe caber en la vista y
+                // no debe quedar barra de desplazamiento. `EM_POSFROMCHAR`
+                // devuelve la posición codificada en el valor de retorno
+                // (palabra baja = x, alta = y), no en el `POINT` del
+                // `lParam`: medir ese `POINT` siempre da (0, 0) y la
+                // aserción anterior no detectaba nada. La ausencia de
+                // barra se prueba desplazando al fondo: si el contenido
+                // entero cabe, `EM_GETSCROLLPOS` no se mueve de (0, 0)
+                // (a 560 px de alto sí lo hacía: y=2, y el último
+                // párrafo vacío desbordaba). `GetScrollInfo` no sirve
+                // para esto: cuando el contenido cabe devuelve un valor
+                // señuelo (`nPage=10`).
                 let end = text_end(view);
                 assert!(end > 0, "el estado final no tiene texto");
-                let mut pt = POINT::default();
-                assert!(send(view, EM_POSFROMCHAR, (end - 1) as usize, &mut pt as *mut _ as isize) != 0, "sin posición para la última línea");
+                let count = send(view, EM_GETLINECOUNT, 0, 0) as i32;
+                assert!(count > 0, "el estado final no tiene líneas");
+                let line_top = |ln: i32| char_pos(view, send(view, EM_LINEINDEX, ln as usize, 0) as i32).y;
+                let line_bottom = |ln: i32| {
+                    let top = line_top(ln);
+                    if ln + 1 < count {
+                        line_top(ln + 1)
+                    } else if ln > 0 {
+                        top + (top - line_top(ln - 1)).max(1)
+                    } else {
+                        top + scale(28, 144)
+                    }
+                };
                 let mut vr = RECT::default();
                 unsafe {
                     let _ = GetClientRect(view, &mut vr);
                 }
-                assert!(pt.y < vr.bottom, "última línea fuera de la vista: y={} de {}", pt.y, vr.bottom);
+                let last_line = send(view, EM_LINEFROMCHAR, (end - 1) as usize, 0) as i32;
+                assert!(last_line >= 0, "sin línea para el final del texto");
+                assert!(
+                    line_top(last_line) >= 0 && line_bottom(last_line) <= vr.bottom,
+                    "última línea fuera de la vista: y={}..{} de {}, {count} líneas",
+                    line_top(last_line),
+                    line_bottom(last_line),
+                    vr.bottom
+                );
+                assert_eq!(
+                    send(view, EM_GETFIRSTVISIBLELINE, 0, 0),
+                    0,
+                    "la vista final está desplazada: la primera línea visible no es la 0"
+                );
+                send(view, WM_VSCROLL, SB_BOTTOM.0 as usize, 0);
+                let mut pos = POINT::default();
+                send(view, EM_GETSCROLLPOS, 0, &mut pos as *mut _ as isize);
+                assert_eq!(
+                    (pos.x, pos.y),
+                    (0, 0),
+                    "barra de desplazamiento en el fotograma final: al ir al fondo la vista se mueve a ({},{})",
+                    pos.x,
+                    pos.y
+                );
             }
-            capture_png(hwnd, &dir.join(format!("chat-{i}.png")));
             close_chat();
         }
         set_test_dpi(None);
@@ -2867,10 +2923,25 @@ mod tests {
         let _ = std::fs::remove_dir_all(&data_dir);
     }
 
+    /// Mezcla una imagen BGRA con alfa sobre `bg` (RGB) antes de
+    /// reescalar: `resized` promedia solo RGB e ignora el alfa, y
+    /// `SetDIBitsToDevice` con `DIB_RGB_COLORS` también lo ignora, así
+    /// que sin esta mezcla las zonas transparentes saldrían negras.
+    fn blend_over(src: &Image, bg: [u8; 3]) -> Image {
+        let mut px = Vec::with_capacity(src.px.len());
+        for p in src.px.as_chunks::<4>().0 {
+            let a = p[3] as u32;
+            let mix = |c: u8, bg_c: u8| ((c as u32 * a + bg_c as u32 * (255 - a) + 127) / 255) as u8;
+            px.extend_from_slice(&[mix(p[0], bg[2]), mix(p[1], bg[1]), mix(p[2], bg[0]), 255]);
+        }
+        Image { w: src.w, h: src.h, px }
+    }
+
     /// Icono real de la app (PNG dentro de `assets/icon.ico`): se usa
     /// la entrada mayor (256 px), no la primera (16 px), para no
-    /// pixelar al redimensionar.
-    fn real_icon(size: u32) -> Image {
+    /// pixelar al redimensionar. Se mezcla con alfa sobre `bg` (RGB)
+    /// antes de reescalar.
+    fn real_icon(size: u32, bg: [u8; 3]) -> Image {
         let ico = std::fs::read("assets/icon.ico").expect("assets/icon.ico");
         let count = u16::from_le_bytes([ico[4], ico[5]]) as usize;
         let mut best: Option<Image> = None;
@@ -2892,7 +2963,8 @@ mod tests {
                 }
             }
         }
-        best.expect("sin PNG en assets/icon.ico").resized(size, size)
+        let best = best.expect("sin PNG en assets/icon.ico");
+        blend_over(&best, bg).resized(size, size)
     }
 
     /// Social preview 1280x640 para los ajustes de GitHub (no va en el
@@ -2945,7 +3017,7 @@ mod tests {
             // Icono real de la app, desde assets/icon.ico (la entrada
             // mayor, 256 px). El bloque izquierdo va centrado en
             // vertical: icono 90..210, nombre y gancho hasta y=530.
-            let icon = real_icon(120);
+            let icon = real_icon(120, [13, 17, 23]); // RGB de #0d1117
             let _ = SetDIBitsToDevice(dc, 40, 90, 120, 120, 0, 0, 0, 120, icon.px.as_ptr() as _, &crate::util::bitmap_info(120, 120), DIB_RGB_COLORS);
             // Textos: se miden y se exige que quepan en 680 px desde x=40
             // (el chat empieza en x=760): así hay al menos 40 px entre
@@ -2975,6 +3047,13 @@ mod tests {
             let chat_img = chat.resized(480, (chat.h as f32 * 480.0 / chat.w as f32).round() as u32);
             let _ = SetDIBitsToDevice(dc, 760, 0, 480, chat_img.h, 0, 0, 0, chat_img.h, chat_img.px.as_ptr() as _, &crate::util::bitmap_info(480, chat_img.h as i32), DIB_RGB_COLORS);
             let px = std::slice::from_raw_parts(bits_ptr as *const u8, (w * h * 4) as usize).to_vec();
+            // El icono (40,90)-(160,210) se compuso con alfa sobre el
+            // fondo: cada esquina debe ser exactamente el fondo
+            // #0d1117 en BGRA (23,17,13), no negro.
+            for (x, y) in [(40i32, 90i32), (159, 90), (40, 209), (159, 209)] {
+                let idx = ((y * w + x) * 4) as usize;
+                assert_eq!(&px[idx..idx + 3], &[23, 17, 13], "esquina ({x},{y}) del icono no es el fondo");
+            }
             SelectObject(dc, old_bmp);
             let _ = DeleteObject(bmp);
             let _ = DeleteDC(dc);

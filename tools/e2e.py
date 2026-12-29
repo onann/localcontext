@@ -135,8 +135,19 @@ def check_fullscreen():
     # sesiones desbloqueadas. La sesión bloqueada se confirma por el
     # escritorio de entrada, que es la señal fiable.
     if session_locked():sys.exit('sesión bloqueada: desbloquea Windows y repite')
+# Salida literal completa de cada ejecución en target\e2e\salida-<fecha-hora>.txt
+# (target está ignorado por git), además de la consola: stdout y stderr.
+here=os.path.dirname(os.path.abspath(__file__));out=os.path.join(os.path.dirname(here),'target','e2e');os.makedirs(out,exist_ok=True)
+_log=open(os.path.join(out,'salida-'+time.strftime('%Y-%m-%d-%H%M%S')+'.txt'),'w',encoding='utf-8',errors='replace')
+class _Tee:
+    def __init__(self,orig):self.orig=orig
+    def write(self,s):
+        self.orig.write(s);_log.write(s);_log.flush();return len(s)
+    def flush(self):self.orig.flush();_log.flush()
+    def __getattr__(self,k):return getattr(self.orig,k)
+sys.stdout=_Tee(sys.stdout);sys.stderr=_Tee(sys.stderr)
 check_fullscreen()
-here=os.path.dirname(os.path.abspath(__file__));CLIPBOARD='--portapapeles' in sys.argv[1:];exe=[a for a in sys.argv[1:] if a!='--portapapeles'][0];out=os.path.join(os.path.dirname(here),'target','e2e');data=os.path.join(out,'data');os.makedirs(out,exist_ok=True);shutil.rmtree(data,ignore_errors=True);os.makedirs(data)
+CLIPBOARD='--portapapeles' in sys.argv[1:];exe=[a for a in sys.argv[1:] if a!='--portapapeles'][0];data=os.path.join(out,'data');shutil.rmtree(data,ignore_errors=True);os.makedirs(data)
 def grab(h):
     # Captura en memoria con PrintWindow (BGRA, arriba-abajo); no toca disco.
     r=W.RECT();u.GetWindowRect(h,C.byref(r));w,hh=r.right-r.left,r.bottom-r.top;s=u.GetDC(None);d=g.CreateCompatibleDC(s);b=g.CreateCompatibleBitmap(s,w,hh);g.SelectObject(d,b);u.PrintWindow(h,d,PW_RENDERFULLCONTENT)
@@ -232,7 +243,9 @@ def find_one(cls=None,title=None,pid=None):
     r=find_top(cls,title,pid);return r[0] if r else None
 if '--selftest-dialogo' not in sys.argv[1:]:
     tk=subprocess.Popen([sys.executable,'-c',"import ctypes;ctypes.windll.shcore.SetProcessDpiAwareness(2)\nimport tkinter as t;r=t.Tk();r.title('LCTestTarget');r.geometry('520x220+300+300');r.attributes('-topmost',1)\nt.Label(r,text='Error E0599: metodo no encontrado\\nFactura 48213  Total 129,95',font=('Segoe UI',16),bg='white').pack(expand=1,fill='both');r.mainloop()"])
-    conf('vis');t0=time.time();app=subprocess.Popen([exe],env={**os.environ,'LOCALCOMPANION_DATA':data})
+    # save_dir dentro de los datos de prueba desde el arranque: sin él,
+    # la app caería en Imágenes + LocalCompanion al Guardar/Guardar como.
+    conf('vis',save_dir=os.path.join(data,'guardados'));t0=time.time();app=subprocess.Popen([exe],env={**os.environ,'LOCALCOMPANION_DATA':data})
     main=wait(lambda:find_one('LocalCompanionMain','LocalCompanion-test'));print('arranque ms',round((time.time()-t0)*1000))
     tg=wait(lambda:find_one(title='LCTestTarget',pid=tk.pid));time.sleep(.5)
     vx,vy=u.GetSystemMetrics(SM_XVIRTUALSCREEN),u.GetSystemMetrics(SM_YVIRTUALSCREEN);r=W.RECT();u.GetWindowRect(tg,C.byref(r));R=(r.left+10-vx,r.top+35-vy,r.right-10-vx,r.bottom-10-vy)
@@ -581,7 +594,10 @@ try:
             u.SendMessageW(edit,WM_SETTEXT,0,C.create_unicode_buffer(target))
             if txt(edit)!=target:return False,'el Edit del nombre no contiene la ruta destino: '+diagnose_dialog(dlg)
             if not press_dialog_id(dlg,IDOK):return False,'sin botón IDOK: '+diagnose_dialog(dlg)
-            return bool(wait(lambda:os.path.isfile(target),t=8)),'sin fichero tras IDOK'
+            # El diagnóstico «sin fichero» solo si falta: si el fichero
+            # está, el fallo (si lo hay) es otro y debe verse su valor.
+            hallado=bool(wait(lambda:os.path.isfile(target),t=8))
+            return hallado,'' if hallado else 'sin fichero tras IDOK'
         finally:
             if dlg and u.IsWindow(dlg) and u.IsWindowVisible(dlg):
                 close_dialog(dlg)
@@ -592,10 +608,18 @@ try:
     destino2=os.path.join(as_dir,'con casilla.png')
     save_dir_previo=read_cfg().get('save_dir')
     ok_casilla,diag_casilla=drive_save_as(destino2,default=True)
+    # La app escribe primero el PNG y después config.json: el fichero
+    # puede existir antes de que `save_dir` quede guardado. Se espera
+    # hasta 5 s tolerando una lectura fallida si el JSON está a medio
+    # sustituir, sin soltar ninguna de las demás exigencias.
+    def save_dir_actual():
+        try:return read_cfg().get('save_dir')
+        except Exception:return None
+    ok_save_dir=bool(wait(lambda:save_dir_actual()==as_dir,t=5))
     check('«Guardar como…» con casilla fija save_dir',
           ok_casilla and os.path.isfile(destino2) and open(destino2,'rb').read()==primero
-          and save_dir_previo!=as_dir and read_cfg().get('save_dir')==as_dir,
-          diag_casilla or str(read_cfg().get('save_dir')))
+          and save_dir_previo!=as_dir and ok_save_dir,
+          diag_casilla or str(save_dir_actual()))
     n_as=len(glob.glob(as_dir+'/*.png'))
     u.PostMessageW(chat(),WM_COMMAND,BN_CLICKED<<16|ID_SAVE_AS,save_btns()['Guardar como…'])
     dlg=wait(lambda:find_file_dialog(chat()),t=6)

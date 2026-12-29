@@ -65,7 +65,7 @@ MN_GETHMENU=481;MNC_EXECUTE=2
 MIIM_STATE=1;MIIM_ID=2;MIIM_SUBMENU=4;MIIM_FTYPE=0x100;MFS_DISABLED=3;MFS_HILITE=0x80;MFT_SEPARATOR=0x8
 CB_ADDSTRING=323;CB_FINDSTRINGEXACT=344;CB_GETCOUNT=326;CB_GETCURSEL=327;CB_GETLBTEXT=328;CB_GETLBTEXTLEN=329;CB_RESETCONTENT=331;CB_SETCURSEL=334;CB_SHOWDROPDOWN=335
 CBN_EDITCHANGE=5;CBN_SELCHANGE=1;BN_CLICKED=0
-BM_GETCHECK=242;BM_SETCHECK=243;BM_CLICK=245
+BM_GETCHECK=240;BM_SETCHECK=241;BM_CLICK=245
 PW_RENDERFULLCONTENT=2
 VK_DOWN=40;VK_ESCAPE=27;VK_LEFT=37;VK_RETURN=13;VK_RIGHT=39;VK_SHIFT=16;VK_UP=38
 SM_CXSCREEN=0;SM_CYSCREEN=1;SM_CXVIRTUALSCREEN=78;SM_CYVIRTUALSCREEN=79;SM_XVIRTUALSCREEN=76;SM_YVIRTUALSCREEN=77
@@ -323,15 +323,17 @@ def find_file_dialog(owner=None,pid=None):
     # candidatos: no se sale en el primero que no sirva.
     return next((h for h in find_top('#32770',pid=pid) if u.IsWindowVisible(h) and (owner is None or window_owner(h)==owner)),None)
 def filename_edit(dlg):
-    # El Edit del nombre vive dentro de su ComboBox; la barra de
-    # dirección y el buscador son ComboBox anteriores. Se elige el
-    # último ComboBox descendiente que tenga un Edit hijo directo.
-    combos=[]
+    # El Edit del nombre vive dentro de su ComboBox y arranca con el
+    # nombre sugerido: un nombre de fichero `.png` sin ruta ni `*`.
+    # La barra de dirección muestra una ruta y el filtro, `PNG (*.png)`.
     for h in descendants(dlg):
         if class_of(h)=='ComboBox':
             edits=children(h,'Edit')
-            if edits:combos.append(edits[0])
-    return combos[-1] if combos else None
+            if edits and edits[0]:
+                t=txt(edits[0])
+                if t.lower().endswith('.png') and '*' not in t and '\\' not in t and '/' not in t:
+                    return edits[0]
+    return None
 def dialog_buttons(dlg):return [h for h in descendants(dlg) if class_of(h)=='Button']
 def dialog_checkboxes(dlg):
     out=[]
@@ -391,7 +393,9 @@ def png_pixels(data):
             elif f==2:line[i]=(line[i]+b)&255
             elif f==3:line[i]=(line[i]+(a+b)//2)&255
             elif f==4:
-                p=a+b-c;q=abs(p-a)+abs(p-b)+abs(p-c);r=abs(p-a);s=abs(p-b);line[i]=(line[i]+(a if r<=s and r<=q else b if s<=q else c))&255
+                # Paeth: se elige el predictor de menor distancia
+                # (pa, pb, pc); en empate gana a, luego b.
+                p=a+b-c;pa=abs(p-a);pb=abs(p-b);pc=abs(p-c);line[i]=(line[i]+(a if pa<=pb and pa<=pc else b if pb<=pc else c))&255
         rows.append(bytes(line));prev=line
     def px(x,y):
         i=x*bpp;return tuple(rows[y][i:i+3])
@@ -554,24 +558,28 @@ try:
     # «Guardar como…» con el diálogo real de Windows: se escribe una
     # ruta completa dentro de los datos de prueba y se acepta.
     def drive_save_as(target,default=False):
+        # Hipótesis (no hecho comprobado): poner el nombre antes de la
+        # casilla puede dejar el diálogo con el nombre sugerido si el
+        # diálogo aún se estaba construyendo. Por eso la casilla va
+        # primero y el nombre se pone después, justo antes de IDOK, y
+        # se confirma con WM_GETTEXT que el Edit contiene el destino.
         dlg=None
         try:
             u.PostMessageW(chat(),WM_COMMAND,BN_CLICKED<<16|ID_SAVE_AS,save_btns()['Guardar como…'])
             dlg=wait(lambda:find_file_dialog(chat()),t=6)
             if not dlg:return False,'sin diálogo de nuestro chat (filtro PID/propietario)'
-            edit=filename_edit(dlg)
+            # Espera por condición a que el diálogo esté construido:
+            # el Edit del nombre (con el nombre sugerido) debe existir.
+            edit=wait(lambda:filename_edit(dlg),t=6)
             if not edit:return False,'Edit del nombre no localizado: '+diagnose_dialog(dlg)
-            u.SendMessageW(edit,WM_SETTEXT,0,C.create_unicode_buffer(target))
             if default:
-                boxes=dialog_checkboxes(dlg)
+                boxes=wait(lambda:dialog_checkboxes(dlg),t=6)
                 if not boxes:return False,'casilla no expuesta como Button hijo: '+diagnose_dialog(dlg)
-                # SendMessage, no PostMessage: el bucle modal del diálogo
-                # no atiende el BM_CLICK publicado a tiempo. Y se prueba
-                # el bit BST_CHECKED (1), no el valor 1: BM_GETCHECK
-                # puede devolverlo junto a BST_PUSHED (8) y BST_FOCUS (4).
                 u.SendMessageW(boxes[0],BM_CLICK,0,0)
-                if not wait(lambda:u.SendMessageW(boxes[0],BM_GETCHECK,0,0)&1,t=3):
+                if not wait(lambda:u.SendMessageW(boxes[0],BM_GETCHECK,0,0)==1,t=3):
                     return False,'la casilla no quedó marcada: '+diagnose_dialog(dlg)
+            u.SendMessageW(edit,WM_SETTEXT,0,C.create_unicode_buffer(target))
+            if txt(edit)!=target:return False,'el Edit del nombre no contiene la ruta destino: '+diagnose_dialog(dlg)
             if not press_dialog_id(dlg,IDOK):return False,'sin botón IDOK: '+diagnose_dialog(dlg)
             return bool(wait(lambda:os.path.isfile(target),t=8)),'sin fichero tras IDOK'
         finally:
@@ -582,8 +590,12 @@ try:
     ok_save_as,diag_save_as=drive_save_as(destino)
     check('«Guardar como…» escribe en la ruta completa elegida',ok_save_as and open(destino,'rb').read()==primero,diag_save_as or destino)
     destino2=os.path.join(as_dir,'con casilla.png')
+    save_dir_previo=read_cfg().get('save_dir')
     ok_casilla,diag_casilla=drive_save_as(destino2,default=True)
-    check('«Guardar como…» con casilla fija save_dir',ok_casilla and read_cfg().get('save_dir')==as_dir,diag_casilla or str(read_cfg().get('save_dir')))
+    check('«Guardar como…» con casilla fija save_dir',
+          ok_casilla and os.path.isfile(destino2) and open(destino2,'rb').read()==primero
+          and save_dir_previo!=as_dir and read_cfg().get('save_dir')==as_dir,
+          diag_casilla or str(read_cfg().get('save_dir')))
     n_as=len(glob.glob(as_dir+'/*.png'))
     u.PostMessageW(chat(),WM_COMMAND,BN_CLICKED<<16|ID_SAVE_AS,save_btns()['Guardar como…'])
     dlg=wait(lambda:find_file_dialog(chat()),t=6)

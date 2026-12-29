@@ -309,14 +309,12 @@ fn save_as_dialog_inner(owner: HWND, initial_dir: &Path, suggested: &str) -> Sav
         if let Ok(customize) = dialog.cast::<IFileDialogCustomize>() {
             let _ = customize.AddCheckButton(1, w!("Usar esta carpeta por defecto al guardar"), BOOL(0));
         }
-        // `Show` por la vtable heredada del propio `IFileSaveDialog`
-        // (IFileDialog → IModalWindow), sin `QueryInterface`: el puntero
-        // `IModalWindow` que devuelve el shell en este sistema responde
-        // `S_OK` al instante sin abrir ventana, mientras que la entrada
-        // de la vtable del diálogo sí bloquea hasta cerrar el diálogo.
-        let hr = (dialog.vtable().base__.base__.Show)(Interface::as_raw(&dialog), owner);
-        if hr.is_err() {
-            let e: windows::core::Error = hr.into();
+        // `Show` por el `Deref` de `IFileSaveDialog` a `IModalWindow`:
+        // sin `QueryInterface`. Observado en este sistema: un puntero
+        // `IModalWindow` obtenido por `QueryInterface` respondía `S_OK`
+        // al instante sin abrir ventana, mientras que esta entrada sí
+        // bloquea hasta cerrar el diálogo.
+        if let Err(e) = dialog.Show(owner) {
             if e.code() == HRESULT::from_win32(1223) {
                 return SaveAsOutcome::Cancelled;
             }

@@ -61,6 +61,11 @@ struct Ui {
     web_state: bool,
 }
 
+/// Rectángulo de diseño a 96 ppp: (x, y, ancho, alto) lógicos.
+type DesignEntry = (HWND, (i32, i32, i32, i32));
+/// Marco de diseño a 96 ppp de un campo.
+type DesignFrameEntry = (HWND, RECT);
+
 thread_local! {
     static UI: RefCell<Option<Ui>> = const { RefCell::new(None) };
     /// Visión declarada por el servidor, guardada al cargar la lista
@@ -81,9 +86,11 @@ thread_local! {
     static HOVER: RefCell<HashMap<isize, bool>> = RefCell::new(HashMap::new());
     /// La nota inferior es un error (rojo suave) o información (gris).
     static NOTE_ERROR: Cell<bool> = const { Cell::new(false) };
-    /// Al cambiar de escala, (fuente base vieja, fuente base nueva) para
-    /// reaplicarla solo a los hijos que la tenían en `WM_DPICHANGED`.
-    static FONT_SWAP: Cell<(isize, isize)> = const { Cell::new((0, 0)) };
+    /// Rectángulos de diseño a 96 ppp de cada hijo creado: al cambiar de
+    /// escala se vuelve a escalar desde aquí, sin acumular redondeos.
+    static DESIGN: RefCell<Vec<DesignEntry>> = const { RefCell::new(Vec::new()) };
+    /// Marcos de diseño a 96 ppp de cada campo (EDIT o desplegable).
+    static DESIGN_FRAMES: RefCell<Vec<DesignFrameEntry>> = const { RefCell::new(Vec::new()) };
     /// Tarjetas de proveedor de la sección de búsqueda, en el orden del
     /// borrador: nada se guarda hasta pulsar «Guardar».
     static PROVIDERS: RefCell<Vec<ProviderUi>> = const { RefCell::new(Vec::new()) };
@@ -230,15 +237,7 @@ fn layout_providers() {
     let Some(u) = ui() else { return };
     let dpi = u.dpi;
     let s = |v: i32| scale(v, dpi);
-    let (edit_h, edit_y_off) = {
-        let dc = unsafe { CreateCompatibleDC(None) };
-        let old = unsafe { SelectObject(dc, u.font) };
-        let mut tm = TEXTMETRICW::default();
-        let _ = unsafe { GetTextMetricsW(dc, &mut tm) };
-        unsafe { SelectObject(dc, old); let _ = DeleteDC(dc); }
-        let h = (tm.tmHeight * 96 / dpi as i32).max(1);
-        (h, (32 - h) / 2)
-    };
+    let (edit_h, edit_y_off) = edit_metrics(u.font, dpi);
     let move_hwnd = |h: HWND, x: i32, y: i32, w: i32, hgt: i32| unsafe {
         let _ = SetWindowPos(h, HWND_TOP, s(x), s(y), s(w), s(hgt), SWP_NOACTIVATE);
     };
@@ -304,19 +303,179 @@ fn layout_providers() {
     refresh_provider_statuses();
 }
 
+/// Reescala la ventana y todos sus hijos de `old_dpi` a `new_dpi`,
+/// siguiendo el rectángulo sugerido `rect`. Se usa desde `WM_DPICHANGED`
+/// (con el rectángulo y el dpi reales) y desde las pruebas (simulados):
+/// nunca lee `GetDpiForWindow`, así que el cambio es reproducible fuera
+/// de pantalla. No envía mensajes a la ventana dentro de un préstamo de
+/// ningún `RefCell`: se copia todo lo necesario primero.
+fn rescale_to_dpi(hwnd: HWND, new_dpi: u32, rect: RECT) {
+    let Some(old_u) = ui() else { return };
+    if new_dpi == old_u.dpi || new_dpi == 0 {
+        return;
+    }
+    let old_fonts = [old_u.font, old_u.small, old_u.bold, old_u.title_font, old_u.origin_font, old_u.section_font];
+    let new_fonts = make_fonts(new_dpi);
+    let new_fonts_arr = [new_fonts.0, new_fonts.1, new_fonts.2, new_fonts.3, new_fonts.4, new_fonts.5];
+    let designs: Vec<DesignEntry> = DESIGN.with_borrow(|d| d.clone());
+    let design_frames: Vec<DesignFrameEntry> = DESIGN_FRAMES.with_borrow(|v| v.clone());
+    let (provider_fields, provider_owned): (Vec<HWND>, Vec<HWND>) = PROVIDERS.with_borrow(|ps| {
+        let fields: Vec<HWND> = ps.iter().flat_map(|p| p.fields.clone()).collect();
+        let mut owned: Vec<HWND> = Vec::new();
+        for p in ps.iter() {
+            owned.extend([p.header, p.status, p.toggle, p.up, p.down]);
+            owned.extend(p.labels.iter().copied());
+            owned.extend(p.fields.iter().copied());
+            if let Some(h) = p.help { owned.push(h); }
+        }
+        (fields, owned)
+    });
+    // (1) Ventana al rectángulo sugerido y `Ui` a las fuentes nuevas,
+    //     sin borrar las antiguas todavía.
+    let _ = unsafe { SetWindowPos(hwnd, None, rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top, SWP_NOZORDER | SWP_NOACTIVATE) };
+    UI.with_borrow_mut(|state| {
+        if let Some(u) = state.as_mut() {
+            u.dpi = new_dpi;
+            u.font = new_fonts.0;
+            u.small = new_fonts.1;
+            u.bold = new_fonts.2;
+            u.title_font = new_fonts.3;
+            u.origin_font = new_fonts.4;
+            u.section_font = new_fonts.5;
+        }
+    });
+    let (edit_h, edit_y_off) = edit_metrics(new_fonts.0, new_dpi);
+    let move_hwnd = |h: HWND, x: i32, y: i32, w: i32, hgt: i32| unsafe {
+        let _ = SetWindowPos(h, None, scale(x, new_dpi), scale(y, new_dpi), scale(w, new_dpi), scale(hgt, new_dpi), SWP_NOZORDER | SWP_NOACTIVATE);
+    };
+    // (2) EDITs ajenos a proveedores, desde su marco de diseño y con la
+    //     altura de la fuente nueva; su marco se vuelve a escalar igual.
+    let mut skip: Vec<HWND> = vec![old_u.model, old_u.reload_b, old_u.check];
+    for (h, fr) in &design_frames {
+        if provider_fields.contains(h) || *h == old_u.model {
+            continue;
+        }
+        skip.push(*h);
+        move_hwnd(*h, fr.left + 10, fr.top + edit_y_off, fr.right - fr.left - 20, edit_h);
+        let scaled = RECT { left: scale(fr.left, new_dpi), top: scale(fr.top, new_dpi), right: scale(fr.right, new_dpi), bottom: scale(fr.bottom, new_dpi) };
+        FRAMES.with_borrow_mut(|v| {
+            if let Some(entry) = v.iter_mut().find(|(fh, _)| fh == h) {
+                entry.1 = scaled;
+            }
+        });
+    }
+    // (3) Fila del desplegable: anchos medidos con la fuente nueva y
+    //     «Comprobar» dentro de la tarjeta, como al crearla.
+    let (reload_w_logical, check_w_logical) = {
+        let dc = unsafe { CreateCompatibleDC(None) };
+        let widths = (measured_button_width(dc, new_fonts.0, "Actualizar lista", new_dpi, 132), measured_button_width(dc, new_fonts.0, "Comprobar", new_dpi, 84));
+        let _ = unsafe { DeleteDC(dc) };
+        widths
+    };
+    let combo_w = 500 - 12 - reload_w_logical;
+    let combo_h = edit_h + 6;
+    let combo_y = 230 + (32 - combo_h) / 2;
+    move_hwnd(old_u.model, 200, combo_y, combo_w, combo_h);
+    let _ = send(old_u.model, CB_SETITEMHEIGHT, (-1i32) as usize, scale(edit_h, new_dpi) as isize);
+    move_hwnd(old_u.reload_b, 200 + combo_w + 12, 230, reload_w_logical, 32);
+    let frame = RECT { left: scale(200, new_dpi), top: scale(230, new_dpi), right: scale(200 + combo_w, new_dpi), bottom: scale(230 + 32, new_dpi) };
+    FRAMES.with_borrow_mut(|v| {
+        if let Some(entry) = v.iter_mut().find(|(fh, _)| fh == &old_u.model) {
+            entry.1 = frame;
+        }
+    });
+    let card_lay = card_layout(
+        &RECT { left: scale(200, new_dpi), top: scale(286, new_dpi), right: scale(700, new_dpi), bottom: scale(286, new_dpi) + scale(84, new_dpi) },
+        new_dpi,
+        scale(check_w_logical, new_dpi),
+    );
+    let to_logical = |v: i32| v * 96 / new_dpi as i32;
+    move_hwnd(old_u.check, to_logical(card_lay.check.left), to_logical(card_lay.check.top), to_logical(card_lay.check.right - card_lay.check.left), to_logical(card_lay.check.bottom - card_lay.check.top));
+    // (4) Resto de hijos, desde su rectángulo de diseño a 96 ppp.
+    for (h, (x, y, w, hgt)) in &designs {
+        if skip.contains(h) || provider_owned.contains(h) {
+            continue;
+        }
+        move_hwnd(*h, *x, *y, *w, *hgt);
+    }
+    // (5) Proveedores por el orden actual del borrador: `layout_providers`
+    //     recoloca campos, etiquetas y botones y rehace sus marcos.
+    layout_providers();
+    // (6) Fuente nueva equivalente para cada hijo (tabla de 6 pares), con
+    //     la del EDIT interior del desplegable incluida; sin mostrar
+    //     ninguno de los ocultos: `WM_SETFONT` no cambia la visibilidad.
+    let mut targets = all_children(hwnd);
+    let inner = unsafe { FindWindowExW(old_u.model, HWND::default(), w!("EDIT"), None).unwrap_or_default() };
+    if !inner.0.is_null() {
+        targets.push(inner);
+    }
+    for h in targets {
+        let cur = HFONT(send(h, WM_GETFONT, 0, 0) as *mut _);
+        if let Some(pos) = old_fonts.iter().position(|f| *f == cur) {
+            set_font(h, new_fonts_arr[pos]);
+        }
+    }
+    // (7) Solo ahora se liberan las fuentes antiguas y se repinta.
+    for f in old_fonts {
+        let _ = unsafe { DeleteObject(f) };
+    }
+    for h in all_children(hwnd) {
+        let _ = unsafe { InvalidateRect(h, None, true) };
+    }
+    let _ = unsafe { InvalidateRect(hwnd, None, true) };
+}
+
 fn set_font(h: HWND, f: HFONT) {
     send(h, WM_SETFONT, f.0 as usize, 1);
 }
 
-/// Al cambiar de escala: los hijos con la fuente base vieja reciben la
-/// nueva; los que la sobreescribieron (títulos, ayudas…) conservan la
-/// suya hasta que se recrea la ventana.
-extern "system" fn swap_base_font(child: HWND, _: LPARAM) -> BOOL {
-    let (old, new) = FONT_SWAP.with(|c| c.get());
-    if send(child, WM_GETFONT, 0, 0) == old {
-        send(child, WM_SETFONT, new as usize, 1);
+/// Las seis fuentes de la ventana, en el orden de `Ui`:
+/// base, pequeña, negrita, título, origen y sección.
+fn make_fonts(dpi: u32) -> (HFONT, HFONT, HFONT, HFONT, HFONT, HFONT) {
+    (
+        make_font(13, dpi, false),
+        make_font(12, dpi, false),
+        make_font(13, dpi, true),
+        make_font(15, dpi, true),
+        make_font(11, dpi, false),
+        make_font(20, dpi, true),
+    )
+}
+
+/// Altura lógica de un EDIT de una línea y su desplazamiento dentro del
+/// marco de 32 px, según la fuente base: mismo cálculo que al crear.
+fn edit_metrics(font: HFONT, dpi: u32) -> (i32, i32) {
+    let dc = unsafe { CreateCompatibleDC(None) };
+    let old = unsafe { SelectObject(dc, font) };
+    let mut tm = TEXTMETRICW::default();
+    let _ = unsafe { GetTextMetricsW(dc, &mut tm) };
+    unsafe { SelectObject(dc, old); let _ = DeleteDC(dc); }
+    let h = (tm.tmHeight * 96 / dpi as i32).max(1);
+    (h, (32 - h) / 2)
+}
+
+/// Guarda el rectángulo de diseño (lógicos a 96 ppp) de un hijo.
+fn record_design(h: HWND, x: i32, y: i32, w: i32, hgt: i32) {
+    DESIGN.with_borrow_mut(|d| {
+        if let Some(entry) = d.iter_mut().find(|(hw, _)| *hw == h) {
+            entry.1 = (x, y, w, hgt);
+        } else {
+            d.push((h, (x, y, w, hgt)));
+        }
+    });
+}
+
+/// Todos los hijos directos de `hwnd`, visibles o no.
+fn all_children(hwnd: HWND) -> Vec<HWND> {
+    let mut out = Vec::new();
+    unsafe {
+        let mut after = HWND::default();
+        while let Ok(child) = FindWindowExW(hwnd, after, None, None) {
+            after = child;
+            out.push(child);
+        }
     }
-    BOOL(1)
+    out
 }
 
 fn apply_dark(hwnd: HWND) {
@@ -759,16 +918,14 @@ fn open_impl(owner: HWND, force_dpi: Option<u32>, offscreen: bool) {
         };
         apply_dark(hwnd);
         send(hwnd, WM_SETICON, ICON_SMALL as usize, icon(s(16)).0 as isize);
-        let font = make_font(13, dpi, false);
-        let small = make_font(12, dpi, false);
-        let bold = make_font(13, dpi, true);
-        let title_font = make_font(15, dpi, true);
-        let origin_font = make_font(11, dpi, false);
-        let section_font = make_font(20, dpi, true);
+        DESIGN.with_borrow_mut(|v| v.clear());
+        DESIGN_FRAMES.with_borrow_mut(|v| v.clear());
+        let (font, small, bold, title_font, origin_font, section_font) = make_fonts(dpi);
         let child = |class: PCWSTR, text: &str, style: u32, ex: u32, id: usize, x: i32, y: i32, w: i32, h: i32| {
             let t = wide(text);
             let c = CreateWindowExW(WINDOW_EX_STYLE(ex), class, PCWSTR(t.as_ptr()), WS_CHILD | WS_VISIBLE | WINDOW_STYLE(style), s(x), s(y), s(w), s(h), hwnd, HMENU(id as *mut _), instance(), None).unwrap_or_default();
             set_font(c, font);
+            record_design(c, x, y, w, h);
             c
         };
         // Título de sección (20 semibold) y ayuda (12, MUTED).
@@ -792,21 +949,13 @@ fn open_impl(owner: HWND, force_dpi: Option<u32>, offscreen: bool) {
         };
         // Un EDIT de una línea no centra el texto: altura exacta de la
         // fuente (tmHeight) y centrado dentro del marco de 32 px.
-        let (edit_h, edit_y_off) = {
-            let dc = CreateCompatibleDC(None);
-            let old = SelectObject(dc, font);
-            let mut tm = TEXTMETRICW::default();
-            let _ = GetTextMetricsW(dc, &mut tm);
-            SelectObject(dc, old);
-            let _ = DeleteDC(dc);
-            let h = (tm.tmHeight * 96 / dpi as i32).max(1);
-            (h, (32 - h) / 2)
-        };
+        let (edit_h, edit_y_off) = edit_metrics(font, dpi);
         // EDIT sin borde dentro de un marco de 32 px (10 px de margen
         // interior, centrado en vertical): el padre dibuja el marco.
         let field = |m: &mut Vec<HWND>, text: &str, style: u32, ex: u32, x: i32, y: i32, w: i32| {
             let h = child(w!("EDIT"), text, style, ex, 0, x + 10, y + edit_y_off, w - 20, edit_h);
             FRAMES.with_borrow_mut(|v| v.push((h, RECT { left: s(x), top: s(y), right: s(x + w), bottom: s(y + 32) })));
+            DESIGN_FRAMES.with_borrow_mut(|v| v.push((h, RECT { left: x, top: y, right: x + w, bottom: y + 32 })));
             m.push(h);
             h
         };
@@ -845,6 +994,7 @@ fn open_impl(owner: HWND, force_dpi: Option<u32>, offscreen: bool) {
         let model = child(w!("COMBOBOX"), "", tab | WS_VSCROLL.0 | (CBS_DROPDOWN | CBS_AUTOHSCROLL) as u32, 0, 0, 200, combo_y, combo_w, combo_h);
         m.push(model);
         FRAMES.with_borrow_mut(|v| v.push((model, RECT { left: s(200), top: s(230), right: s(200 + combo_w), bottom: s(230 + 32) })));
+        DESIGN_FRAMES.with_borrow_mut(|v| v.push((model, RECT { left: 200, top: 230, right: 200 + combo_w, bottom: 230 + 32 })));
         if SetWindowTheme(model, w!("DarkMode_CFD"), None).is_err() {
             let _ = SetWindowTheme(model, w!("DarkMode_Explorer"), None);
         }
@@ -868,6 +1018,7 @@ fn open_impl(owner: HWND, force_dpi: Option<u32>, offscreen: bool) {
         let t = wide("");
         let card = CreateWindowExW(WINDOW_EX_STYLE(0), CARD_CLASS, PCWSTR(t.as_ptr()), WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS, s(200), s(286), s(500), s(84), hwnd, None, instance(), None).unwrap_or_default();
         m.push(card);
+        record_design(card, 200, 286, 500, 84);
         // card_layout devuelve píxeles físicos: se pasan a lógicos con el
         // factor dpi/96 (sin restar nada) y `child` los vuelve a escalar.
         let card_lay = card_layout(&RECT { left: s(200), top: s(286), right: s(700), bottom: s(286) + s(84) }, dpi, s(check_w_logical));
@@ -904,6 +1055,7 @@ fn open_impl(owner: HWND, force_dpi: Option<u32>, offscreen: bool) {
         let field_second = |m: &mut Vec<HWND>, text: &str, style: u32, ex: u32, y: i32| {
             let h = child(w!("EDIT"), text, style, ex, 0, 452 + 10, y + edit_y_off, 248 - 20, edit_h);
             FRAMES.with_borrow_mut(|v| v.push((h, RECT { left: s(452), top: s(y), right: s(452 + 248), bottom: s(y + 32) })));
+            DESIGN_FRAMES.with_borrow_mut(|v| v.push((h, RECT { left: 452, top: y, right: 700, bottom: y + 32 })));
             m.push(h);
             h
         };
@@ -1547,41 +1699,11 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 return LRESULT(0);
             }
             WM_DPICHANGED => {
-                // Sin esto `Ui.dpi` quedaba fijado al abrir y las
-                // fuentes y el dibujo se quedaban con la escala vieja.
-                let r = &*(lp.0 as *const RECT);
-                let _ = SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
-                if let Some(u) = ui() {
-                    let new_dpi = GetDpiForWindow(hwnd);
-                    if new_dpi != u.dpi {
-                        let fonts = (
-                            make_font(13, new_dpi, false),
-                            make_font(12, new_dpi, false),
-                            make_font(13, new_dpi, true),
-                            make_font(15, new_dpi, true),
-                            make_font(11, new_dpi, false),
-                            make_font(20, new_dpi, true),
-                        );
-                        let old = (u.font, u.small, u.bold, u.title_font, u.origin_font, u.section_font);
-                        UI.with_borrow_mut(|ui| {
-                            if let Some(u) = ui {
-                                u.dpi = new_dpi;
-                                u.font = fonts.0;
-                                u.small = fonts.1;
-                                u.bold = fonts.2;
-                                u.title_font = fonts.3;
-                                u.origin_font = fonts.4;
-                                u.section_font = fonts.5;
-                            }
-                        });
-                        for f in [old.0, old.1, old.2, old.3, old.4, old.5] {
-                            let _ = DeleteObject(f);
-                        }
-                        FONT_SWAP.with(|c| c.set((old.0.0 as isize, fonts.0.0 as isize)));
-                        let _ = EnumChildWindows(hwnd, Some(swap_base_font), LPARAM(0));
-                        let _ = InvalidateRect(hwnd, None, true);
-                    }
-                }
+                // El rectángulo sugerido y el dpi ya actualizados: el
+                // reescalado completo (fuentes, hijos y marcos) vive en
+                // `rescale_to_dpi`.
+                let r = *(lp.0 as *const RECT);
+                rescale_to_dpi(hwnd, GetDpiForWindow(hwnd), r);
                 return LRESULT(0);
             }
             WM_DESTROY => {
@@ -1604,6 +1726,8 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 PROVIDERS.with_borrow_mut(|v| v.clear());
                 PROVIDER_STATUS_COLOR.with_borrow_mut(|v| v.clear());
                 FRAMES.with_borrow_mut(|v| v.clear());
+                DESIGN.with_borrow_mut(|v| v.clear());
+                DESIGN_FRAMES.with_borrow_mut(|v| v.clear());
                 HELP.with_borrow_mut(|v| v.clear());
                 return LRESULT(0);
             }
@@ -1796,6 +1920,151 @@ mod tests {
             let _ = MapWindowPoints(HWND::default(), parent, &mut pts);
             RECT { left: pts[0].x, top: pts[0].y, right: pts[1].x, bottom: pts[1].y }
         }
+    }
+
+    /// (Altura de la fuente de `h` y si `GetObjectW` la acepta: una fuente
+    /// ya borrada devuelve 0.)
+    fn font_info(h: HWND) -> (i32, bool) {
+        let f = HFONT(send(h, WM_GETFONT, 0, 0) as *mut _);
+        if f.0.is_null() {
+            // Sin fuente asignada (la tarjeta de visión): no es una fuente
+            // borrada.
+            return (0, true);
+        }
+        let mut lf = LOGFONTW::default();
+        let n = unsafe { GetObjectW(f, size_of::<LOGFONTW>() as i32, Some(&mut lf as *mut LOGFONTW as *mut _)) };
+        (if n > 0 { lf.lfHeight } else { 0 }, n > 0)
+    }
+
+    /// Todos los hijos directos en un orden determinista: navegación,
+    /// secciones en el orden de creación y nota/guardar/cancelar.
+    /// `layout_providers` cambia el orden Z, no este orden.
+    fn ordered_handles() -> Vec<HWND> {
+        let u = ui().unwrap();
+        let mut v: Vec<HWND> = vec![u.nav[0], u.nav[1], u.nav[2]];
+        SECTIONS.with_borrow(|secs| {
+            for sec in secs.iter() {
+                for h in sec.iter() {
+                    if !v.contains(h) {
+                        v.push(*h);
+                    }
+                }
+            }
+        });
+        for h in [u.note, u.save_b, u.cancel_b] {
+            if !v.contains(&h) {
+                v.push(h);
+            }
+        }
+        v
+    }
+
+    struct Snap {
+        rect: RECT,
+        font_h: i32,
+        font_ok: bool,
+        visible: bool,
+    }
+
+    /// Rectángulo de cliente, altura de fuente y visibilidad de cada hijo
+    /// (también los ocultos) más el EDIT interior del desplegable, cuyo
+    /// rectángulo es relativo al desplegable.
+    fn snapshot(hwnd: HWND) -> Vec<Snap> {
+        let mut out: Vec<Snap> = ordered_handles()
+            .iter()
+            .map(|h| {
+                let (font_h, font_ok) = font_info(*h);
+                Snap { rect: client_rect(hwnd, *h), font_h, font_ok, visible: unsafe { IsWindowVisible(*h).as_bool() } }
+            })
+            .collect();
+        let u = ui().unwrap();
+        let inner = unsafe { FindWindowExW(u.model, HWND::default(), w!("EDIT"), None).unwrap_or_default() };
+        if !inner.0.is_null() {
+            let (font_h, font_ok) = font_info(inner);
+            out.push(Snap { rect: client_rect(u.model, inner), font_h, font_ok, visible: true });
+        }
+        out
+    }
+
+    fn suggested_rect(new_dpi: u32) -> RECT {
+        let old_dpi = ui().unwrap().dpi;
+        let mut r = RECT::default();
+        unsafe { assert!(GetWindowRect(window(), &mut r).is_ok()) };
+        RECT {
+            left: r.left,
+            top: r.top,
+            right: r.left + (r.right - r.left) * new_dpi as i32 / old_dpi as i32,
+            bottom: r.top + (r.bottom - r.top) * new_dpi as i32 / old_dpi as i32,
+        }
+    }
+
+    fn assert_close(a: i32, b: i32, what: &str) {
+        assert!((a - b).abs() <= 2, "{what}: {a} frente a {b} (tolerancia 2 px)");
+    }
+
+    fn assert_equivalent(from: u32, to: u32, reorder: bool) {
+        write_fictional_config(None);
+        open_impl(HWND::default(), Some(from), true);
+        let hwnd = window();
+        if reorder {
+            PROVIDERS.with_borrow_mut(|v| v.swap(0, 2));
+            layout_providers();
+        }
+        rescale_to_dpi(hwnd, to, suggested_rect(to));
+        let after = snapshot(hwnd);
+        for (i, s) in after.iter().enumerate() {
+            assert!(s.font_ok, "tras {from}->{to} (reordenar={reorder}) el hijo {i} devuelve una fuente borrada");
+        }
+        unsafe { let _ = DestroyWindow(hwnd); };
+        write_fictional_config(None);
+        open_impl(HWND::default(), Some(to), true);
+        if reorder {
+            PROVIDERS.with_borrow_mut(|v| v.swap(0, 2));
+            layout_providers();
+        }
+        let reference = snapshot(window());
+        unsafe { let _ = DestroyWindow(window()); };
+        assert_eq!(after.len(), reference.len(), "{from}->{to} (reordenar={reorder}): distinto número de hijos");
+        for (i, (a, r)) in after.iter().zip(reference.iter()).enumerate() {
+            assert_eq!(a.visible, r.visible, "{from}->{to} (reordenar={reorder}) hijo {i}: el reescalado cambió la visibilidad");
+            assert_close(a.rect.left, r.rect.left, &format!("{from}->{to} (reordenar={reorder}) hijo {i} left"));
+            assert_close(a.rect.top, r.rect.top, &format!("{from}->{to} (reordenar={reorder}) hijo {i} top"));
+            assert_close(a.rect.right, r.rect.right, &format!("{from}->{to} (reordenar={reorder}) hijo {i} right"));
+            assert_close(a.rect.bottom, r.rect.bottom, &format!("{from}->{to} (reordenar={reorder}) hijo {i} bottom"));
+            assert_close(a.font_h, r.font_h, &format!("{from}->{to} (reordenar={reorder}) hijo {i} altura de fuente"));
+        }
+    }
+
+    #[test]
+    fn rescale_to_dpi_equivale_a_abrir_directo_en_el_otro_dpi() {
+        let _guard = test_guard();
+        assert_equivalent(96, 144, false);
+        assert_equivalent(144, 96, false);
+        assert_equivalent(96, 144, true);
+        assert_equivalent(144, 96, true);
+    }
+
+    #[ignore = "genera PNG de Ajustes tras un cambio de dpi en target/ui"]
+    #[test]
+    fn settings_dpi_screenshots() {
+        let _guard = test_guard();
+        let dir = std::path::Path::new("target/ui");
+        write_fictional_config(None);
+        open_impl(HWND::default(), Some(96), true);
+        let hwnd = window();
+        show_section(SECTION_BUSQUEDA);
+        rescale_to_dpi(hwnd, 144, suggested_rect(144));
+        unsafe { let _ = UpdateWindow(hwnd); };
+        capture_png(hwnd, &dir.join("ajustes-dpi-96a144.png"));
+        unsafe { let _ = DestroyWindow(hwnd); };
+        write_fictional_config(None);
+        open_impl(HWND::default(), Some(144), true);
+        let hwnd = window();
+        show_section(SECTION_BUSQUEDA);
+        rescale_to_dpi(hwnd, 96, suggested_rect(96));
+        unsafe { let _ = UpdateWindow(hwnd); };
+        capture_png(hwnd, &dir.join("ajustes-dpi-144a96.png"));
+        unsafe { let _ = DestroyWindow(hwnd); };
     }
 
     #[ignore = "genera PNG de las capturas de interfaz en target/ui"]

@@ -243,6 +243,46 @@ def wait_exact_file(path,expected,t=8):
         diag='vacío' if not d else f'contenido distinto ({len(d)} != {len(expected)} bytes)'
         time.sleep(.03)
     return False,diag
+def png_dims(data):
+    # (ancho, alto) solo si el PNG está completo: cabecera válida,
+    # IHDR de 13 bytes, chunks sin truncar y un IEND final. Devuelve
+    # None si falta algo: `write_unique_png` crea el fichero vacío
+    # antes de escribir, así que un `read()[16:20]` a mitad de
+    # escritura podría lanzar o leer un ancho sin sentido.
+    try:
+        if len(data)<33 or data[:8]!=b'\x89PNG\r\n\x1a\n':return None
+        ln,typ=struct.unpack('>I4s',data[8:16])
+        if typ!=b'IHDR' or ln!=13:return None
+        w,h=struct.unpack('>II',data[16:24])
+        if w<=0 or h<=0:return None
+        pos=8
+        while pos+8<=len(data):
+            ln=struct.unpack('>I',data[pos:pos+4])[0];typ=data[pos+4:pos+8]
+            if ln>len(data)-(pos+8+4):return None
+            pos+=8+ln+4
+            if typ==b'IEND':return w,h
+        return None
+    except (struct.error,IndexError):return None
+def complete_png_file(path,min_width=0):
+    # Dimensiones si `path` es un PNG completo con ancho > min_width.
+    try:d=open(path,'rb').read()
+    except OSError:return None
+    dims=png_dims(d)
+    return dims if dims and dims[0]>min_width else None
+def wait_complete_png(path,min_width=0,t=8):
+    # Espera a un PNG completo (ver `png_dims`), tolerando OSError;
+    # devuelve (ok, diagnóstico o «ancho x alto»).
+    fin=time.time()+t;diag='no existe'
+    while time.time()<fin:
+        try:d=open(path,'rb').read()
+        except FileNotFoundError:diag='no existe';time.sleep(.03);continue
+        except OSError as e:diag=f'no legible: {e}';time.sleep(.03);continue
+        dims=png_dims(d)
+        if dims is None:diag='PNG incompleto o sin IEND'
+        elif dims[0]<=min_width:diag=f'ancho {dims[0]} <= {min_width}'
+        else:return True,f'{dims[0]}x{dims[1]}'
+        time.sleep(.03)
+    return False,diag
 def window_pid(h):
     p=C.c_uint();u.GetWindowThreadProcessId(h,C.byref(p));return p.value
 def app_pid():
@@ -451,9 +491,17 @@ def clipboard_corners():
     return (dw,dh)==(pw,ph) and corners(dpx,dw,dh)==corners(ppx,pw,ph),corners(dpx,dw,dh),(dw,dh),(pw,ph)
 def png_corners(data):
     w,h,px=png_pixels(data);return w,h,[px(0,0),px(w-1,0),px(0,h-1),px(w-1,h-1)]
+def model_combo(st):
+    # El combo de modelo contiene los ids del servidor simulado
+    # (vis, txt, decl, falso, unv): se reconoce por «vis», no por ser
+    # el primer COMBOBOX (el de idioma también es hijo directo).
+    for c in children(st,'COMBOBOX'):
+        if u.SendMessageW(c,CB_FINDSTRINGEXACT,0xFFFFFFFF,C.create_unicode_buffer('vis'))>=0:return c
+    return None
 def set_model(st,name):
     # Busca la entrada por su texto, nunca por un índice fijo.
-    model=children(st,'COMBOBOX')[0]
+    model=model_combo(st)
+    if not model:check(f'ajustes: modelo {name} encontrado en la lista',False,'combo de modelo no localizado');return
     idx=u.SendMessageW(model,CB_FINDSTRINGEXACT,0xFFFFFFFF,C.create_unicode_buffer(name))
     if idx<0:
         for i in range(u.SendMessageW(model,CB_GETCOUNT,0,0)):
@@ -463,10 +511,11 @@ def set_model(st,name):
     u.SendMessageW(model,CB_SETCURSEL,idx,0);time.sleep(.05)
     u.PostMessageW(st,WM_COMMAND,CBN_SELCHANGE<<16,model) # WM_COMMAND / CBN_SELCHANGE (settings.rs)
 def lang_combo(st):
-    # El combo de idioma (en «Captura y chat») tiene 4 entradas:
-    # Sistema/English/Español/Galego; el de modelo, más.
+    # El combo de idioma (en «Captura y chat») contiene «English»:
+    # se reconoce por esa entrada, no por tener 4 (el de modelo
+    # podría tener el mismo recuento).
     for c in children(st,'COMBOBOX'):
-        if u.SendMessageW(c,CB_GETCOUNT,0,0)==4:return c
+        if u.SendMessageW(c,CB_FINDSTRINGEXACT,0xFFFFFFFF,C.create_unicode_buffer('English'))>=0:return c
     return None
 def set_language(st,name):
     # Busca por texto, nunca por un índice fijo.
@@ -527,7 +576,17 @@ def press_and_highlight(hwin,hmenu,target,max_press):
 def menu_windows():return find_top('#32768')
 def card_title(st):
     c=vision_card(st);return txt(c) if c else ''
-def read_cfg():return json.load(open(os.path.join(data,'config.json'),encoding='utf8'))
+def read_cfg():
+    # `Config::save` pasa por `write_atomic` (renombre), así que el
+    # JSON nunca queda a medias, pero la lectura puede coincidir con
+    # el reemplazo o un bloqueo transitorio: se reintenta y, si al
+    # final no se pudo leer, se devuelve {} para que los `check` que
+    # lo usan en sus argumentos fallen con diagnóstico en vez de
+    # lanzar y abortar toda la e2e.
+    for _ in range(30):
+        try:return json.load(open(os.path.join(data,'config.json'),encoding='utf8'))
+        except (OSError,ValueError):time.sleep(.03)
+    return {}
 convs=lambda:[json.load(open(f,encoding='utf8')) for f in sorted(glob.glob(data+'/history/*.json'))]
 u.SetWindowLongPtrW.argtypes=[C.c_void_p,C.c_int,C.c_ssize_t];u.SetWindowLongPtrW.restype=C.c_ssize_t
 def selftest_dialog_search():
@@ -600,16 +659,15 @@ try:
     check('fila de captura: botones activados con captura',all(u.IsWindowEnabled(b) and u.GetDlgCtrlID(b)==i for b,i in ((save_btns().get('Guardar'),ID_SAVE),(save_btns().get('Guardar como…'),ID_SAVE_AS),(save_btns().get('Copiar'),ID_COPY_CAPTURE))),str({k:u.GetDlgCtrlID(v) for k,v in save_btns().items()}))
     def saved_pngs():return sorted(glob.glob(guardados+'/Captura *.png'))
     u.PostMessageW(chat(),WM_COMMAND,BN_CLICKED<<16|ID_SAVE,save_btns()['Guardar'])
-    def _png8(p):
-        try:return open(p,'rb').read(8)==b'\x89PNG\r\n\x1a\n'
-        except OSError:return False
-    check('Guardar escribe PNG en save_dir',wait(lambda:len(saved_pngs())==1 and _png8(saved_pngs()[0])),str(saved_pngs()))
+    check('Guardar escribe PNG en save_dir',wait(lambda:len(saved_pngs())==1 and complete_png_file(saved_pngs()[0]) is not None),str(saved_pngs()))
     shot(chat(),'guardada.png') # Con el aviso «Guardada en …» en la barra de estado.
-    try:primero=open(saved_pngs()[0],'rb').read() if saved_pngs() else b''
+    try:ok_p,_=wait_complete_png(saved_pngs()[0]) if saved_pngs() else (False,'');primero=open(saved_pngs()[0],'rb').read() if ok_p and saved_pngs() else b''
     except OSError:primero=b''
     u.PostMessageW(chat(),WM_COMMAND,BN_CLICKED<<16|ID_SAVE,save_btns()['Guardar'])
     def _same_first():
-        try:return len(saved_pngs())==2 and open(saved_pngs()[0],'rb').read()==primero
+        try:
+            ps=saved_pngs()
+            return len(ps)==2 and complete_png_file(ps[0]) is not None and complete_png_file(ps[1]) is not None and open(ps[0],'rb').read()==primero and open(ps[1],'rb').read()==primero
         except OSError:return False
     check('Guardar sin sobrescribir: segundo fichero distinto',wait(_same_first),str(saved_pngs()))
     check('Guardar: el aviso no pisa el historial',len(convs())==1)
@@ -692,10 +750,12 @@ try:
             check('captura ancha responde',wait(lambda:'para más datos' in view() and idle()),view())
             antes=set(glob.glob(as_dir+'/*.png'))
             u.PostMessageW(chat(),WM_COMMAND,BN_CLICKED<<16|ID_SAVE,save_btns()['Guardar'])
-            nuevos=wait(lambda:set(glob.glob(as_dir+'/*.png'))-antes,t=8)
             cid=convs()[-1].get('id','') if convs() else ''
             full_path=os.path.join(data,'history',cid+'-full.png')
-            check('captura ancha: Guardar conserva el tamaño original y existe -full.png',bool(nuevos) and any(struct.unpack('>I',open(p,'rb').read()[16:20])[0]>1568 for p in nuevos) and os.path.isfile(full_path),f'nuevos={nuevos} full={full_path}')
+            def _ancha_ok():
+                nuevos=set(glob.glob(as_dir+'/*.png'))-antes
+                return bool(nuevos) and any(complete_png_file(p,min_width=1568) is not None for p in nuevos) and complete_png_file(full_path,min_width=1568) is not None
+            check('captura ancha: Guardar conserva el tamaño original y existe -full.png',bool(wait(_ancha_ok,t=8)),f'nuevos={sorted(set(glob.glob(as_dir+"/*.png"))-antes)} full={full_path}')
         finally:
             tk3.kill()
     else:
@@ -835,8 +895,10 @@ try:
         check('idioma en: botones del chat en inglés sin reiniciar',wait(lambda:vis() and {'Send','Save','Save as…','Copy','New screenshot'}<=set(txt(b) for b in children(chat(),'Button'))),str([txt(b) for b in children(chat(),'Button')] if vis() else None))
     p=C.POINTER(C.c_char);u.PostMessageW(main,WM_DESTROY,0,0);check('sale limpia',wait(lambda:app.poll()==0))
     conf('');app=subprocess.Popen([exe],env={**os.environ,'LOCALCOMPANION_DATA':data});st=wait(lambda:find_one('LocalCompanionSettings'));check('sin modelo abre Ajustes',st);time.sleep(.8);shot(st,'settings.png')
-    model=children(st,'COMBOBOX')[0]
-    check('ajustes: lista de modelos cargada',wait(lambda:u.SendMessageW(model,CB_GETCOUNT,0,0)>=3))
+    model=model_combo(st)
+    # El servidor simulado devuelve 5 modelos (vis, txt, decl, falso,
+    # unv); se exige el recuento exacto, no solo «al menos 3».
+    check('ajustes: lista de modelos cargada',bool(model) and bool(wait(lambda:model and u.SendMessageW(model,CB_GETCOUNT,0,0)==5)))
     # Orden del servidor simulado: vis (text+image), txt (sin declarar nada),
     # decl (solo text). vis -> Tiene visión; txt y decl -> Visión sin
     # confirmar (decl se comprobará en la primera captura).
@@ -865,7 +927,7 @@ try:
     u.PostMessageW(st,WM_COMMAND,1,by_text(st,'Button','Guardar'))
     check('ajustes: Guardar cierra Ajustes tras reordenar',wait(lambda:not find_one('LocalCompanionSettings')))
     check('ajustes: reordenar guarda search_providers',[p['id'] for p in read_cfg().get('search_providers',[])]==['tavily','camofox','firecrawl'],str(read_cfg().get('search_providers')))
-    saved_provs=read_cfg()['search_providers']
+    saved_provs=read_cfg().get('search_providers',[])
     app.kill();wait(lambda:app.poll() is not None)
     conf('',search_providers=saved_provs);app=subprocess.Popen([exe],env={**os.environ,'LOCALCOMPANION_DATA':data})
     st=wait(lambda:find_one('LocalCompanionSettings'));check('sin modelo reabre Ajustes tras reordenar',st);time.sleep(.5)

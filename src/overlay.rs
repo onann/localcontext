@@ -102,7 +102,8 @@ pub fn open(owner: HWND) {
         let font = make_font(15, system_dpi(), true);
         OWNER.set(owner);
         STATE.set(Some(State { bright, back: None, font, origin: POINT { x, y }, start: None, sel: RECT::default() }));
-        match CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, CLASS, w!("Selecciona una zona"), WS_POPUP, x, y, w, h, None, None, instance(), None) {
+        let title_w = crate::util::wide(crate::i18n::t_current(crate::i18n::Key::SelectArea));
+        match CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, CLASS, PCWSTR(title_w.as_ptr()), WS_POPUP, x, y, w, h, None, None, instance(), None) {
             Ok(hwnd) => {
                 let _ = ShowWindow(hwnd, SW_SHOW);
                 let _ = SetForegroundWindow(hwnd);
@@ -274,9 +275,9 @@ pub fn is_open() -> bool {
     STATE.with_borrow(|s| s.is_some())
 }
 
-/// Texto de ayuda del selector en español, el único idioma de la app en
-/// esta rama. Las capturas de demostración reciben el texto como
-/// parámetro para poder regenerarlas cuando la app tenga selector.
+/// Texto de ayuda del selector en español, solo para las capturas de
+/// demostración: la app usa `i18n::Key::DragToSelect`.
+#[cfg(test)]
 pub const HINT_ES: &str = "Arrastra para seleccionar   ·   Esc para cancelar";
 
 /// Pinta el rectángulo sucio en el DC de destino por bandas de `BAND_H`
@@ -375,7 +376,7 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     }
                     let Some(back) = s.back.as_mut() else { return };
                     let bright = &mut s.bright;
-                    paint_bands(dc, r, bright, back, s.font, origin, sel, HINT_ES);
+                    paint_bands(dc, r, bright, back, s.font, origin, sel, crate::i18n::t_current(crate::i18n::Key::DragToSelect));
                 });
                 let _ = EndPaint(hwnd, &ps);
                 return LRESULT(0);
@@ -799,7 +800,8 @@ mod tests {
     #[test]
     fn demo_desktop_frames() {
         // Idioma de la demostración: `LC_DEMO_LANG=es|en` (por defecto es).
-        // La tabla solo alimenta a las capturas; la app usa `HINT_ES`.
+        // La tabla solo alimenta a las capturas; la app usa
+        // `i18n::Key::DragToSelect`.
         let (dir, hint, lang) = match std::env::var("LC_DEMO_LANG").as_deref().unwrap_or("es") {
             "en" => ("target/ui/demo-en", "Drag to select   ·   Esc to cancel", "en"),
             other => {

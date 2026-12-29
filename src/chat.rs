@@ -280,8 +280,9 @@ fn destroy_chat() {
 pub fn start(owner: HWND, img: Image, rect: RECT) {
     let cfg = Config::load();
     open(owner, Conversation::new(), Arc::new(Shot::new(img)), Some(rect));
-    if !cfg.auto_prompt.trim().is_empty() {
-        ask(cfg.auto_prompt, true);
+    let auto = crate::i18n::effective_auto_prompt(&cfg);
+    if !auto.trim().is_empty() {
+        ask(auto, true);
     }
 }
 
@@ -375,20 +376,20 @@ fn open(owner: HWND, conv: Conversation, shot: Arc<Shot>, near: Option<RECT>) {
 
 fn idle_status() -> String {
     let m = Config::load().model;
-    if m.is_empty() { "Sin modelo: elígelo en Ajustes".into() } else { m }
+    if m.is_empty() { crate::i18n::t_current(crate::i18n::Key::IdleNoModel).into() } else { m }
 }
 
 fn message_rtf(m: &Message, template: &str, final_text: bool) -> String {
     if m.role == "user" {
         // En los mensajes del usuario no hay enlaces de palabras clave.
-        md::label("Tú") + &md::plain(&m.text, md::TEXT)
+        md::label(crate::i18n::t_current(crate::i18n::Key::You)) + &md::plain(&m.text, md::TEXT)
     } else {
         let body = if m.direct {
             md::render_with_literal(&m.text, template, final_text, &m.sources)
         } else {
             md::render_with(&m.text, template, final_text, &m.sources)
         };
-        md::label("Companion") + &body
+        md::label(crate::i18n::t_current(crate::i18n::Key::Companion)) + &body
     }
 }
 
@@ -411,21 +412,30 @@ fn create(owner: HWND, conv: &Conversation) -> Option<()> {
         };
         let view = child(w!("RICHEDIT50W"), w!(""), WS_VSCROLL.0 | (ES_MULTILINE | ES_READONLY) as u32, 0).ok()?;
         let input = child(w!("EDIT"), w!(""), WS_TABSTOP.0 | (ES_MULTILINE | ES_AUTOVSCROLL) as u32, ID_INPUT).ok()?;
-        let send_b = child(w!("BUTTON"), w!("Enviar"), WS_TABSTOP.0 | BS_OWNERDRAW as u32, ID_SEND).ok()?;
-        let again = child(w!("BUTTON"), w!("Nueva captura"), WS_TABSTOP.0 | BS_OWNERDRAW as u32, ID_NEW).ok()?;
+        // Títulos iniciales en el idioma actual; `retext_buttons()` los
+        // vuelve a fijar (y los actualiza al cambiar el idioma).
+        let send_w = crate::util::wide(crate::i18n::t_current(crate::i18n::Key::Send));
+        let again_w = crate::util::wide(crate::i18n::t_current(crate::i18n::Key::NewCapture));
+        let translate_w = crate::util::wide(crate::i18n::t_current(crate::i18n::Key::Translate));
+        let sel_w = crate::util::wide(crate::i18n::t_current(crate::i18n::Key::SearchInBrowser));
+        let save_w = crate::util::wide(crate::i18n::t_current(crate::i18n::Key::Save));
+        let save_as_w = crate::util::wide(crate::i18n::t_current(crate::i18n::Key::SaveAs));
+        let copy_w = crate::util::wide(crate::i18n::t_current(crate::i18n::Key::Copy));
+        let send_b = child(w!("BUTTON"), PCWSTR(send_w.as_ptr()), WS_TABSTOP.0 | BS_OWNERDRAW as u32, ID_SEND).ok()?;
+        let again = child(w!("BUTTON"), PCWSTR(again_w.as_ptr()), WS_TABSTOP.0 | BS_OWNERDRAW as u32, ID_NEW).ok()?;
         let translate_btn = CreateWindowExW(
-            WINDOW_EX_STYLE(0), w!("BUTTON"), w!("Traducir"),
+            WINDOW_EX_STYLE(0), w!("BUTTON"), PCWSTR(translate_w.as_ptr()),
             WINDOW_STYLE(WS_CHILD.0 | BS_OWNERDRAW as u32), 0, 0, 10, 10, hwnd, HMENU(ID_TRANSLATE as *mut _), instance(), None,
         ).ok()?;
         // Botón flotante de selección: sin WS_VISIBLE ni tabulación, para no
         // robar el foco; se muestra con SWP_NOACTIVATE.
         let sel_btn = CreateWindowExW(
-            WINDOW_EX_STYLE(0), w!("BUTTON"), w!("Buscar en el navegador"),
+            WINDOW_EX_STYLE(0), w!("BUTTON"), PCWSTR(sel_w.as_ptr()),
             WINDOW_STYLE(WS_CHILD.0 | BS_OWNERDRAW as u32), 0, 0, 10, 10, hwnd, HMENU(ID_SEL as *mut _), instance(), None,
         ).ok()?;
-        let save_btn = child(w!("BUTTON"), w!("Guardar"), WS_TABSTOP.0 | BS_OWNERDRAW as u32, ID_SAVE).ok()?;
-        let save_as_btn = child(w!("BUTTON"), w!("Guardar como…"), WS_TABSTOP.0 | BS_OWNERDRAW as u32, ID_SAVE_AS).ok()?;
-        let copy_btn = child(w!("BUTTON"), w!("Copiar"), WS_TABSTOP.0 | BS_OWNERDRAW as u32, ID_COPY_CAPTURE).ok()?;
+        let save_btn = child(w!("BUTTON"), PCWSTR(save_w.as_ptr()), WS_TABSTOP.0 | BS_OWNERDRAW as u32, ID_SAVE).ok()?;
+        let save_as_btn = child(w!("BUTTON"), PCWSTR(save_as_w.as_ptr()), WS_TABSTOP.0 | BS_OWNERDRAW as u32, ID_SAVE_AS).ok()?;
+        let copy_btn = child(w!("BUTTON"), PCWSTR(copy_w.as_ptr()), WS_TABSTOP.0 | BS_OWNERDRAW as u32, ID_COPY_CAPTURE).ok()?;
         let _ = SetWindowTheme(view, w!("DarkMode_Explorer"), None);
         let _ = SetWindowSubclass(input, Some(input_proc), 1, 0);
         let _ = SetWindowSubclass(view, Some(view_proc), 1, 0);
@@ -445,6 +455,7 @@ fn create(owner: HWND, conv: &Conversation) -> Option<()> {
             search_template: Config::load().browser_search_url,
             sel_range: CHARRANGE::default(), sel_text: String::new(),
         }));
+        retext_buttons();
         fonts();
         if let Some(r) = SAVED_RECT.with(|s| s.borrow_mut().take()) {
             let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
@@ -571,9 +582,9 @@ fn capture_button_rects(l: i32, dpi: u32) -> (RECT, RECT, RECT) {
     let s = |v| scale(v, dpi);
     let (top, bottom) = (s(10), s(38));
     let gap = s(8);
-    let w1 = capture_button_width("Guardar", dpi);
-    let w2 = capture_button_width("Guardar como…", dpi);
-    let w3 = capture_button_width("Copiar", dpi);
+    let w1 = capture_button_width(crate::i18n::t_current(crate::i18n::Key::Save), dpi);
+    let w2 = capture_button_width(crate::i18n::t_current(crate::i18n::Key::SaveAs), dpi);
+    let w3 = capture_button_width(crate::i18n::t_current(crate::i18n::Key::Copy), dpi);
     (
         RECT { left: l, top, right: l + w1, bottom },
         RECT { left: l + w1 + gap, top, right: l + w1 + gap + w2, bottom },
@@ -699,7 +710,11 @@ fn refresh_translate_button(text: &str) {
         if c.cancel.is_some() || c.translate_used {
             false
         } else {
-            crate::language::should_translate(text, crate::language::user_language())
+            crate::language::should_translate(text, match crate::i18n::current() {
+                crate::i18n::LanguageCode::En => "en",
+                crate::i18n::LanguageCode::Es => "es",
+                crate::i18n::LanguageCode::Gl => "gl",
+            })
         }
     }) == Some(true);
     with(|c| c.translate_visible = show);
@@ -747,9 +762,9 @@ fn ask_mode(text: String, auto: bool, forced: Option<crate::harness::Mode>) {
         Some((c.conv.clone(), shot, c.gen, cancel))
     })
     .flatten() else {
-        return append(view, &md::plain("La captura de esta conversación ya no existe; haz una nueva.", md::ERROR), true);
+        return append(view, &md::plain(crate::i18n::t_current(crate::i18n::Key::CaptureGone), md::ERROR), true);
     };
-    set_status("Preparando…");
+    set_status(crate::i18n::t_current(crate::i18n::Key::Preparing));
     refresh_send();
     let target = hwnd.0 as isize;
     std::thread::spawn(move || {
@@ -881,9 +896,35 @@ fn set_status(s: &str) {
     }
 }
 
+/// Reescribe los textos de los botones con el idioma actual (al
+/// abrir y al cambiar el idioma en Ajustes, vía `config_changed`).
+fn retext_buttons() {
+    if let Some((hwnd, send, again, translate, sel, save, save_as, copy, busy)) = with(|c| (
+        c.hwnd, c.send, c.again, c.translate_btn, c.sel_btn, c.save_btn, c.save_as_btn, c.copy_btn, c.cancel.is_some(),
+    )) {
+        set_text(send, if busy { crate::i18n::t_current(crate::i18n::Key::Stop) } else { crate::i18n::t_current(crate::i18n::Key::Send) });
+        set_text(again, crate::i18n::t_current(crate::i18n::Key::NewCapture));
+        set_text(translate, crate::i18n::t_current(crate::i18n::Key::Translate));
+        set_text(sel, crate::i18n::t_current(crate::i18n::Key::SearchInBrowser));
+        set_text(save, crate::i18n::t_current(crate::i18n::Key::Save));
+        set_text(save_as, crate::i18n::t_current(crate::i18n::Key::SaveAs));
+        set_text(copy, crate::i18n::t_current(crate::i18n::Key::Copy));
+        // El ancho de los botones de captura se mide por texto
+        // (`capture_button_rects`): sin relayout, un cambio de idioma
+        // deja los botones con el ancho del idioma anterior y cortan.
+        layout();
+        unsafe {
+            for h in [send, again, translate, sel, save, save_as, copy] {
+                let _ = InvalidateRect(h, None, true);
+            }
+            let _ = InvalidateRect(hwnd, None, true);
+        }
+    }
+}
+
 fn refresh_send() {
     if let Some((b, busy)) = with(|c| (c.send, c.cancel.is_some())) {
-        set_text(b, if busy { "Parar" } else { "Enviar" });
+        set_text(b, if busy { crate::i18n::t_current(crate::i18n::Key::Stop) } else { crate::i18n::t_current(crate::i18n::Key::Send) });
         unsafe {
             let _ = InvalidateRect(b, None, true);
         }
@@ -915,8 +956,8 @@ fn on_save_click() {
     let dir = capture_io::effective_save_dir(&Config::load());
     std::thread::spawn(move || {
         let msg = match capture_io::save_to_dir(&shot, &id, &dir) {
-            Ok(p) => format!("Guardada en {}", p.display()),
-            Err(e) => format!("No se pudo guardar la captura: {e}"),
+            Ok(p) => crate::i18n::t_current(crate::i18n::Key::SavedIn).replace("{}", &p.display().to_string()),
+            Err(e) => crate::i18n::t_current(crate::i18n::Key::SaveFailed).replace("{}", &e.to_string()),
         };
         post_capture_result(HWND(target as *mut _), msg);
     });
@@ -943,7 +984,7 @@ fn on_save_as_click() {
         capture_io::SaveAsOutcome::Cancelled => {}
         capture_io::SaveAsOutcome::Error(e) => {
             if with(|c| c.cancel.is_none()) == Some(true) {
-                set_status(&format!("No se pudo guardar: {e}"));
+                set_status(&crate::i18n::t_current(crate::i18n::Key::SaveFailedShort).replace("{}", &e.to_string()));
             }
         }
         capture_io::SaveAsOutcome::Chosen(choice) => {
@@ -955,10 +996,10 @@ fn on_save_as_click() {
             std::thread::spawn(move || {
                 let png = match capture_io::original_png(&shot, &id) {
                     Ok(p) => p,
-                    Err(e) => return post_capture_result(HWND(target as *mut _), format!("No se pudo guardar la captura: {e}")),
+                    Err(e) => return post_capture_result(HWND(target as *mut _), crate::i18n::t_current(crate::i18n::Key::SaveFailed).replace("{}", &e.to_string())),
                 };
                 if let Err(e) = crate::config::write_atomic(&choice.path, &png) {
-                    return post_capture_result(HWND(target as *mut _), format!("No se pudo guardar la captura: {e}"));
+                    return post_capture_result(HWND(target as *mut _), crate::i18n::t_current(crate::i18n::Key::SaveFailed).replace("{}", &e.to_string()));
                 }
                 if persist_default {
                     if let Some(dir) = choice.path.parent() {
@@ -969,7 +1010,7 @@ fn on_save_as_click() {
                         }
                     }
                 }
-                post_capture_result(HWND(target as *mut _), format!("Guardada en {}", choice.path.display()));
+                post_capture_result(HWND(target as *mut _), crate::i18n::t_current(crate::i18n::Key::SavedIn).replace("{}", &choice.path.display().to_string()));
             });
         }
     }
@@ -981,8 +1022,8 @@ fn on_copy_click() {
     let target = hwnd.0 as isize;
     std::thread::spawn(move || {
         let msg = match capture_io::copy_original(&shot, &id, HWND(target as *mut _)) {
-            Ok(()) => "Imagen copiada".into(),
-            Err(e) => format!("No se pudo copiar la imagen: {e}"),
+            Ok(()) => crate::i18n::t_current(crate::i18n::Key::ImageCopied).into(),
+            Err(e) => crate::i18n::t_current(crate::i18n::Key::CopyImageFailed).replace("{}", &e.to_string()),
         };
         post_capture_result(HWND(target as *mut _), msg);
     });
@@ -993,7 +1034,7 @@ fn show_capture_menu(hwnd: HWND, screen_pt: POINT) {
     if menu.0.is_null() {
         return;
     }
-    append_menu(menu, MENU_ITEM_FLAGS(MF_STRING.0), ID_MENU_COPY_CAPTURE, "Copiar");
+    append_menu(menu, MENU_ITEM_FLAGS(MF_STRING.0), ID_MENU_COPY_CAPTURE, crate::i18n::t_current(crate::i18n::Key::Copy));
     let id = unsafe { TrackPopupMenu(menu, TPM_RETURNCMD, screen_pt.x, screen_pt.y, 0, hwnd, None).0 };
     unsafe {
         let _ = DestroyMenu(menu);
@@ -1015,6 +1056,8 @@ fn submit() {
 
 /// Recarga el estado visible tras cambiar los ajustes.
 pub fn config_changed() {
+    crate::i18n::set_from_config_value(&Config::load().ui_language);
+    retext_buttons();
     with(|c| c.search_template = Config::load().browser_search_url);
     if with(|c| c.cancel.is_none()) == Some(true) {
         set_status(&idle_status());
@@ -1051,7 +1094,7 @@ extern "system" fn input_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _: usiz
                     SetTextColor(dc, MUTED);
                     let mut rc = RECT::default();
                     let _ = GetClientRect(h, &mut rc);
-                    let mut t = wide("Pregunta sobre la captura…");
+                    let mut t = wide(crate::i18n::t_current(crate::i18n::Key::QuestionPlaceholder));
                     t.pop();
                     DrawTextW(dc, &mut t, &mut rc, DT_LEFT | DT_NOPREFIX);
                     SelectObject(dc, old);
@@ -1498,10 +1541,10 @@ fn show_view_menu(view: HWND, screen_pt: POINT) {
         menu,
         f(has),
         ID_MENU_SEARCH,
-        if links::is_single_url(&text) { "Abrir enlace" } else { "Buscar en el navegador" },
+        if links::is_single_url(&text) { crate::i18n::t_current(crate::i18n::Key::OpenLink) } else { crate::i18n::t_current(crate::i18n::Key::SearchInBrowser) },
     );
-    append_menu(menu, f(has), ID_MENU_COPY, "Copiar");
-    append_menu(menu, f(has), ID_MENU_ASK, "Preguntar sobre esto");
+    append_menu(menu, f(has), ID_MENU_COPY, crate::i18n::t_current(crate::i18n::Key::Copy));
+    append_menu(menu, f(has), ID_MENU_ASK, crate::i18n::t_current(crate::i18n::Key::AskAboutThis));
     let id = unsafe { TrackPopupMenu(menu, TPM_RETURNCMD, screen_pt.x, screen_pt.y, 0, view, None).0 };
     unsafe {
         let _ = DestroyMenu(menu);
@@ -1718,8 +1761,8 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                         if with(|c| c.cancel.is_none()) == Some(true) {
                             with(|c| c.translate_used = true);
                             hide_translate_button();
-                            let target = crate::language::language_name(crate::language::user_language());
-                            ask_mode(format!("Tradúcelo al {target}"), false, Some(crate::harness::Mode::AccionDirecta));
+                            let target = crate::i18n::current().own_name();
+                            ask_mode(crate::i18n::t_current(crate::i18n::Key::TranslateTo).replace("{}", target), false, Some(crate::harness::Mode::AccionDirecta));
                         }
                     }
                     ID_INPUT if code == EN_CHANGE => {
@@ -1773,6 +1816,35 @@ mod tests {
             // La miniatura (s(46)–s(166), 120 px) nunca llega a la vista.
             let r = drawn_thumb_rect(RECT { left: l, top: scale(46, dpi), right: l + scale(300, dpi), bottom: scale(166, dpi) }, 100, 90);
             assert!(r.bottom <= scale(166, dpi) && r.left == l, "dpi {dpi}: {r:?}");
+        }
+    }
+
+    #[test]
+    fn idle_no_model_cabe_en_el_estado() {
+        use crate::i18n::{Key, LanguageCode};
+        // El estado idle se pinta con la fuente pequeña (12 px) en
+        // `areas().status`: de s(14) a s(480)-s(14)-s(120). Mide el
+        // ancho real de los tres idiomas a 96 y 144 ppp: sin elipsis.
+        for dpi in [96u32, 144] {
+            let width = scale(480, dpi) - scale(14, dpi) - scale(14, dpi) - scale(120, dpi);
+            for lang in [LanguageCode::En, LanguageCode::Es, LanguageCode::Gl] {
+                let text = crate::i18n::t(lang, Key::IdleNoModel);
+                let w = unsafe {
+                    let dc = GetDC(None);
+                    if dc.0.is_null() { return; }
+                    let font = make_font(12, dpi, false);
+                    let mut t = wide(text);
+                    t.pop();
+                    let mut sz = SIZE { cx: 0, cy: 0 };
+                    let old = SelectObject(dc, font);
+                    let _ = GetTextExtentPoint32W(dc, &t, &mut sz);
+                    SelectObject(dc, old);
+                    let _ = DeleteObject(font);
+                    ReleaseDC(None, dc);
+                    sz.cx
+                };
+                assert!(w <= width, "{lang:?} {dpi}ppp: «{text}» {w} > ancho de estado {width}");
+            }
         }
     }
 
@@ -2346,6 +2418,111 @@ mod tests {
         Image { w, h, px }
     }
 
+    /// Tras un cambio de idioma vía `config_changed`, `retext_buttons`
+    /// debe relayoutear: cada botón mide al menos su texto nuevo, a
+    /// 96/144/192 ppp y a ancho mínimo (360 lógicos).
+    #[test]
+    fn botones_relayoutean_al_cambiar_el_idioma() {
+        use crate::i18n::{Key, LanguageCode};
+        let _lock = crate::config::TEST_DATA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let _ = RegisterClassW(&WNDCLASSW {
+                lpfnWndProc: Some(wndproc),
+                hInstance: instance(),
+                hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+                lpszClassName: CLASS,
+                ..Default::default()
+            });
+        }
+        let data_dir = std::env::temp_dir().join(format!("localcompanion-chat-retext-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&data_dir);
+        std::env::set_var("LOCALCOMPANION_DATA", &data_dir);
+        let write_lang = |lang: &str| {
+            std::fs::write(data_dir.join("config.json"), format!(r#"{{"ui_language":"{lang}"}}"#)).unwrap();
+        };
+        let text_width = |text: &str, dpi: u32| -> i32 {
+            unsafe {
+                let dc = GetDC(None);
+                if dc.0.is_null() { return 0; }
+                let font = make_font(12, dpi, false);
+                let mut t = wide(text);
+                t.pop();
+                let mut sz = SIZE { cx: 0, cy: 0 };
+                let old = SelectObject(dc, font);
+                let _ = GetTextExtentPoint32W(dc, &t, &mut sz);
+                let _ = SelectObject(dc, old);
+                let _ = DeleteObject(font);
+                let _ = ReleaseDC(None, dc);
+                sz.cx
+            }
+        };
+        let assert_fit = |lang: LanguageCode, dpi: u32| {
+            let (send, again, translate, save, save_as, copy) = with(|c| (c.send, c.again, c.translate_btn, c.save_btn, c.save_as_btn, c.copy_btn)).expect("chat abierto");
+            let cases: [(HWND, Key, bool); 6] = [
+                (send, Key::Send, false),
+                (again, Key::NewCapture, false),
+                (translate, Key::Translate, false),
+                (save, Key::Save, true),
+                (save_as, Key::SaveAs, true),
+                (copy, Key::Copy, true),
+            ];
+            for (h, key, capture) in cases {
+                let expected = crate::i18n::t(lang, key);
+                assert_eq!(window_text(h), expected, "{lang:?} dpi {dpi}: texto de {key:?}");
+                let mut r = RECT::default();
+                unsafe { let _ = GetClientRect(h, &mut r); }
+                let needed = if capture { capture_button_width(expected, dpi) } else { text_width(expected, dpi) };
+                assert!(r.right - r.left >= needed, "{lang:?} dpi {dpi}: {key:?} ancho {} < texto {needed}", r.right - r.left);
+            }
+        };
+        let simple_conv = || {
+            let mut conv = Conversation::new();
+            conv.ocr = Some("El precio es el mismo y no tienes que pagar por eso".into());
+            conv.messages = vec![msg("user", "¿Qué es París?", Vec::new()), msg("assistant", "París es la capital de Francia.", Vec::new())];
+            conv
+        };
+        for dpi in [96u32, 144, 192] {
+            set_test_dpi(Some(dpi));
+            write_lang("en");
+            // Como en el arranque: el idioma del disco va al atómico.
+            crate::i18n::set_from_config_value(&Config::load().ui_language);
+            open(HWND::default(), simple_conv(), Arc::new(Shot::new(synthetic_image(480, 240))), None);
+            let hwnd = with(|c| c.hwnd).expect("ventana de chat");
+            unsafe { let _ = SetWindowPos(hwnd, None, -2000, -2000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE); }
+            drain_queue();
+            assert_fit(LanguageCode::En, dpi);
+            write_lang("es");
+            config_changed();
+            drain_queue();
+            assert_fit(LanguageCode::Es, dpi);
+            write_lang("gl");
+            config_changed();
+            drain_queue();
+            assert_fit(LanguageCode::Gl, dpi);
+            close_chat();
+        }
+        // Ancho mínimo: 360 lógicos a 96 ppp.
+        set_test_dpi(Some(96));
+        write_lang("en");
+        crate::i18n::set_from_config_value(&Config::load().ui_language);
+        open(HWND::default(), simple_conv(), Arc::new(Shot::new(synthetic_image(480, 240))), None);
+        let hwnd = with(|c| c.hwnd).expect("ventana de chat de ancho mínimo");
+        unsafe { let _ = SetWindowPos(hwnd, None, -2000, -2000, scale(360, 96), scale(420, 96), SWP_NOZORDER | SWP_NOACTIVATE); }
+        drain_queue();
+        assert_fit(LanguageCode::En, 96);
+        write_lang("es");
+        config_changed();
+        drain_queue();
+        assert_fit(LanguageCode::Es, 96);
+        write_lang("gl");
+        config_changed();
+        drain_queue();
+        assert_fit(LanguageCode::Gl, 96);
+        close_chat();
+        set_test_dpi(None);
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
     #[ignore = "genera PNG de las capturas de interfaz en target/ui"]
     #[test]
     fn chat_screenshots() {
@@ -2361,20 +2538,76 @@ mod tests {
                 ..Default::default()
             });
         }
+        let _lock = crate::config::TEST_DATA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let data_dir = std::env::temp_dir().join(format!("localcompanion-chat-screenshots-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&data_dir);
         std::env::set_var("LOCALCOMPANION_DATA", &data_dir);
-        let dir = std::path::Path::new("target/ui");
-        for (name, dpi) in [("96", 96u32), ("144", 144), ("192", 192)] {
+        let assert_buttons = |lang_code: crate::i18n::LanguageCode| {
+            let (send, again, translate, save, save_as, copy) =
+                with(|c| (c.send, c.again, c.translate_btn, c.save_btn, c.save_as_btn, c.copy_btn)).expect("chat abierto");
+            for (h, key) in [
+                (send, crate::i18n::Key::Send),
+                (again, crate::i18n::Key::NewCapture),
+                (translate, crate::i18n::Key::Translate),
+                (save, crate::i18n::Key::Save),
+                (save_as, crate::i18n::Key::SaveAs),
+                (copy, crate::i18n::Key::Copy),
+            ] {
+                assert_eq!(window_text(h), crate::i18n::t(lang_code, key), "{lang_code:?}: botón {key:?}");
+            }
+        };
+        for lang in ["es", "en", "gl"] {
+            crate::i18n::set_from_config_value(lang);
+            let lang_code = match lang {
+                "en" => crate::i18n::LanguageCode::En,
+                "gl" => crate::i18n::LanguageCode::Gl,
+                _ => crate::i18n::LanguageCode::Es,
+            };
+            // Datos de demostración en el idioma de la carpeta; en (c)
+            // el OCR va en otro idioma para que aparezca «Traducir».
+            let (ocr_main, user_cita, asst_cita, user_sinver, asst_sinver, user_ocr, asst_ocr, ocr_other) = match lang_code {
+                crate::i18n::LanguageCode::En => (
+                    "The price is the same and you do not have to pay for it",
+                    "What is Paris?",
+                    "Paris is the capital of France[1].",
+                    "Are you sure that is true?",
+                    "Probably this is it[?].",
+                    "What does it say?",
+                    "It is a text in Spanish.",
+                    "El precio es el mismo y no tienes que pagar por eso, porque la entrega y el servicio no están incluidos",
+                ),
+                crate::i18n::LanguageCode::Gl => (
+                    "O prezo é o mesmo e non tes que pagar por iso",
+                    "Que é París?",
+                    "París é a capital de Francia[1].",
+                    "Seguro que é verdade?",
+                    "Probablemente é isto[?].",
+                    "Que pon?",
+                    "É un texto en inglés.",
+                    "The price is not the same and you have to pay for it, because the delivery and the service are not included",
+                ),
+                _ => (
+                    "El precio es el mismo y no tienes que pagar por eso",
+                    "¿Qué es París?",
+                    "París es la capital de Francia[1].",
+                    "¿Seguro que es verdad?",
+                    "Probablemente es esto[?].",
+                    "¿Qué pone?",
+                    "Es un texto en inglés.",
+                    "The price is not the same and you have to pay for it, because the delivery and the service are not included",
+                ),
+            };
+            let dir = std::path::Path::new("target/ui").join(lang);
+            for (name, dpi) in [("96", 96u32), ("144", 144), ("192", 192)] {
             // (a) Cita válida: el número se pinta como superíndice.
             let mut conv = Conversation::new();
-            conv.ocr = Some("El precio es el mismo y no tienes que pagar por eso".into());
+            conv.ocr = Some(ocr_main.into());
             conv.messages = vec![
-                msg("user", "¿Qué es París?", Vec::new()),
+                msg("user", user_cita, Vec::new()),
                 msg(
                     "assistant",
-                    "París es la capital de Francia[1].",
-                    vec![Source { number: 1, title: "París — ejemplo".into(), url: "https://ejemplo.test/paris".into() }],
+                    asst_cita,
+                    vec![Source { number: 1, title: format!("{user_cita} — ejemplo"), url: "https://ejemplo.test/paris".into() }],
                 ),
             ];
             set_test_dpi(Some(dpi));
@@ -2384,15 +2617,16 @@ mod tests {
                 let _ = SetWindowPos(hwnd, None, -2000, -2000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
             }
             drain_queue();
+            assert_buttons(lang_code);
             capture_png(hwnd, &dir.join(format!("chat-cita-{name}dpi.png")));
             close_chat();
 
             // (b) «[?]» sin fuentes válidas: «Sin verificar».
             let mut conv = Conversation::new();
-            conv.ocr = Some("El precio es el mismo y no tienes que pagar por eso".into());
+            conv.ocr = Some(ocr_main.into());
             conv.messages = vec![
-                msg("user", "¿Seguro que es verdad?", Vec::new()),
-                msg("assistant", "Probablemente es esto[?].", Vec::new()),
+                msg("user", user_sinver, Vec::new()),
+                msg("assistant", asst_sinver, Vec::new()),
             ];
             set_test_dpi(Some(dpi));
             open(HWND::default(), conv, Arc::new(Shot::new(synthetic_image(240, 480))), None);
@@ -2401,17 +2635,16 @@ mod tests {
                 let _ = SetWindowPos(hwnd, None, -2000, -2000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
             }
             drain_queue();
+            assert_buttons(lang_code);
             capture_png(hwnd, &dir.join(format!("chat-sinverificar-{name}dpi.png")));
             close_chat();
 
             // (c) OCR en inglés claro: aparece el botón «Traducir».
             let mut conv = Conversation::new();
-            conv.ocr = Some(
-                "The price is not the same and you have to pay for it, because the delivery and the service are not included".into(),
-            );
+            conv.ocr = Some(ocr_other.into());
             conv.messages = vec![
-                msg("user", "¿Qué pone?", Vec::new()),
-                msg("assistant", "Es un texto en inglés.", Vec::new()),
+                msg("user", user_ocr, Vec::new()),
+                msg("assistant", asst_ocr, Vec::new()),
             ];
             set_test_dpi(Some(dpi));
             open(HWND::default(), conv, Arc::new(Shot::new(synthetic_image(480, 240))), None);
@@ -2420,16 +2653,17 @@ mod tests {
                 let _ = SetWindowPos(hwnd, None, -2000, -2000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
             }
             drain_queue();
+            assert_buttons(lang_code);
             capture_png(hwnd, &dir.join(format!("chat-traducir-{name}dpi.png")));
             close_chat();
         }
         // Ancho mínimo (360 lógicos a 96 ppp): los botones medidos caben.
         set_test_dpi(Some(96));
         let mut conv = Conversation::new();
-        conv.ocr = Some("El precio es el mismo y no tienes que pagar por eso".into());
+        conv.ocr = Some(ocr_main.into());
         conv.messages = vec![
-            msg("user", "¿Qué es París?", Vec::new()),
-            msg("assistant", "París es la capital de Francia.", Vec::new()),
+            msg("user", user_cita, Vec::new()),
+            msg("assistant", asst_cita.trim_end_matches("[1]"), Vec::new()),
         ];
         open(HWND::default(), conv, Arc::new(Shot::new(synthetic_image(480, 240))), None);
         let hwnd = with(|c| c.hwnd).expect("ventana de chat de ancho mínimo");
@@ -2437,8 +2671,10 @@ mod tests {
             let _ = SetWindowPos(hwnd, None, -2000, -2000, scale(360, 96), scale(420, 96), SWP_NOZORDER | SWP_NOACTIVATE);
         }
         drain_queue();
+        assert_buttons(lang_code);
         capture_png(hwnd, &dir.join("chat-minimo-96dpi.png"));
         close_chat();
+        }
         set_test_dpi(None);
         let _ = std::fs::remove_dir_all(&data_dir);
     }
@@ -2507,10 +2743,11 @@ mod tests {
     /// Configuración ficticia de las capturas de demo: solo el modelo y
     /// sin visión, para que no se lance el OCR de fondo de `open()`.
     /// El nombre del modelo también cambia de idioma: `demo-model` en
-    /// inglés, `modelo-demo` en español.
+    /// inglés, `modelo-demo` en español. `ui_language` fija el idioma
+    /// de la interfaz de las capturas (no el del sistema).
     fn demo_config(lang: &str) -> String {
         let model = if lang == "en" { "demo-model" } else { "modelo-demo" };
-        format!(r#"{{"model":"{model}","use_vision":false,"browser_search_url":"https://www.google.com/search?q={{q}}"}}"#)
+        format!(r#"{{"model":"{model}","use_vision":false,"ui_language":"{lang}","browser_search_url":"https://www.google.com/search?q={{q}}"}}"#)
     }
 
     /// Recorte exacto de `DEMO_SEL` (88,178)-(800,338) de la terminal del
@@ -2590,6 +2827,7 @@ mod tests {
         std::env::set_var("LOCALCOMPANION_DATA", &data_dir);
         std::fs::write(data_dir.join("config.json"), demo_config(demo_lang()))
         .expect("config.json temporal de la portada");
+        crate::i18n::set_from_config_value(demo_lang());
 
         let (q1, _parcial, a1, q2, a2) = demo_dialogue(demo_lang());
         set_test_dpi(Some(144));
@@ -2639,6 +2877,7 @@ mod tests {
         std::env::set_var("LOCALCOMPANION_DATA", &data_dir);
         std::fs::write(data_dir.join("config.json"), demo_config(demo_lang()))
         .expect("config.json temporal del demo");
+        crate::i18n::set_from_config_value(demo_lang());
 
         let lang = demo_lang();
         let (q1_t, _parcial, a1_t, q2_t, a2_t) = demo_dialogue(lang);
@@ -2873,6 +3112,7 @@ mod tests {
         std::env::set_var("LOCALCOMPANION_DATA", &data_dir);
         std::fs::write(data_dir.join("config.json"), demo_config(demo_lang()))
         .expect("config.json temporal de la galería");
+        crate::i18n::set_from_config_value(demo_lang());
         let en = demo_lang() == "en";
         let suffix = if en { "-en" } else { "" };
         let cases: [(&str, Image, Vec<Message>); 3] = [

@@ -82,7 +82,7 @@ impl Conversation {
             .map(|m| m.text.as_str())
             .unwrap_or("");
         let clean: String = text.chars().filter(|c| !"*#`".contains(*c)).collect();
-        let line = clean.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("(sin texto)");
+        let line = clean.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or(crate::i18n::t_current(crate::i18n::Key::NoText));
         let mut t: String = line.chars().take(56).collect();
         if line.chars().count() > 56 {
             t.push('…');

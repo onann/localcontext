@@ -18,7 +18,7 @@
 </p>
 
 <p align="center">
-  Interface in English, Spanish and Galician.
+  Interface in English, Spanish and Galician — follows the system by default; change it in Settings without restarting.
 </p>
 
 <p align="center">
@@ -29,12 +29,10 @@
 
 *Demo with fictional data and a fictional model.*
 
-<!-- TODO: remove this note when the interface translations land on this branch. -->
-
 - **Your captures go only to the server you configure.** If it is on your machine, they never leave it. Web search is optional and off by default; when enabled, it only sends the query.
-- **Lightweight**: about 1.1 MB executable and about 12 MB idle (working set, measured on one machine).
+- **Lightweight**: about 1.13 MB executable in this release build.
 - **It converses, not just describes**: ask a follow-up in the same chat.
-- **Works without vision**: text models get local Windows OCR instead of the image.
+- **Works without vision**: text models get local Windows OCR instead of the image. The first capture checks by itself whether the model sees images and remembers the result for that endpoint and model, instead of trusting what the server declares; if it does not see, OCR is used.
 
 ## Quick start
 
@@ -53,7 +51,7 @@ There is no prebuilt binary yet: build it from source.
    llama-server -m model.gguf --mmproj mmproj.gguf --port 9931
    ```
 
-   Without `--mmproj` the model is text-only and OCR is used. In Settings → Model, set the address (default `http://127.0.0.1:9931/v1`) and the model name.
+   Without `--mmproj` the model is text-only and OCR is used. In Settings → Model, set the address (default `http://127.0.0.1:9931/v1`) and the model name. Vision is not taken on trust from the server: the first capture probes it and remembers the result, and OCR is used when the model does not see images.
 
 3. **Capture.** Press `Ctrl+Shift+Space`, drag a rectangle and release. The app appears in the system tray.
 
@@ -88,9 +86,9 @@ The chat below uses fictional captures drawn by code, with short answers. To tra
     <th align="center">Tray menu</th>
   </tr>
   <tr>
-    <td align="center"><img src="docs/img/ajustes-modelo-vision-144dpi.png" width="320" alt="Settings: model and vision"></td>
-    <td align="center"><img src="docs/img/ajustes-busqueda-144dpi.png" width="320" alt="Settings: web search"></td>
-    <td align="center"><img src="docs/img/menu-resaltado-144dpi.png" width="320" alt="Tray menu with a highlighted entry"></td>
+    <td align="center"><img src="docs/img/ajustes-modelo-vision-en-144dpi.png" width="320" alt="Settings: model and vision"></td>
+    <td align="center"><img src="docs/img/ajustes-busqueda-en-144dpi.png" width="320" alt="Settings: web search"></td>
+    <td align="center"><img src="docs/img/menu-resaltado-en-144dpi.png" width="320" alt="Tray menu with a highlighted entry"></td>
   </tr>
 </table>
 
@@ -148,7 +146,6 @@ To regenerate all demo and README images in both languages with a single command
 - Windows only.
 - Text-only OCR reads text; it does not identify objects or understand images.
 - No endpoint or model configured, no answer; web search needs at least one configured provider.
-- Size and memory figures above are from one specific machine, not a guarantee.
 
 ## Contributing
 

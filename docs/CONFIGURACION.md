@@ -33,6 +33,7 @@ defecto de la tabla.
 | `search_providers` | Proveedores de búsqueda (`tavily`, `firecrawl`, `camofox`), con `enabled` y en el orden elegido | Los tres activados, en ese orden |
 | `harness_trace` | Trazas JSON por línea de cada turno (arnés 4), sin claves ni imágenes | `false` |
 | `save_dir` | Carpeta por defecto de «Guardar»; vacía usa Imágenes de Windows + `LocalCompanion` | (vacía) |
+| `ui_language` | Idioma de la interfaz: `system` (sigue el de Windows), `es`, `en` o `gl`. Se cambia en Ajustes sin reiniciar | `system` |
 
 ## Notas
 
@@ -44,6 +45,11 @@ defecto de la tabla.
   arnés siguen la misma retención.
 - Con la búsqueda web activada, a internet solo sale el texto de la
   consulta (máximo 300 caracteres), nunca la imagen ni el OCR completo.
+- La visión no se toma de lo que declare el servidor: la primera
+  captura la comprueba con una imagen de prueba y guarda el resultado
+  en `vision_checked` por `endpoint|modelo`; ese resultado manda sobre
+  lo declarado y se puede re-comprobar en Ajustes con «Comprobar». Si
+  el modelo no ve, se envía el texto del OCR.
 - «Guardar» escribe con nombre `Captura AAAA-MM-DD HH.MM.SS.png` y sin
   sobrescribir nunca; «Guardar como…» abre el diálogo nativo y puede fijar
   `save_dir` como carpeta por defecto.

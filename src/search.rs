@@ -85,9 +85,9 @@ fn refs(h: &[(String, String)]) -> Vec<(&str, &str)> {
 fn parse_json(status: u16, body: &[u8], provider: &str) -> Result<Value, String> {
     if !(200..300).contains(&status) {
         let text = String::from_utf8_lossy(body).trim().to_string();
-        return Err(format!("{provider} ha respondido {status}{}", if text.is_empty() { String::new() } else { format!(": {text}") }));
+        let mut e = crate::i18n::t_current(crate::i18n::Key::ProviderStatus).replacen("{}", provider, 1).replacen("{}", &status.to_string(), 1); if !text.is_empty() { e.push_str(&format!(": {text}")); } return Err(e);
     }
-    serde_json::from_slice(body).map_err(|_| format!("{provider} ha devuelto una respuesta no reconocida"))
+    serde_json::from_slice(body).map_err(|_| crate::i18n::t_current(crate::i18n::Key::ProviderUnrecognized).replace("{}", provider))
 }
 
 fn clean(s: &str) -> String {
@@ -106,7 +106,7 @@ fn result_from(title: &Value, url: &Value, text: &Value) -> Option<SearchResult>
 fn finish(results: Vec<SearchResult>, provider: &str) -> Result<Vec<SearchResult>, String> {
     let results: Vec<_> = results.into_iter().filter(|r| !r.snippet.is_empty() || !r.title.is_empty()).collect();
     if results.is_empty() {
-        return Err(format!("{provider} no ha devuelto resultados"));
+        return Err(crate::i18n::t_current(crate::i18n::Key::ProviderNoResults).replace("{}", provider));
     }
     Ok(results.into_iter().take(MAX_RESULTS).collect())
 }
@@ -114,7 +114,7 @@ fn finish(results: Vec<SearchResult>, provider: &str) -> Result<Vec<SearchResult
 pub fn tavily_search(base: &str, key: &str, query: &str) -> Result<Vec<SearchResult>, String> {
     let query = limit_query(query);
     if query.is_empty() {
-        return Err("Consulta de búsqueda vacía".into());
+        return Err(crate::i18n::t_current(crate::i18n::Key::SearchEmptyQuery).into());
     }
     let body = serde_json::to_vec(&json!({
         "query": query,
@@ -135,14 +135,14 @@ pub fn tavily_search(base: &str, key: &str, query: &str) -> Result<Vec<SearchRes
 pub fn firecrawl_search(base: &str, key: &str, query: &str) -> Result<Vec<SearchResult>, String> {
     let query = limit_query(query);
     if query.is_empty() {
-        return Err("Consulta de búsqueda vacía".into());
+        return Err(crate::i18n::t_current(crate::i18n::Key::SearchEmptyQuery).into());
     }
     let body = serde_json::to_vec(&json!({"query": query, "limit": MAX_RESULTS})).map_err(|e| e.to_string())?;
     let headers = auth_headers(key);
     let (status, data) = collect("POST", &join(base, "v2/search"), Some(&body), &refs(&headers))?;
     let v = parse_json(status, &data, "Firecrawl")?;
     if v.get("success").and_then(Value::as_bool) == Some(false) {
-        return Err("Firecrawl ha respondido con un error".into());
+        return Err(crate::i18n::t_current(crate::i18n::Key::FirecrawlError).into());
     }
     let results = v["data"]["web"]
         .as_array()
@@ -205,11 +205,11 @@ fn camofox_json(
 ) -> Result<Value, String> {
     let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
-        return Err(format!("Camofox: plazo de búsqueda de {CAMOFOX_DEADLINE_SECS} s agotado"));
+        return Err(crate::i18n::t_current(crate::i18n::Key::CamofoxDeadline).replace("{}", &CAMOFOX_DEADLINE_SECS.to_string()));
     }
     let (status, data) = camofox_call(base, key, method, path, body, camofox_timeouts(remaining))?;
     if matches!(status, 401 | 403) {
-        return Err("Camofox pide una clave de acceso (CAMOFOX_ACCESS_KEY): ponla en Ajustes".into());
+        return Err(crate::i18n::t_current(crate::i18n::Key::CamofoxNeedsKey).into());
     }
     parse_json(status, &data, "Camofox")
 }
@@ -404,10 +404,10 @@ fn camofox_search_with_deadline(
 ) -> Result<Vec<SearchResult>, String> {
     let query = limit_query(query);
     let Some(base) = normalize_camofox_base(base) else {
-        return Err("Consulta de búsqueda vacía o Camofox sin configurar".into());
+        return Err(crate::i18n::t_current(crate::i18n::Key::CamofoxUnconfigured).into());
     };
     if query.is_empty() {
-        return Err("Consulta de búsqueda vacía o Camofox sin configurar".into());
+        return Err(crate::i18n::t_current(crate::i18n::Key::CamofoxUnconfigured).into());
     }
     let deadline = Instant::now() + budget;
     let user_id = "localcompanion";
@@ -415,14 +415,14 @@ fn camofox_search_with_deadline(
     let v = camofox_json(&base, key, "POST", "tabs", Some(&body), deadline)?;
     let tab_id = v["tabId"].as_str().unwrap_or_default().to_string();
     if tab_id.is_empty() {
-        return Err("Camofox no ha devuelto la pestaña".into());
+        return Err(crate::i18n::t_current(crate::i18n::Key::CamofoxNoTab).into());
     }
     let result = (|| -> Result<Vec<SearchResult>, String> {
         let nav = json!({"userId": user_id, "macro": "@google_search", "query": query});
         let body = serde_json::to_vec(&nav).map_err(|e| e.to_string())?;
         let v = camofox_json(&base, key, "POST", &format!("tabs/{tab_id}/navigate"), Some(&body), deadline)?;
         if v.get("ok").and_then(Value::as_bool) == Some(false) {
-            return Err("Camofox no ha podido navegar a la búsqueda".into());
+            return Err(crate::i18n::t_current(crate::i18n::Key::CamofoxNavFailed).into());
         }
         let v = camofox_json(&base, key, "GET", &format!("tabs/{tab_id}/links?userId={user_id}&limit=50"), None, deadline)?;
         // El snapshot solo aporta fragmentos emparejados por URL; si
@@ -432,14 +432,14 @@ fn camofox_search_with_deadline(
         if let Ok(v) = camofox_json(&base, key, "GET", &format!("tabs/{tab_id}/snapshot?userId={user_id}"), None, deadline) {
             if let Some(snapshot) = v["snapshot"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
                 if is_blocked_snapshot(snapshot) {
-                    return Err("Camofox ha devuelto una página de bloqueo o de consentimiento".into());
+                    return Err(crate::i18n::t_current(crate::i18n::Key::CamofoxBlockedPage).into());
                 }
                 snippets = parse_snapshot_snippets(snapshot);
             }
         }
         let results = results_from_links(&v, &snippets);
         if results.is_empty() {
-            return Err("Camofox no ha devuelto resultados".into());
+            return Err(crate::i18n::t_current(crate::i18n::Key::CamofoxNoResults).into());
         }
         Ok(results)
     })();
@@ -455,7 +455,7 @@ pub(crate) fn run_providers(
     query: &str,
     providers: Providers,
 ) -> Result<(Vec<SearchResult>, &'static str), String> {
-    let mut last = String::from("No hay ningún proveedor de búsqueda configurado");
+    let mut last = crate::i18n::t_current(crate::i18n::Key::NoSearchProvider).to_string();
     for (name, run) in &providers {
         match run(query) {
             Ok(r) if !r.is_empty() => return Ok((r, name)),
@@ -693,6 +693,8 @@ mod tests {
 
     #[test]
     fn camofox_expired_deadline_makes_no_request() {
+        let _lock = crate::config::TEST_DATA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::i18n::set_from_config_value("es");
         let fake = camofox_fake(r#"{"links":[]}"#, r#"{"url":"https://example.test","snapshot":""}"#);
         let err = camofox_search_with_deadline(&fake.base, "", "hola", Duration::ZERO).unwrap_err();
         assert!(err.contains("plazo"), "{err}");
@@ -825,6 +827,8 @@ mod tests {
 
     #[test]
     fn fallback_errors_when_all_fail() {
+        let _lock = crate::config::TEST_DATA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::i18n::set_from_config_value("es");
         let out = run_providers("q", vec![("Tavily", Box::new(|_| Err("sin red".into())))]);
         assert!(out.unwrap_err().contains("Tavily"));
         assert!(run_providers("q", vec![]).unwrap_err().contains("ningún proveedor"));

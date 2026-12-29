@@ -6,13 +6,15 @@ ajustes y cierre limpio. Las capturas PNG quedan en target\\e2e y se
 conservan: solo se borra target\\e2e\\data, al empezar y al terminar.
 
 Uso: python tools\\e2e.py target\\release\\localcompanion.exe [--portapapeles]
+(Sin ruta, usa `target\\release\\localcompanion.exe` junto a este script.)
 
 Con `--portapapeles` (por defecto desactivado: toca el portapapeles del
 usuario) «Copiar» se comprueba leyendo `CF_DIB` y «PNG» y comparando
 dimensiones y esquinas. Sin él, «Copiar» solo se comprueba presente y
 activado.
 
-Aviso: abre ventanas y toma el foco durante menos de un minuto.
+Aviso: abre ventanas y toma el foco; dura menos de un minuto en la
+práctica (límite global de 150 s).
 """
 
 import ctypes as C,ctypes.wintypes as W,json,os,sys,time,threading,subprocess,struct,zlib,shutil,base64,glob,re
@@ -147,7 +149,7 @@ class _Tee:
     def __getattr__(self,k):return getattr(self.orig,k)
 sys.stdout=_Tee(sys.stdout);sys.stderr=_Tee(sys.stderr)
 check_fullscreen()
-CLIPBOARD='--portapapeles' in sys.argv[1:];exe=[a for a in sys.argv[1:] if a!='--portapapeles'][0];data=os.path.join(out,'data');shutil.rmtree(data,ignore_errors=True);os.makedirs(data)
+CLIPBOARD='--portapapeles' in sys.argv[1:];_exe_args=[a for a in sys.argv[1:] if a!='--portapapeles'];exe=_exe_args[0] if _exe_args else os.path.join(os.path.dirname(here),'target','release','localcompanion.exe');data=os.path.join(out,'data');shutil.rmtree(data,ignore_errors=True);os.makedirs(data)
 def grab(h):
     # Captura en memoria con PrintWindow (BGRA, arriba-abajo); no toca disco.
     r=W.RECT();u.GetWindowRect(h,C.byref(r));w,hh=r.right-r.left,r.bottom-r.top;s=u.GetDC(None);d=g.CreateCompatibleDC(s);b=g.CreateCompatibleBitmap(s,w,hh);g.SelectObject(d,b);u.PrintWindow(h,d,PW_RENDERFULLCONTENT)
@@ -165,7 +167,7 @@ class Hd(BaseHTTPRequestHandler):
     def log_message(s,*a):pass
     def js(s,c,o):
         b=json.dumps(o).encode();s.send_response(c);s.send_header('Content-Length',str(len(b)));s.end_headers();s.wfile.write(b)
-    def do_GET(s):s.js(200,{"data":[{"id":"vis","architecture":{"input_modalities":["text","image"]}},{"id":"txt"},{"id":"decl","architecture":{"input_modalities":["text"]}},{"id":"unv","architecture":{"input_modalities":["text","image"]}}]})
+    def do_GET(s):s.js(200,{"data":[{"id":"vis","architecture":{"input_modalities":["text","image"]}},{"id":"txt"},{"id":"decl","architecture":{"input_modalities":["text"]}},{"id":"falso","architecture":{"input_modalities":["text"]}},{"id":"unv","architecture":{"input_modalities":["text","image"]}}]})
     def do_POST(s):
         b=json.loads(s.rfile.read(int(s.headers['Content-Length'])));b['_auth']=s.headers.get('Authorization')
         if s.path.rstrip('/').endswith('/v2/search'):
@@ -175,10 +177,11 @@ class Hd(BaseHTTPRequestHandler):
         m=b.get('model','');msgs=b.get('messages',[]);img=bool(msgs) and isinstance((msgs[1] if len(msgs)>1 else msgs[0]).get('content'),list)
         if m=='locked':return s.js(401,{"error":{"message":"Invalid API Key"}})
         if not b.get('stream',True):
-            # probe_vision (llm.rs): sin streaming, con imagen. Solo vis la ve.
-            if m=='vis':return s.js(200,{"choices":[{"message":{"content":"rojo y azul"}}]})
+            # probe_vision (llm.rs): sin streaming, con imagen. Solo vis y
+            # falso la ven (falso declara solo texto, pero la sonda da 200).
+            if m in('vis','falso'):return s.js(200,{"choices":[{"message":{"content":"rojo y azul"}}]})
             return s.js(500,{"error":{"message":"image input is not supported - hint: you may need to provide the mmproj"}})
-        if m not in('vis','slow','vs','unv') and img:return s.js(500,{"error":{"message":"image input is not supported - hint: you may need to provide the mmproj"}})
+        if m not in('vis','slow','vs','unv','falso') and img:return s.js(500,{"error":{"message":"image input is not supported - hint: you may need to provide the mmproj"}})
         if b.get('tools') and not any(m2.get('role')=='tool' for m2 in b['messages']):
             s.send_response(200);s.send_header('Transfer-Encoding','chunked');s.end_headers()
             def w(x):s.wfile.write(b'%x\r\n'%len(x)+x+b'\r\n');s.wfile.flush()
@@ -201,7 +204,9 @@ class Hd(BaseHTTPRequestHandler):
         except OSError:reqs.append('closed')
 srv=ThreadingHTTPServer(('127.0.0.1',0),Hd);threading.Thread(target=srv.serve_forever,daemon=True).start()
 def conf(m,**x):
-    json.dump({"endpoint":f"http://127.0.0.1:{srv.server_port}/v1","model":m,"hotkey":"",**x},open(os.path.join(data,'config.json'),'w'))
+    # Español fijado: las aserciones de texto de esta e2e son en español
+    # y no deben depender del locale de la máquina (con «system»).
+    json.dump({"endpoint":f"http://127.0.0.1:{srv.server_port}/v1","model":m,"hotkey":"","ui_language":"es",**x},open(os.path.join(data,'config.json'),'w'))
 ok=True
 def check(n,c,extra=''):
     global ok;ok&=bool(c)
@@ -438,6 +443,20 @@ def set_model(st,name):
     check(f'ajustes: modelo {name} encontrado en la lista',idx>=0,str(idx))
     u.SendMessageW(model,CB_SETCURSEL,idx,0);time.sleep(.05)
     u.PostMessageW(st,WM_COMMAND,CBN_SELCHANGE<<16,model) # WM_COMMAND / CBN_SELCHANGE (settings.rs)
+def lang_combo(st):
+    # El combo de idioma (en «Captura y chat») tiene 4 entradas:
+    # Sistema/English/Español/Galego; el de modelo, más.
+    for c in children(st,'COMBOBOX'):
+        if u.SendMessageW(c,CB_GETCOUNT,0,0)==4:return c
+    return None
+def set_language(st,name):
+    # Busca por texto, nunca por un índice fijo.
+    lc=lang_combo(st)
+    if not lc:return False
+    idx=u.SendMessageW(lc,CB_FINDSTRINGEXACT,0xFFFFFFFF,C.create_unicode_buffer(name))
+    if idx<0:return False
+    u.SendMessageW(lc,CB_SETCURSEL,idx,0);time.sleep(.05)
+    u.PostMessageW(st,WM_COMMAND,CBN_SELCHANGE<<16,lc);return True
 def vision_card(st):
     # La tarjeta de visión (clase LocalCompanionVisionCard): su texto es el
     # título; el origen (comprobado/declarado) solo se dibuja, no es texto.
@@ -653,7 +672,16 @@ try:
         print('captura ancha: pantalla virtual <1700 px, se omite')
     conf('txt');n=len(reqs);capture();check('fallback OCR',wait(lambda:len(reqs)==n+2 and 'para más datos' in view() and idle()),reqs[n:])
     o=reqs[-1]['messages'][1]['content'];check('OCR lee el texto','E0599' in o and '48213' in o,o);print('  OCR:',repr(o.split('<captura>')[1][:120]))
-    conf('decl');n=len(reqs);capture();check('modelo declarado solo texto: 1 petición sin imagen',wait(lambda:'para más datos' in view() and idle()) and len(reqs)==n+1)
+    # Declarado solo texto: se comprueba una vez (sonda sin streaming)
+    # y, como la sonda da 500, el chat va solo con el texto OCR.
+    conf('decl');n=len(reqs);capture();check('modelo declarado solo texto: comprueba y luego OCR',wait(lambda:'para más datos' in view() and idle()) and len(reqs)==n+2 and not reqs[n].get('stream',True) and isinstance(reqs[-1]['messages'][1]['content'],str),reqs[n:])
+    # Declara solo texto pero ve de verdad: la sonda (sin streaming) da 200,
+    # el chat envía imagen y el resultado queda guardado como sí.
+    def falso_guardado():
+        try:return read_cfg().get('vision_checked',{}).get(f"{read_cfg().get('endpoint','')}|falso") is True
+        except Exception:return False
+    conf('falso');n=len(reqs);capture();check('modelo declarado solo texto pero ve: comprueba y envía imagen',wait(lambda:'para más datos' in view() and idle()) and len(reqs)==n+2 and not reqs[n].get('stream',True) and isinstance(reqs[-1]['messages'][1]['content'],list),reqs[n:])
+    check('modelo declarado solo texto pero ve: guarda vision_checked sí',bool(wait(falso_guardado,t=3)),read_cfg().get('vision_checked'))
     # search_providers como en las tarjetas de Ajustes: Firecrawl primero y
     # activado, Tavily y Camofox desactivados; solo sale la consulta.
     conf('vis',web_search=True,firecrawl_url=f'http://127.0.0.1:{srv.server_port}',search_providers=[{'id':'firecrawl','enabled':True},{'id':'tavily','enabled':False},{'id':'camofox','enabled':False}]);n=len(reqs);capture();check('búsqueda: ciclo completo',wait(lambda:len(search_reqs)>=1 and len(reqs)>=n+2 and 'París' in view() and idle()),f'reqs={reqs[n:]} search={search_reqs}')
@@ -756,14 +784,33 @@ try:
     if ov_ok:u.PostMessageW(ov(),WM_KEYDOWN,VK_ESCAPE,0)
     check('reaparece el chat al cancelar',ov_ok and wait(vis))
     check('sigue viva',app.poll() is None)
+    # Idioma: cambiarlo en Ajustes sin reiniciar la app (el chat está
+    # abierto): al guardar, `save()` publica WM_APP_CONFIG y el chat
+    # abierto retexta sus botones en inglés.
+    u.PostMessageW(main,WM_APP_TRAY,0,0x205);time.sleep(.6)
+    wins=wait(lambda:menu_windows() or None);mwin=wins[0] if wins else None
+    check('idioma: menú de la bandeja abierto para Ajustes',bool(mwin))
+    hmain_lang=u.SendMessageW(mwin,MN_GETHMENU,0,0) if mwin else 0
+    nav_lang=press_and_highlight(mwin,hmain_lang,4,u.GetMenuItemCount(hmain_lang)+2) if mwin and hmain_lang else False
+    check('idioma: navegación a Ajustes por MFS_HILITE',nav_lang)
+    if nav_lang:u.PostMessageW(mwin,WM_KEYDOWN,VK_RETURN,0)
+    st_lang=wait(lambda:find_one('LocalCompanionSettings'))
+    check('idioma: Ajustes abierto sin reiniciar',bool(st_lang))
+    if st_lang:
+        time.sleep(.5)
+        check('idioma: combo de idioma localizado',set_language(st_lang,'English'))
+        u.PostMessageW(st_lang,WM_COMMAND,1,by_text(st_lang,'Button','Guardar'))
+        check('idioma: Guardar cierra Ajustes',wait(lambda:not find_one('LocalCompanionSettings')))
+        check('idioma: Guardar guarda ui_language=en',read_cfg().get('ui_language')=='en',str(read_cfg().get('ui_language')))
+        check('idioma en: botones del chat en inglés sin reiniciar',wait(lambda:vis() and {'Send','Save','Save as…','Copy','New screenshot'}<=set(txt(b) for b in children(chat(),'Button'))),str([txt(b) for b in children(chat(),'Button')] if vis() else None))
     p=C.POINTER(C.c_char);u.PostMessageW(main,WM_DESTROY,0,0);check('sale limpia',wait(lambda:app.poll()==0))
     conf('');app=subprocess.Popen([exe],env={**os.environ,'LOCALCOMPANION_DATA':data});st=wait(lambda:find_one('LocalCompanionSettings'));check('sin modelo abre Ajustes',st);time.sleep(.8);shot(st,'settings.png')
     model=children(st,'COMBOBOX')[0]
     check('ajustes: lista de modelos cargada',wait(lambda:u.SendMessageW(model,CB_GETCOUNT,0,0)>=3))
     # Orden del servidor simulado: vis (text+image), txt (sin declarar nada),
-    # decl (solo text). vis -> Tiene visión; txt -> Visión sin confirmar;
-    # decl -> Sin visión (los tres por declaración del servidor).
-    for name,exp in [('vis','Tiene visión'),('txt','Visión sin confirmar'),('decl','Sin visión')]:
+    # decl (solo text). vis -> Tiene visión; txt y decl -> Visión sin
+    # confirmar (decl se comprobará en la primera captura).
+    for name,exp in [('vis','Tiene visión'),('txt','Visión sin confirmar'),('decl','Visión sin confirmar')]:
         set_model(st,name)
         check(f'ajustes: visión declarada de {name}',wait(lambda exp=exp:card_title(st)==exp),card_title(st))
     check_btn=by_text(st,'Button','Comprobar');before=read_cfg();set_model(st,'vis');u.PostMessageW(st,WM_COMMAND,ID_CHECK,check_btn)

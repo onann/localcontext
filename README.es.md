@@ -18,7 +18,7 @@
 </p>
 
 <p align="center">
-  Interfaz en inglés, español y galego.
+  Interfaz en inglés, español y galego — sigue el sistema por defecto; cámbiala en Ajustes sin reiniciar.
 </p>
 
 <p align="center">
@@ -30,9 +30,9 @@
 *Demostración con datos ficticios y un modelo ficticio.*
 
 - **Tus capturas van solo al servidor que tú configures.** Si está en tu equipo, no salen de él. La búsqueda web es opcional y está desactivada por defecto; cuando se activa, solo envía la consulta.
-- **Ligera**: unos 1,1 MB de ejecutable y unos 12 MB en reposo (conjunto de trabajo, medido en un equipo).
+- **Ligera**: unos 1,13 MB de ejecutable en esta compilación de lanzamiento.
 - **Conversa, no solo describe**: haz una pregunta de seguimiento en la misma conversación.
-- **Funciona sin visión**: los modelos de solo texto reciben el texto extraído con el OCR de Windows, en local.
+- **Funciona sin visión**: los modelos de solo texto reciben el texto extraído con el OCR de Windows, en local. La primera captura comprueba por sí sola si el modelo ve imágenes y recuerda el resultado para ese endpoint y modelo, en lugar de fiarse de lo que declara el servidor; si no ve, se usa el OCR.
 
 ## Inicio rápido
 
@@ -51,7 +51,7 @@ Aún no hay binario compilado listo: se compila desde el código.
    llama-server -m model.gguf --mmproj mmproj.gguf --port 9931
    ```
 
-   Sin `--mmproj`, el modelo es de solo texto y se usa el OCR. En Ajustes → Modelo, indica la dirección (por defecto `http://127.0.0.1:9931/v1`) y el nombre del modelo.
+   Sin `--mmproj`, el modelo es de solo texto y se usa el OCR. En Ajustes → Modelo, indica la dirección (por defecto `http://127.0.0.1:9931/v1`) y el nombre del modelo. La visión no se da por hecha según lo que declare el servidor: la primera captura la comprueba y recuerda el resultado, y si el modelo no ve imágenes se usa el OCR.
 
 3. **Capturar.** Pulsa `Ctrl+Shift+Space`, arrastra un rectángulo y suelta. La app aparece en la bandeja de Windows.
 
@@ -86,9 +86,9 @@ El chat de abajo usa capturas ficticias dibujadas por código, con respuestas co
     <th align="center">Menú de la bandeja</th>
   </tr>
   <tr>
-    <td align="center"><img src="docs/img/ajustes-modelo-vision-144dpi.png" width="320" alt="Ajustes: modelo y visión"></td>
-    <td align="center"><img src="docs/img/ajustes-busqueda-144dpi.png" width="320" alt="Ajustes: búsqueda web"></td>
-    <td align="center"><img src="docs/img/menu-resaltado-144dpi.png" width="320" alt="Menú de la bandeja con una entrada resaltada"></td>
+    <td align="center"><img src="docs/img/ajustes-modelo-vision-es-144dpi.png" width="320" alt="Ajustes: modelo y visión"></td>
+    <td align="center"><img src="docs/img/ajustes-busqueda-es-144dpi.png" width="320" alt="Ajustes: búsqueda web"></td>
+    <td align="center"><img src="docs/img/menu-resaltado-es-144dpi.png" width="320" alt="Menú de la bandeja con una entrada resaltada"></td>
   </tr>
 </table>
 
@@ -146,7 +146,6 @@ Para regenerar todas las imágenes de demo y del README en los dos idiomas con u
 - Solo Windows.
 - El OCR de solo texto lee texto; no identifica objetos ni entiende imágenes.
 - Sin endpoint ni modelo configurado no hay respuesta; la búsqueda web necesita al menos un proveedor configurado.
-- El tamaño y la memoria indicados arriba son de un equipo concreto, no una garantía.
 
 ## Contribuir
 

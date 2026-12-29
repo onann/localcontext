@@ -22,9 +22,16 @@ En el orden de `GENERATION_TESTS` de `tools/demo.py`:
 4. Galería de casos de uso (`chat::tests::gallery_screenshots`).
 5. Social preview (`chat::tests::social_preview`).
 
-El idioma de cada pasada se pasa con `LC_DEMO_LANG=es|en`. Después, el
-script monta cada `demo.gif` (1000×680, 10 fps) con `ffmpeg` en dos
-pasadas de paleta y deja seis fotogramas clave en `target/ui/`.
+El idioma de cada pasada se pasa con `LC_DEMO_LANG=es|en` y la
+configuración ficticia fija `ui_language` a ese idioma, así que los
+botones y las etiquetas salen en la lengua de cada pasada y no en la
+del sistema. Antes de esas pasadas, `generate_ui()` ejecuta una sola
+vez `settings::tests::settings_screenshots` y
+`menu::tests::menu_screenshots`, que recorren los tres idiomas y dejan
+las capturas en `target/ui/<idioma>/`; el script copia las de 144 dpi
+de `es` y `en` a `docs/img` con sufijo de idioma. Después, el script
+monta cada `demo.gif` (1000×680, 10 fps) con `ffmpeg` en dos pasadas
+de paleta y deja seis fotogramas clave en `target/ui/`.
 
 ## Salidas
 
@@ -38,6 +45,8 @@ pasadas de paleta y deja seis fotogramas clave en `target/ui/`.
 | `docs/img/caso-error-en.png`, `caso-traduccion-en.png`, `caso-grafico-en.png` | inglés |
 | `docs/img/social-preview.png` | inglés (por defecto) |
 | `target/ui/social-preview-es.png` | español |
+| `docs/img/ajustes-modelo-vision-es-144dpi.png`, `ajustes-busqueda-es-144dpi.png`, `menu-resaltado-es-144dpi.png` | español |
+| `docs/img/ajustes-modelo-vision-en-144dpi.png`, `ajustes-busqueda-en-144dpi.png`, `menu-resaltado-en-144dpi.png` | inglés |
 
 Los fotogramas intermedios quedan en `target/ui/demo/` (español) y
 `target/ui/demo-en/` (inglés); los clave, con nombres
@@ -54,8 +63,11 @@ python tools\demo.py --lang es --sin-generar
 `--sin-generar` salta los tests y solo monta el GIF desde los
 fotogramas ya generados en `target/ui/`.
 
-## Cuando la interfaz esté traducida
+## Cuando la interfaz cambie
 
 Repetir `python tools\demo.py --todo` basta: las capturas se toman de
 la ventana real, así que Ajustes, el menú y los botones saldrán en el
 idioma correspondiente sin tocar el script ni las tablas de textos.
+Cada README solo enlaza imágenes con el sufijo de su idioma, y todas
+usan datos ficticios (modelo ficticio configurado, sin endpoint ni
+datos personales).

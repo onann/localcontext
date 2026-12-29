@@ -9,8 +9,13 @@ Regenera, para `es` y para `en`: fotogramas de escritorio y de chat,
 portada, galería de casos de uso y social preview, y luego monta el
 `demo.gif` de cada idioma (`docs/img/demo.gif` y
 `docs/img/demo-en.gif`, 1000x680 a 10 fps) con 6 fotogramas clave en
-`target/ui/`. Los fotogramas se dibujan con el código real de la app,
-sin ventanas visibles ni red. El chat va a 520 px de ancho, centrado
+`target/ui/`. Las capturas de Ajustes y de la bandeja las generan dos
+tests que recorren los tres idiomas una sola vez; `demo.py` copia a
+`docs/img` las de 144 dpi de `es` y `en` con sufijo de idioma, para
+que cada README solo use imágenes de su idioma. El `ui_language` de
+las configuraciones ficticias es el del idioma que se está generando
+(`es` o `en`), no el del sistema. Los fotogramas se dibujan con el
+código real de la app, sin ventanas visibles ni red. El chat va a 520 px de ancho, centrado
 verticalmente sobre el escritorio limpio de tras soltar (`desk-5`):
 todo el chat dentro del lienzo y con margen, y por encima de la barra
 de tareas para que se vea el icono de la bandeja. El GIF se codifica
@@ -40,6 +45,25 @@ GENERATION_TESTS = (
     "chat::tests::gallery_screenshots",
     "chat::tests::social_preview",
 )
+# Una sola vez: recorren los tres idiomas (es/en/gl) y dejan las
+# capturas en target/ui/<idioma>/.
+UI_TESTS = (
+    "settings::tests::settings_screenshots",
+    "menu::tests::menu_screenshots",
+)
+# Capturas de 144 dpi que usan los README, por base: se copian a
+# docs/img con el sufijo del idioma.
+UI_IMAGES = ("ajustes-modelo-vision", "ajustes-busqueda", "menu-resaltado")
+
+
+def generate_ui():
+    """Capturas de Ajustes y bandeja en los tres idiomas (una vez)."""
+    for test in UI_TESTS:
+        run(["cargo", "test", "--", "--ignored", "--exact", test])
+    for lang in ("es", "en"):
+        for base in UI_IMAGES:
+            src = ROOT / "target" / "ui" / lang / f"{base}-144dpi.png"
+            shutil.copyfile(src, ROOT / "docs" / "img" / f"{base}-{lang}-144dpi.png")
 
 
 def run(cmd, env=None):
@@ -149,10 +173,13 @@ def composite_chat(demo_dir, index):
 
 def main():
     if "--todo" in sys.argv:
+        generate_ui()
         for lang in ("es", "en"):
             generate(lang)
         return
     lang = "en" if "--lang=en" in sys.argv else "es"
+    if "--sin-generar" not in sys.argv:
+        generate_ui()
     generate(lang, skip="--sin-generar" in sys.argv)
 
 

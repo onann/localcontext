@@ -74,9 +74,14 @@ fn asks_translation(words: &[String]) -> bool {
         (w.starts_with("traduc") || w.starts_with("traduz") || w.starts_with("translate"))
             && (i == 0
                 || words[i - 1] == "puedes"
+                || words[i - 1] == "podes"
+                || words[i - 1] == "can"
+                || words[i - 1] == "could"
                 || words[i - 1] == "me"
+                || words[i - 1] == "please"
                 || (i >= 2 && words[i - 2] == "por" && words[i - 1] == "favor")
-                || words[..i].iter().any(|p| p == "quiero"))
+                || (i >= 2 && (words[i - 2] == "can" || words[i - 2] == "could") && words[i - 1] == "you")
+                || words[..i].iter().any(|p| p == "quiero" || p == "quero"))
     })
 }
 
@@ -88,6 +93,14 @@ fn asks_reformulation(t: &str) -> bool {
         "mas simple", "en resumen", "acorta", "acortalo", "acortar",
         "simplifica", "simplificalo", "simplificar", "resumelo", "resumir",
         "resumime", "resumen", "explicamelo mas facil", "explicamelo mas sencillo",
+        // Gallego: «máis» normaliza a «mais».
+        "mais curto", "mais facil", "mais sinxelo", "mais breve", "mais claro",
+        "mais simple", "en resumo", "acurta", "acurtao", "acurtar",
+        "simplifica", "simplificalo", "simplificar", "resumelo", "resumir",
+        "resumime", "explicamelo mais facil", "explicamelo mais sinxelo",
+        // Inglés.
+        "shorter", "shorten", "simpler", "simplify", "summarize", "summarise",
+        "make it shorter", "make it simpler",
     ];
     PHRASES.iter().any(|k| t.contains(k)) || t.split_whitespace().any(|w| w.starts_with("resume"))
 }
@@ -188,6 +201,13 @@ mod tests {
         assert_eq!(classify("Quiero que lo traduzcas al inglés", false), Mode::AccionDirecta);
         // Preguntar quién tradujo no es pedir una traducción.
         assert_eq!(classify("¿Quién tradujo el Quijote?", false), Mode::Contrastado);
+        // Gallego e inglés.
+        assert_eq!(classify("Tradúceo ao inglés", false), Mode::AccionDirecta);
+        assert_eq!(classify("Podes traducilo ao inglés?", false), Mode::AccionDirecta);
+        assert_eq!(classify("Quero que o traduzas ao inglés", false), Mode::AccionDirecta);
+        assert_eq!(classify("Can you translate this to English?", false), Mode::AccionDirecta);
+        assert_eq!(classify("Translate it please", false), Mode::AccionDirecta);
+        assert_eq!(classify("Could you translate this?", false), Mode::AccionDirecta);
     }
 
     #[test]
@@ -209,6 +229,13 @@ mod tests {
         assert_eq!(classify("Más corto, por favor", false), Mode::Fast);
         assert_eq!(classify("Resume esto", false), Mode::Fast);
         assert_eq!(classify("Explícalo más fácil", false), Mode::Fast);
+        // Gallego e inglés.
+        assert_eq!(classify("Máis curto, por favor", false), Mode::Fast);
+        assert_eq!(classify("Explícalo máis sinxelo", false), Mode::Fast);
+        assert_eq!(classify("Resúmelo", false), Mode::Fast);
+        assert_eq!(classify("Make it shorter please", false), Mode::Fast);
+        assert_eq!(classify("Shorten this", false), Mode::Fast);
+        assert_eq!(classify("Summarize this", false), Mode::Fast);
         assert_eq!(classify("", false), Mode::Fast);
     }
 

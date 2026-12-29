@@ -33,11 +33,14 @@ pub enum VisionState {
     Yes,
     No,
     Unknown,
+    /// Declarado solo texto sin comprobar: la primera captura lo
+    /// comprobará, así que no se afirma que no vea imágenes.
+    DeclaredTextOnly,
 }
 
 impl VisionState {
-    /// De la configuración guardada, de la caché de `llm` (lo comprobado o
-    /// declarado al recargar la lista) y de lo declarado por el servidor.
+    /// De la configuración guardada, de la caché comprobada de `llm` y
+    /// de lo declarado por el servidor (caché de `llm` o de Ajustes).
     /// Sin red: solo `config.json` y las cachés ya guardadas en memoria.
     pub fn from_config(cfg: &Config) -> Self {
         let key = format!("{}|{}", cfg.endpoint.trim(), cfg.model.trim());
@@ -47,18 +50,20 @@ impl VisionState {
         if let Some(cached) = crate::llm::vision_cached(&cfg.endpoint, &cfg.model) {
             return if cached { Self::Yes } else { Self::No };
         }
-        match crate::settings::declared_vision(&cfg.endpoint, &cfg.model) {
+        let declared = crate::llm::vision_declared_cached(&cfg.endpoint, &cfg.model)
+            .or_else(|| crate::settings::declared_vision(&cfg.endpoint, &cfg.model));
+        match declared {
             Some(true) => Self::Yes,
-            Some(false) => Self::No,
+            Some(false) => Self::DeclaredTextOnly,
             None => Self::Unknown,
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Yes => "Con visión",
-            Self::No => "Sin visión · OCR",
-            Self::Unknown => "Visión sin confirmar",
+            Self::Yes => crate::i18n::t_current(crate::i18n::Key::VisionWith),
+            Self::No => crate::i18n::t_current(crate::i18n::Key::VisionWithout),
+            Self::Unknown | Self::DeclaredTextOnly => crate::i18n::t_current(crate::i18n::Key::VisionUnconfirmed),
         }
     }
 
@@ -67,7 +72,7 @@ impl VisionState {
         match self {
             Self::Yes => theme::SUCCESS,
             Self::No => theme::WARN,
-            Self::Unknown => theme::MUTED,
+            Self::Unknown | Self::DeclaredTextOnly => theme::MUTED,
         }
     }
 }
@@ -382,15 +387,15 @@ pub fn measure(row: &Row, dpi: u32) -> (i32, i32) {
     let mut total: i32 = s(220);
     match row {
         Row::Header { model, vision } => {
-            let model_text = if model.is_empty() { "Sin modelo configurado" } else { model.as_str() };
+            let model_text = if model.is_empty() { crate::i18n::t_current(crate::i18n::Key::NoModelConfigured) } else { model.as_str() };
             total = s(36) + measure_text(dc, small, model_text) + s(4) + measure_text(dc, small, &format!("· {}", vision.label())) + s(12);
             total = total.max(s(280));
         }
         Row::Capture { hotkey } => {
-            total = s(36) + measure_text(dc, font, "Seleccionar zona") + s(12) + measure_text(dc, small, hotkey) + s(12);
+            total = s(36) + measure_text(dc, font, crate::i18n::t_current(crate::i18n::Key::SelectAreaRow)) + s(12) + measure_text(dc, small, hotkey) + s(12);
         }
         Row::HistoryPopup => {
-            total = (s(36) + measure_text(dc, font, "Historial") + s(34)).max(s(220));
+            total = (s(36) + measure_text(dc, font, crate::i18n::t_current(crate::i18n::Key::HistoryTitle)) + s(34)).max(s(220));
         }
         Row::History { title, time } => {
             // Ancho total del historial limitado a ~420 px lógicos: el
@@ -399,19 +404,19 @@ pub fn measure(row: &Row, dpi: u32) -> (i32, i32) {
             total = total.min(s(420)).max(s(220));
         }
         Row::HistoryEmpty => {
-            total = (measure_text(dc, small, "Sin conversaciones en los últimos 7 días") + s(24)).max(s(220));
+            total = (measure_text(dc, small, crate::i18n::t_current(crate::i18n::Key::NoConversations)) + s(24)).max(s(220));
         }
         Row::Settings => {
-            total = (s(36) + measure_text(dc, font, "Ajustes…") + s(12)).max(s(220));
+            total = (s(36) + measure_text(dc, font, crate::i18n::t_current(crate::i18n::Key::SettingsEllipsis)) + s(12)).max(s(220));
         }
         Row::Autostart { .. } => {
-            total = (s(36) + measure_text(dc, font, "Iniciar con Windows") + s(34)).max(s(220));
+            total = (s(36) + measure_text(dc, font, crate::i18n::t_current(crate::i18n::Key::Autostart)) + s(34)).max(s(220));
         }
         Row::Clear => {
-            total = (s(36) + measure_text(dc, font, "Borrar historial…") + s(12)).max(s(220));
+            total = (s(36) + measure_text(dc, font, crate::i18n::t_current(crate::i18n::Key::ClearHistoryEllipsis)) + s(12)).max(s(220));
         }
         Row::Exit => {
-            total = (s(36) + measure_text(dc, font, "Salir") + s(12)).max(s(220));
+            total = (s(36) + measure_text(dc, font, crate::i18n::t_current(crate::i18n::Key::Exit)) + s(12)).max(s(220));
         }
         Row::Separator => {}
     }
@@ -435,14 +440,25 @@ fn icon_for(row: &Row) -> char {
 }
 
 /// Letra de acceso de las etiquetas fijas (para `&` y `WM_MENUCHAR`).
+/// Depende del idioma: las etiquetas no comparten siempre la inicial, y
+/// dentro de un menú las letras deben ser únicas (p. ej. en inglés
+/// «Settings…» usa T, no S, que ya es de «Select area»).
 fn access_key(row: &Row) -> Option<char> {
+    use crate::i18n::LanguageCode;
+    let lang = crate::i18n::current();
     match row {
         Row::Capture { .. } => Some('S'),
         Row::HistoryPopup => Some('H'),
-        Row::Settings => Some('A'),
-        Row::Autostart { .. } => Some('I'),
-        Row::Clear => Some('B'),
-        Row::Exit => Some('L'),
+        Row::Settings => Some(if lang == LanguageCode::En { 'T' } else { 'A' }),
+        Row::Autostart { .. } => Some(if lang == LanguageCode::En { 'W' } else { 'I' }),
+        Row::Clear => Some(if lang == LanguageCode::En { 'D' } else { 'B' }),
+        // «Sair» (gl) no tiene L y su S colisiona con «Seleccionar zona»:
+        // se usa la R; «Exit» (en) usa la E.
+        Row::Exit => Some(match lang {
+            LanguageCode::En => 'E',
+            LanguageCode::Gl => 'r',
+            LanguageCode::Es => 'L',
+        }),
         _ => None,
     }
 }
@@ -487,7 +503,7 @@ fn layout(dc: HDC, rc: &RECT, row: &Row, active: bool, dpi: u32, underline: bool
     let _ = active;
     match row {
         Row::Header { model, vision } => {
-            let model_text = if model.is_empty() { "Sin modelo configurado".to_string() } else { model.clone() };
+            let model_text = if model.is_empty() { crate::i18n::t_current(crate::i18n::Key::NoModelConfigured).to_string() } else { model.clone() };
             let title = RECT { left: rc.left + s(36), top: rc.top + s(4), right: rc.right - s(12), bottom: rc.top + s(22) };
             let mw = measure_text(dc, small, &model_text);
             let sub_top = rc.top + s(26);
@@ -502,7 +518,7 @@ fn layout(dc: HDC, rc: &RECT, row: &Row, active: bool, dpi: u32, underline: bool
         }
         Row::HistoryEmpty => vec![Spec {
             rc: RECT { left: rc.left + s(12), top: rc.top, right: rc.right - s(12), bottom: rc.bottom },
-            text: "Sin conversaciones en los últimos 7 días".into(),
+            text: crate::i18n::t_current(crate::i18n::Key::NoConversations).into(),
             font: FontKind::Small12,
             color: theme::DISABLED,
             right: false,
@@ -519,17 +535,17 @@ fn layout(dc: HDC, rc: &RECT, row: &Row, active: bool, dpi: u32, underline: bool
         Row::Capture { hotkey } => {
             let rr = right_rect(rc, measure_text(dc, small, hotkey), dpi);
             vec![
-                Spec { rc: left_rect(rc, &rr, dpi), text: mnemonic("Seleccionar zona", access_key(row), underline), font: FontKind::Bold13, color: theme::FG, right: false, underline, ellipsis: false },
+                Spec { rc: left_rect(rc, &rr, dpi), text: mnemonic(crate::i18n::t_current(crate::i18n::Key::SelectAreaRow), access_key(row), underline), font: FontKind::Bold13, color: theme::FG, right: false, underline, ellipsis: false },
                 Spec { rc: rr, text: hotkey.clone(), font: FontKind::Small12, color: theme::MUTED, right: true, underline: false, ellipsis: false },
             ]
         }
         _ => {
             let label = match row {
-                Row::HistoryPopup => "Historial",
-                Row::Settings => "Ajustes…",
-                Row::Autostart { .. } => "Iniciar con Windows",
-                Row::Clear => "Borrar historial…",
-                Row::Exit => "Salir",
+                Row::HistoryPopup => crate::i18n::t_current(crate::i18n::Key::HistoryTitle),
+                Row::Settings => crate::i18n::t_current(crate::i18n::Key::SettingsEllipsis),
+                Row::Autostart { .. } => crate::i18n::t_current(crate::i18n::Key::Autostart),
+                Row::Clear => crate::i18n::t_current(crate::i18n::Key::ClearHistoryEllipsis),
+                Row::Exit => crate::i18n::t_current(crate::i18n::Key::Exit),
                 _ => "",
             };
             let right = if matches!(row, Row::HistoryPopup | Row::Autostart { .. }) {
@@ -713,17 +729,25 @@ mod tests {
 
     #[test]
     fn vision_label_no_hace_red() {
+        // Español fijado y con el lock de datos: otros tests cambian el
+        // idioma global en paralelo.
+        let _lock = crate::config::TEST_DATA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::i18n::set_from_config_value("es");
         assert_eq!(VisionState::Yes.label(), "Con visión");
         assert_eq!(VisionState::No.label(), "Sin visión · OCR");
         assert_eq!(VisionState::Unknown.label(), "Visión sin confirmar");
+        assert_eq!(VisionState::DeclaredTextOnly.label(), "Visión sin confirmar");
         // Verde = sí, ámbar = no, gris = sin confirmar.
         assert_eq!(VisionState::Yes.color(), theme::SUCCESS);
         assert_eq!(VisionState::No.color(), theme::WARN);
         assert_eq!(VisionState::Unknown.color(), theme::MUTED);
+        assert_eq!(VisionState::DeclaredTextOnly.color(), theme::MUTED);
     }
 
     #[test]
     fn menu_char_devuelve_posicion_no_id() {
+        let _lock = crate::config::TEST_DATA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::i18n::set_from_config_value("es");
         ROWS.with_borrow_mut(|r| {
             *r = test_rows();
             r.extend_from_slice(&test_history_rows());
@@ -787,7 +811,20 @@ mod tests {
 
     #[test]
     fn geometria_textos_menu_sin_solapes() {
-        for dpi in [96u32, 120, 144, 192] {
+        // El idioma es global: se serializa con `TEST_DATA_LOCK` para no
+        // cambiarlo bajo los pies de los tests de llm/search/settings.
+        let _lock = crate::config::TEST_DATA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for lang in ["es", "en", "gl"] {
+            crate::i18n::set_from_config_value(lang);
+            for dpi in [96u32, 120, 144, 192] {
+                geometria_un_idioma_dpi(dpi);
+            }
+        }
+        crate::i18n::set_from_config_value("es");
+        clear();
+    }
+
+    fn geometria_un_idioma_dpi(dpi: u32) {
             let s = |v| scale(v, dpi);
             let mut rows = test_rows();
             rows.extend(test_history_rows());
@@ -827,18 +864,54 @@ mod tests {
             // El historial se limita a unos 420 px lógicos.
             let (w, _) = measure(&test_history_rows()[0], dpi);
             assert!(w <= s(420), "dpi {dpi}: historial {w} > 420 lógicos");
-        }
-        clear();
     }
 
-    #[ignore = "genera PNG de las capturas de interfaz en target/ui"]
+    #[test]
+    fn mnemonicos_unicos_por_menu_e_idioma() {
+        let _lock = crate::config::TEST_DATA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use crate::i18n::Key;
+        // (fila, etiqueta) de las filas fijas de cada menú.
+        let main: [(Row, Key); 5] = [
+            (Row::Capture { hotkey: String::new() }, Key::SelectAreaRow),
+            (Row::HistoryPopup, Key::HistoryTitle),
+            (Row::Settings, Key::SettingsEllipsis),
+            (Row::Autostart { on: false }, Key::Autostart),
+            (Row::Exit, Key::Exit),
+        ];
+        let sub: [(Row, Key); 1] = [(Row::Clear, Key::ClearHistoryEllipsis)];
+        for lang in ["es", "en", "gl"] {
+            crate::i18n::set_from_config_value(lang);
+            for menu in [&main[..], &sub[..]] {
+                let mut seen: Vec<char> = Vec::new();
+                for (row, key) in menu {
+                    let text = crate::i18n::t_current(*key);
+                    let k = access_key(row).unwrap_or_else(|| panic!("{lang}: {row:?} sin letra de acceso"));
+                    assert!(
+                        text.to_lowercase().contains(&k.to_lowercase().to_string()),
+                        "{lang}: «{text}» no contiene la letra de acceso «{k}» de {row:?}"
+                    );
+                    assert!(!seen.contains(&k.to_ascii_lowercase()), "{lang}: letra de acceso «{k}» repetida en un menú");
+                    seen.push(k.to_ascii_lowercase());
+                }
+            }
+        }
+        crate::i18n::set_from_config_value("es");
+    }
+
+    #[ignore = "genera PNG de las capturas de interfaz en target/ui/<idioma>"]
     #[test]
     fn menu_screenshots() {
-        let dir = std::path::Path::new("target/ui");
-        for (name, dpi) in [("96", 96), ("144", 144)] {
-            render_png(&test_rows(), dpi, &dir.join(format!("menu-{name}dpi.png")), None);
-            render_png(&test_history_rows(), dpi, &dir.join(format!("menu-historial-{name}dpi.png")), None);
-            render_png(&test_rows(), dpi, &dir.join(format!("menu-resaltado-{name}dpi.png")), Some(1));
+        // El idioma es global: serializa como los demás tests de
+        // capturas para no pisar el idioma de otro en paralelo.
+        let _lock = crate::config::TEST_DATA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for lang in ["es", "en", "gl"] {
+            crate::i18n::set_from_config_value(lang);
+            let dir = std::path::Path::new("target/ui").join(lang);
+            for (name, dpi) in [("96", 96), ("144", 144)] {
+                render_png(&test_rows(), dpi, &dir.join(format!("menu-{name}dpi.png")), None);
+                render_png(&test_history_rows(), dpi, &dir.join(format!("menu-historial-{name}dpi.png")), None);
+                render_png(&test_rows(), dpi, &dir.join(format!("menu-resaltado-{name}dpi.png")), Some(1));
+            }
         }
     }
 }

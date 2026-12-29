@@ -55,7 +55,7 @@ pub fn resolve_original_in(shot: &Shot, id: &str, dir: &Path) -> io::Result<Orig
     if reduced.is_file() {
         return Ok(Original::Stored(reduced));
     }
-    Err(io::Error::new(io::ErrorKind::NotFound, "la captura ya no está guardada"))
+    Err(io::Error::new(io::ErrorKind::NotFound, crate::i18n::t_current(crate::i18n::Key::CaptureNotSaved)))
 }
 
 /// PNG a tamaño original de la conversación `id`. Si el historial se
@@ -85,7 +85,7 @@ pub fn copy_original(shot: &Shot, id: &str, owner: HWND) -> io::Result<()> {
         Err(_) => {
             let png = shot.png();
             if png.is_empty() {
-                return Err(io::Error::new(io::ErrorKind::NotFound, "la captura ya no está guardada"));
+                return Err(io::Error::new(io::ErrorKind::NotFound, crate::i18n::t_current(crate::i18n::Key::CaptureNotSaved)));
             }
             copy_image(&Image::from_png(png)?, owner)
         }
@@ -127,7 +127,8 @@ fn pwstr_to_string(p: PWSTR) -> String {
 
 pub fn format_capture_name(st: &SYSTEMTIME) -> String {
     format!(
-        "Captura {:04}-{:02}-{:02} {:02}.{:02}.{:02}.png",
+        "{} {:04}-{:02}-{:02} {:02}.{:02}.{:02}.png",
+        crate::i18n::t_current(crate::i18n::Key::CapturePrefix),
         st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond
     )
 }
@@ -201,7 +202,7 @@ fn set_clipboard_data(format: u32, bytes: &[u8]) -> io::Result<()> {
         let ptr = GlobalLock(h);
         if ptr.is_null() {
             let _ = GlobalFree(h);
-            return Err(io::Error::other("no se pudo bloquear el portapapeles"));
+            return Err(io::Error::other(crate::i18n::t_current(crate::i18n::Key::ClipboardLockFailed)));
         }
         std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr as *mut u8, bytes.len());
         let _ = GlobalUnlock(h);
@@ -272,7 +273,7 @@ pub fn save_as_dialog(owner: HWND, initial_dir: &Path, suggested: &str) -> SaveA
     unsafe {
         let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         if hr != S_OK && hr != S_FALSE {
-            return SaveAsOutcome::Error(format!("No se pudo inicializar COM: {}", hr.0));
+            return SaveAsOutcome::Error(crate::i18n::t_current(crate::i18n::Key::ComInitFailed).replace("{}", &hr.0.to_string()));
         }
         // S_FALSE también inicializó (en un apartamento ya existente):
         // exige CoUninitialize.
@@ -286,13 +287,13 @@ fn save_as_dialog_inner(owner: HWND, initial_dir: &Path, suggested: &str) -> Sav
     unsafe {
         let dialog: IFileSaveDialog = match CoCreateInstance::<_, IFileSaveDialog>(&FileSaveDialog, None, CLSCTX_INPROC_SERVER) {
             Ok(d) => d,
-            Err(e) => return SaveAsOutcome::Error(format!("No se pudo abrir el diálogo: {}", e.message())),
+            Err(e) => return SaveAsOutcome::Error(crate::i18n::t_current(crate::i18n::Key::DialogFailed).replace("{}", &e.message())),
         };
         if let Err(e) = dialog.SetFileTypes(&[COMDLG_FILTERSPEC {
             pszName: w!("PNG"),
             pszSpec: w!("*.png"),
         }]) {
-            return SaveAsOutcome::Error(format!("No se pudo abrir el diálogo: {}", e.message()));
+            return SaveAsOutcome::Error(crate::i18n::t_current(crate::i18n::Key::DialogFailed).replace("{}", &e.message()));
         }
         let _ = dialog.SetDefaultExtension(w!("png"));
         if let Ok(opts) = dialog.GetOptions() {
@@ -307,7 +308,8 @@ fn save_as_dialog_inner(owner: HWND, initial_dir: &Path, suggested: &str) -> Sav
         let name_w = wide(suggested);
         let _ = dialog.SetFileName(PCWSTR(name_w.as_ptr()));
         if let Ok(customize) = dialog.cast::<IFileDialogCustomize>() {
-            let _ = customize.AddCheckButton(1, w!("Usar esta carpeta por defecto al guardar"), BOOL(0));
+            let check_w = crate::util::wide(crate::i18n::t_current(crate::i18n::Key::SaveAsDialogDefault));
+            let _ = customize.AddCheckButton(1, PCWSTR(check_w.as_ptr()), BOOL(0));
         }
         // `Show` por el `Deref` de `IFileSaveDialog` a `IModalWindow`:
         // sin `QueryInterface`. Observado en este sistema: un puntero
@@ -318,20 +320,20 @@ fn save_as_dialog_inner(owner: HWND, initial_dir: &Path, suggested: &str) -> Sav
             if e.code() == HRESULT::from_win32(1223) {
                 return SaveAsOutcome::Cancelled;
             }
-            return SaveAsOutcome::Error(format!("No se pudo abrir el diálogo: {}", e.message()));
+            return SaveAsOutcome::Error(crate::i18n::t_current(crate::i18n::Key::DialogFailed).replace("{}", &e.message()));
         }
         // GetFileName devuelve solo el nombre: la ruta completa sale
         // de GetResult() con SIGDN_FILESYSPATH.
         let item: IShellItem = match dialog.GetResult() {
             Ok(i) => i,
-            Err(e) => return SaveAsOutcome::Error(format!("No se pudo leer el destino: {}", e.message())),
+            Err(e) => return SaveAsOutcome::Error(crate::i18n::t_current(crate::i18n::Key::DestinationReadFailed).replace("{}", &e.message())),
         };
         let path = match item.GetDisplayName(SIGDN_FILESYSPATH) {
             Ok(p) => pwstr_to_string(p),
-            Err(e) => return SaveAsOutcome::Error(format!("No se pudo leer el destino: {}", e.message())),
+            Err(e) => return SaveAsOutcome::Error(crate::i18n::t_current(crate::i18n::Key::DestinationReadFailed).replace("{}", &e.message())),
         };
         if !Path::new(&path).is_absolute() {
-            return SaveAsOutcome::Error("El destino elegido no es una ruta absoluta".into());
+            return SaveAsOutcome::Error(crate::i18n::t_current(crate::i18n::Key::DestinationNotAbsolute).into());
         }
         let use_as_default = dialog
             .cast::<IFileDialogCustomize>()

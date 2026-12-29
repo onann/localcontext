@@ -53,46 +53,111 @@ fn numbered_results(results: &[search::SearchResult], by_url: &mut HashMap<Strin
     out
 }
 
-/// Modelos que ya sabemos que no aceptan imágenes (`endpoint|modelo`).
-static VISION: Mutex<Option<HashMap<String, bool>>> = Mutex::new(None);
+/// Resultados comprobados en esta sesión (`endpoint|modelo`): solo
+/// `probe_vision`, nunca lo declarado ni un rechazo de un turno.
+static VISION_CHECKED: Mutex<Option<HashMap<String, bool>>> = Mutex::new(None);
+/// Lo declarado por `/v1/models` al recargar la lista o al consultarlo:
+/// puede ser falso aunque el motor vea imágenes (p. ej. llama-swap),
+/// así que no tapa a lo comprobado.
+static VISION_DECLARED: Mutex<Option<HashMap<String, bool>>> = Mutex::new(None);
+/// Un cerrojo por `endpoint|modelo` para que dos capturas no lancen
+/// dos comprobaciones automáticas a la vez.
+static PROBE_LOCKS: std::sync::LazyLock<Mutex<HashMap<String, std::sync::Arc<Mutex<()>>>>> = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
-fn vision_known(key: &str) -> Option<bool> {
-    VISION.lock().unwrap().as_ref()?.get(key).copied()
+fn checked_known(key: &str) -> Option<bool> {
+    VISION_CHECKED.lock().unwrap().as_ref()?.get(key).copied()
 }
 
-/// Lectura de la caché de visión para un endpoint y un modelo: lo que
-/// ya se comprobó o declaró al recargar la lista, sin hacer red.
+fn declared_known(key: &str) -> Option<bool> {
+    VISION_DECLARED.lock().unwrap().as_ref()?.get(key).copied()
+}
+
+/// Comprobado guardado (`vision_checked`) y luego comprobado en
+/// sesión. Lo comprobado manda sobre lo declarado.
+fn checked_vision(cfg: &crate::config::Config, vkey: &str) -> Option<bool> {
+    cfg.vision_checked.get(vkey).copied().or_else(|| checked_known(vkey))
+}
+
+/// Lectura de la caché de visión comprobada para un endpoint y un
+/// modelo, sin hacer red.
 pub(crate) fn vision_cached(endpoint: &str, model: &str) -> Option<bool> {
-    vision_known(&format!("{}|{}", endpoint.trim(), model.trim()))
-}
-pub(crate) fn vision_set(key: &str, v: bool) {
-    VISION.lock().unwrap().get_or_insert_with(HashMap::new).insert(key.into(), v);
+    checked_known(&format!("{}|{}", endpoint.trim(), model.trim()))
 }
 
-/// Visión inicial del turno: lo comprobado (caché de sesión o
-/// `vision_checked`) manda sobre lo declarado; si no se sabe, con
-/// `probe_declared` se consulta `/v1/models` y sin él se asume visión
-/// (el llamador de interfaz no debe hacer red). `chat::open` usa esta
-/// misma función sin sonda para no lanzar el OCR de fondo cuando ya
-/// se sabe que el modelo es de solo texto; el OCR de la petición
-/// queda como único OCR salvo el caso raro de rechazo a mitad de
-/// sesión.
+/// Lectura de lo declarado en sesión para un endpoint y un modelo,
+/// sin hacer red.
+pub(crate) fn vision_declared_cached(endpoint: &str, model: &str) -> Option<bool> {
+    declared_known(&format!("{}|{}", endpoint.trim(), model.trim()))
+}
+
+pub(crate) fn vision_set(key: &str, v: bool) {
+    VISION_CHECKED.lock().unwrap().get_or_insert_with(HashMap::new).insert(key.into(), v);
+}
+
+fn vision_declared_set(key: &str, v: bool) {
+    VISION_DECLARED.lock().unwrap().get_or_insert_with(HashMap::new).insert(key.into(), v);
+}
+
+fn probe_lock(key: &str) -> std::sync::Arc<Mutex<()>> {
+    PROBE_LOCKS
+        .lock()
+        .unwrap()
+        .entry(key.to_string())
+        .or_insert_with(|| std::sync::Arc::new(Mutex::new(())))
+        .clone()
+}
+
+/// Lo declarado por `/v1/models` para el modelo, desde la caché de
+/// sesión o, con `probe_declared`, consultándolo y guardándolo en
+/// esa caché. `None` si el servidor no lo dice o falla la consulta.
+fn declared_vision_for(cfg: &crate::config::Config, probe_declared: bool) -> Option<bool> {
+    let vkey = format!("{}|{}", cfg.endpoint, cfg.model);
+    if let Some(v) = declared_known(&vkey) {
+        return Some(v);
+    }
+    if !probe_declared {
+        return None;
+    }
+    let v = models_json(cfg).ok().and_then(|m| declared_vision(&m, &cfg.model));
+    if let Some(v) = v {
+        vision_declared_set(&vkey, v);
+    }
+    v
+}
+
+/// Visión inicial del turno: lo comprobado (guardado y luego sesión)
+/// manda sobre lo declarado; si no se sabe, con `probe_declared` se
+/// consulta `/v1/models` y sin él se asume visión (el llamador de
+/// interfaz no debe hacer red). `chat::open` usa esta misma función
+/// sin sonda para no lanzar el OCR de fondo cuando ya se sabe que el
+/// modelo es de solo texto; el OCR de la petición queda como único
+/// OCR salvo el caso raro de rechazo a mitad de sesión. Declarado
+/// solo texto no se toma como definitivo aquí: lo comprueba
+/// `answer_mode_search` antes de la primera petición.
 pub(crate) fn vision_initial(cfg: &crate::config::Config, probe_declared: bool) -> bool {
     if !cfg.use_vision {
         return false;
     }
     let vkey = format!("{}|{}", cfg.endpoint, cfg.model);
-    if let Some(v) = vision_known(&vkey).or_else(|| cfg.vision_checked.get(&vkey).copied()) {
+    if let Some(v) = checked_vision(cfg, &vkey) {
         return v;
     }
-    if !probe_declared {
-        return true;
+    declared_vision_for(cfg, probe_declared).unwrap_or(true)
+}
+
+/// Guarda un resultado comprobado releyendo la configuración del
+/// disco (sin pisar los demás campos, igual que Ajustes) y lo deja
+/// también en la caché de sesión. `false` si no se ha podido guardar.
+pub(crate) fn save_vision_checked(endpoint: &str, model: &str, yes: bool) -> bool {
+    let key = format!("{endpoint}|{model}");
+    let mut disk = Config::load();
+    disk.vision_checked.insert(key.clone(), yes);
+    if disk.save().is_ok() {
+        vision_set(&key, yes);
+        true
+    } else {
+        false
     }
-    let v = models_json(cfg).ok().and_then(|m| declared_vision(&m, &cfg.model));
-    if let Some(v) = v {
-        vision_set(&vkey, v);
-    }
-    v.unwrap_or(true)
 }
 
 struct Handle(*mut c_void);
@@ -131,7 +196,7 @@ pub(crate) fn request_ext(
             dwExtraInfoLength: u32::MAX,
             ..Default::default()
         };
-        WinHttpCrackUrl(&wurl, 0, &mut c).map_err(|_| "La URL del endpoint no es válida".to_string())?;
+        WinHttpCrackUrl(&wurl, 0, &mut c).map_err(|_| crate::i18n::t_current(crate::i18n::Key::EndpointUrlInvalid).to_string())?;
         let part = |p: PWSTR, n: u32| HSTRING::from_wide(std::slice::from_raw_parts(p.0, n as usize)).unwrap_or_default();
         let host = part(c.lpszHostName, c.dwHostNameLength);
         let mut path = part(c.lpszUrlPath, c.dwUrlPathLength).to_string_lossy();
@@ -173,7 +238,7 @@ pub(crate) fn request_ext(
         )
         .map_err(e)?;
         if (300..400).contains(&status) {
-            return Err(format!("El servidor ha respondido {status} (redirección no seguida)"));
+            return Err(crate::i18n::t_current(crate::i18n::Key::ServerRedirect).replace("{}", &status.to_string()));
         }
 
         let mut buf = vec![0u8; 16 * 1024];
@@ -268,17 +333,15 @@ fn declared_vision(models: &Value, model: &str) -> Option<bool> {
     entry_vision(m)
 }
 
-/// Actualiza la caché de visión con lo declarado al recargar la lista, para
-/// que un cambio en el servidor se note sin reiniciar. No pisa los modelos
-/// con resultado comprobado (`vision_checked`): lo comprobado manda.
-pub(crate) fn cache_declared_vision(endpoint: &str, checked: &HashMap<String, bool>, list: &[ModelInfo]) {
+/// Actualiza la caché de lo declarado con la lista recargada, para
+/// que un cambio en el servidor se note sin reiniciar. Va en su
+/// propia caché: no pisa lo comprobado (`vision_checked` o sesión),
+/// que manda sobre lo declarado.
+pub(crate) fn cache_declared_vision(endpoint: &str, list: &[ModelInfo]) {
     for m in list {
         let Some(vision) = m.vision else { continue };
         for name in std::iter::once(&m.id).chain(&m.aliases) {
-            let key = format!("{endpoint}|{name}");
-            if !checked.contains_key(&key) {
-                vision_set(&key, vision);
-            }
+            vision_declared_set(&format!("{endpoint}|{name}"), vision);
         }
     }
 }
@@ -289,15 +352,18 @@ fn http_error(status: u16, body: &[u8]) -> String {
     let msg = v["error"]["message"].as_str().or(v["error"].as_str()).or(v["message"].as_str()).unwrap_or(text.trim());
     let msg: String = msg.chars().take(400).collect();
     match status {
-        401 | 403 => format!("El servidor pide una API key válida ({status}). Ponla en Ajustes, desde el icono de la bandeja."),
-        _ => format!("El servidor ha respondido {status}: {msg}"),
+        401 | 403 => crate::i18n::t_current(crate::i18n::Key::ServerNeedsApiKey).replace("{}", &status.to_string()),
+        _ => crate::i18n::t_current(crate::i18n::Key::ServerResponded).replacen("{}", &status.to_string(), 1).replacen("{}", &msg, 1),
     }
 }
 
 fn rejects_images(status: u16, body: &[u8]) -> bool {
     let t = String::from_utf8_lossy(body).to_lowercase();
+    // 502/503/504 de un proxy mientras carga el modelo no son un
+    // rechazo: el texto puede mencionar la imagen y aun así es
+    // pasajero. Los rechazos reales son 400/415/422/500 y compañía.
     status >= 400
-        && !matches!(status, 401 | 403 | 404)
+        && !matches!(status, 401 | 403 | 404 | 502 | 503 | 504)
         && ["image", "multimodal", "mmproj", "vision"].iter().any(|k| t.contains(k))
 }
 
@@ -307,13 +373,49 @@ pub enum VisionCheck {
     No,
     /// Error (401, red, 3xx, respuesta rara…): no es un «no» y no cambia el estado.
     Error(String),
+    /// Cancelada por el usuario durante la comprobación automática.
+    Cancelled,
 }
 
 /// Comprobación real de visión: envía una imagen 128x128, mitad izquierda
 /// roja y mitad derecha azul, y pide los dos colores. Es «sí» solo si los
 /// nombra en ese orden: hay servidores que ignoran la imagen sin dar error.
-/// Solo se llama al pulsar «Comprobar», nunca automáticamente.
+/// La llama «Comprobar» en Ajustes y, si el servidor declara solo texto,
+/// la primera captura de `answer_mode_search`.
 pub fn probe_vision(cfg: &Config) -> VisionCheck {
+    let nunca = AtomicBool::new(false);
+    probe_vision_with_cancel(cfg, &nunca)
+}
+
+/// Como `probe_vision`, pero vigilando `cancel` mientras el modelo
+/// puede estar cargándose (~1 min): la petición corre en un hilo y el
+/// hilo principal la corta al pulsar «Parar» sin esperar a la red.
+/// El hilo desacoplado termina solo cuando el servidor responde.
+fn probe_vision_with_cancel(cfg: &Config, cancel: &AtomicBool) -> VisionCheck {
+    if cancel.load(Ordering::Relaxed) {
+        return VisionCheck::Cancelled;
+    }
+    let cfg = cfg.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(probe_vision_inner(&cfg));
+    });
+    loop {
+        match rx.recv_timeout(std::time::Duration::from_millis(50)) {
+            Ok(result) => return result,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if cancel.load(Ordering::Relaxed) {
+                    return VisionCheck::Cancelled;
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return VisionCheck::Error(crate::i18n::t_current(crate::i18n::Key::VisionCheckStopped).into());
+            }
+        }
+    }
+}
+
+fn probe_vision_inner(cfg: &Config) -> VisionCheck {
     let mut px = Vec::with_capacity(128 * 128 * 4);
     for _row in 0..128 {
         for x in 0..128u32 {
@@ -340,7 +442,7 @@ pub fn probe_vision(cfg: &Config) -> VisionCheck {
         data.len() < 4 << 20
     }) {
         Ok(s) => s,
-        Err(e) => return VisionCheck::Error(format!("No se ha podido comprobar la visión: {e}")),
+        Err(e) => return VisionCheck::Error(crate::i18n::t_current(crate::i18n::Key::VisionCheckFailed).replace("{}", &e.to_string())),
     };
     if status != 200 {
         return if rejects_images(status, &data) {
@@ -357,9 +459,7 @@ pub fn probe_vision(cfg: &Config) -> VisionCheck {
         // modelo que razona puede agotar `max_tokens` pensando. No es un
         // «no»; se deja el estado como estaba.
         _ => {
-            return VisionCheck::Error(
-                "Respuesta vacía o no reconocida; no se ha podido confirmar la visión.".into(),
-            );
+            return VisionCheck::Error(crate::i18n::t_current(crate::i18n::Key::VisionCheckEmpty).into());
         }
     };
     if answer_is_red_then_blue(&text) {
@@ -379,7 +479,7 @@ fn answer_is_red_then_blue(text: &str) -> bool {
         .map(str::to_string)
         .collect();
     let first = |set: &[&str]| tokens.iter().position(|t| set.contains(&t.as_str()));
-    matches!((first(&["rojo", "red"]), first(&["azul", "blue"])), (Some(r), Some(b)) if r < b)
+    matches!((first(&["rojo", "red", "vermello"]), first(&["azul", "blue"])), (Some(r), Some(b)) if r < b)
 }
 
 /// Separa el flujo SSE en líneas `data:`, aunque lleguen partidas entre lecturas.
@@ -434,7 +534,7 @@ fn build_messages(cfg: &Config, conv: &Conversation, image: Option<&str>) -> Vec
 fn build_messages_for(cfg: &Config, conv: &Conversation, image: Option<&str>, mode: harness::Mode, today: &str, search_available: bool) -> Vec<Value> {
     let system = format!(
         "{}\n\n{BOLD_INSTRUCTION}\n\n{}",
-        cfg.system_prompt,
+        crate::i18n::effective_system_prompt(cfg),
         harness::instruction(mode, search_available, today)
     );
     let mut msgs = vec![json!({"role": "system", "content": system})];
@@ -519,10 +619,11 @@ fn finalize_tool_calls(acc: &BTreeMap<usize, PendingCall>) -> Vec<PendingCall> {
 /// Al reintentar sin `tools`, el mensaje system vuelve al prompt guardado
 /// más la instrucción de negrita (que sí debe quedar) y la del modo sin
 /// búsqueda: sin la búsqueda el modelo no debe creer tener herramienta.
-fn strip_search_instruction(messages: &mut [Value], system_prompt: &str, mode: harness::Mode, today: &str) {
+fn strip_search_instruction(messages: &mut [Value], cfg: &Config, mode: harness::Mode, today: &str) {
     if let Some(first) = messages.first_mut() {
         first["content"] = json!(format!(
-            "{system_prompt}\n\n{BOLD_INSTRUCTION}\n\n{}",
+            "{}\n\n{BOLD_INSTRUCTION}\n\n{}",
+            crate::i18n::effective_system_prompt(cfg),
             harness::instruction(mode, false, today)
         ));
     }
@@ -612,19 +713,77 @@ pub(crate) fn answer_mode_search<'a>(
     if cfg.model.trim().is_empty() {
         let _ = shot.preserve_full(&crate::history::full_path(&conv.id));
         write_turn_trace(cfg, trace_started, mode, &[], "", &[], "no_model");
-        return emit(Event::Error("No hay ningún modelo elegido. Selecciónalo en Ajustes, desde el icono de la bandeja.".into()));
+        return emit(Event::Error(crate::i18n::t_current(crate::i18n::Key::NoModelChosen).into()));
     }
     let path = image_path(&conv.id);
     if !path.exists() {
         let _ = crate::config::write_atomic(&path, shot.png());
     }
 
-    let mut vision = vision_initial(cfg, true);
     let vkey = format!("{}|{}", cfg.endpoint, cfg.model);
+    // Lo comprobado manda sobre lo declarado. Declarado solo texto no
+    // se toma como definitivo (llama-swap puede mentir): se comprueba
+    // una vez, en la primera captura; lo demás usa imagen como antes.
+    let mut vision = if !cfg.use_vision {
+        false
+    } else if let Some(v) = checked_vision(cfg, &vkey) {
+        v
+    } else if declared_vision_for(cfg, true) == Some(false) {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = shot.preserve_full(&crate::history::full_path(&conv.id));
+            write_turn_trace(cfg, trace_started, mode, &[], "", &[], "cancelled");
+            return;
+        }
+        let lock = probe_lock(&vkey);
+        // Con `try_lock`: una segunda captura que espera a la sonda de la
+        // primera debe atender a «Parar» sin esperar a que acabe (hasta
+        // ~1 min si el modelo está frío).
+        let _guard = loop {
+            match lock.try_lock() {
+                Ok(guard) => break guard,
+                Err(std::sync::TryLockError::Poisoned(e)) => break e.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    if cancel.load(Ordering::Relaxed) {
+                        let _ = shot.preserve_full(&crate::history::full_path(&conv.id));
+                        write_turn_trace(cfg, trace_started, mode, &[], "", &[], "cancelled");
+                        return;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+            }
+        };
+        // Otra captura pudo comprobarlo mientras esperábamos el cerrojo.
+        if let Some(v) = checked_vision(cfg, &vkey) {
+            v
+        } else {
+            emit(Event::Status(crate::i18n::t_current(crate::i18n::Key::CheckingVision).into()));
+            match probe_vision_with_cancel(cfg, cancel) {
+                VisionCheck::Yes => {
+                    save_vision_checked(&cfg.endpoint, &cfg.model, true);
+                    true
+                }
+                VisionCheck::No => {
+                    save_vision_checked(&cfg.endpoint, &cfg.model, false);
+                    false
+                }
+                // Error (401, 5xx pasajero, red…): no se guarda nada; se
+                // intenta con imagen este turno para que el error real
+                // del servidor se vea, no un «no admite imágenes».
+                VisionCheck::Error(_) => true,
+                VisionCheck::Cancelled => {
+                    let _ = shot.preserve_full(&crate::history::full_path(&conv.id));
+                    write_turn_trace(cfg, trace_started, mode, &[], "", &[], "cancelled");
+                    return;
+                }
+            }
+        }
+    } else {
+        true
+    };
 
     loop {
         if !vision && conv.ocr.is_none() {
-            emit(Event::Status("Leyendo el texto de la captura…".into()));
+            emit(Event::Status(crate::i18n::t_current(crate::i18n::Key::ReadingCaptureText).into()));
             match ocr::recognize_shot(shot) {
                 Ok(t) => {
                     emit(Event::Ocr(t.clone()));
@@ -633,17 +792,20 @@ pub(crate) fn answer_mode_search<'a>(
                 Err(e) => {
                     let _ = shot.preserve_full(&crate::history::full_path(&conv.id));
                     write_turn_trace(cfg, trace_started, mode, &[], "", &[], "ocr_failed");
-                    return emit(Event::Error(format!("El OCR de Windows ha fallado: {}", e.message())));
+                    return emit(Event::Error(crate::i18n::t_current(crate::i18n::Key::OcrFailed).replace("{}", &e.message())));
                 }
             }
         }
         if !vision && conv.ocr.as_deref() == Some("") {
             let _ = shot.preserve_full(&crate::history::full_path(&conv.id));
             write_turn_trace(cfg, trace_started, mode, &[], "", &[], "no_text_in_capture");
-            return emit(Event::Error(format!(
-                "«{}» no admite imágenes y en la captura no hay texto legible. Para identificar objetos hace falta un modelo con visión; elígelo en Ajustes.",
-                cfg.model
-            )));
+            // Solo si está comprobado que no ve imágenes se dice eso:
+            // lo declarado o un error no son prueba de nada.
+            return emit(Event::Error(if checked_vision(cfg, &vkey) == Some(false) {
+                crate::i18n::t_current(crate::i18n::Key::NoModelNoText).replace("{}", &cfg.model)
+            } else {
+                crate::i18n::t_current(crate::i18n::Key::NoTextNoVision).into()
+            }));
         }
         // El PNG ya existe y el OCR, si hizo falta, se hizo a tamaño
         // completo. Si la captura supera `MAX_SEND`, se conserva el
@@ -661,7 +823,7 @@ pub(crate) fn answer_mode_search<'a>(
             write_turn_trace(cfg, trace_started, mode, &[], "", &[], "cancelled");
             return;
         }
-        emit(Event::Status(if vision { "Mirando la captura…".into() } else { "Pensando (solo texto OCR)…".into() }));
+        emit(Event::Status(if vision { crate::i18n::t_current(crate::i18n::Key::LookingAtCapture).into() } else { crate::i18n::t_current(crate::i18n::Key::ThinkingOcrOnly).into() }));
 
         let url = vision.then(|| {
             format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(shot.png()))
@@ -726,7 +888,7 @@ pub(crate) fn answer_mode_search<'a>(
             let (status, err) = match (res, stream_err) {
                 (Err(e), _) => {
                     write_turn_trace(cfg, trace_started, mode, &trace_attempts, &turn_text, &sources, "http_error");
-                    return emit(Event::Error(format!("No he podido completar la petición a {}: {e}", cfg.endpoint)));
+                    return emit(Event::Error(crate::i18n::t_current(crate::i18n::Key::RequestFailed).replacen("{}", &cfg.endpoint, 1).replacen("{}", &e.to_string(), 1)));
                 }
                 (Ok(_), Some(b)) => (500, b),
                 (Ok(s), None) => (s, err),
@@ -737,7 +899,7 @@ pub(crate) fn answer_mode_search<'a>(
                 if !with_tools || calls.is_empty() {
                     let stop = if got { "done" } else { "no_text" };
                     write_turn_trace(cfg, trace_started, mode, &trace_attempts, &turn_text, &sources, stop);
-                    return emit(if got { Event::Done } else { Event::Error("El modelo no ha devuelto ningún texto.".into()) });
+                    return emit(if got { Event::Done } else { Event::Error(crate::i18n::t_current(crate::i18n::Key::NoTextReturned).into()) });
                 }
                 // Los mensajes de herramienta viven solo en este turno: el
                 // historial de chat solo guarda la respuesta final.
@@ -755,9 +917,9 @@ pub(crate) fn answer_mode_search<'a>(
                         return;
                     }
                     let content = if call.name != "buscar_web" {
-                        format!("Herramienta desconocida: {}", call.name)
+                        crate::i18n::t_current(crate::i18n::Key::UnknownTool).replace("{}", &call.name)
                     } else if searches_done >= spec.max_searches {
-                        "Límite de búsquedas alcanzado".to_string()
+                        crate::i18n::t_current(crate::i18n::Key::SearchLimit).to_string()
                     } else {
                         searches_done += 1;
                         let consulta = serde_json::from_str::<Value>(&call.arguments)
@@ -765,7 +927,7 @@ pub(crate) fn answer_mode_search<'a>(
                             .and_then(|v| v["consulta"].as_str().map(str::to_string));
                         match consulta {
                             Some(q) if !q.trim().is_empty() => {
-                                emit(Event::Status(format!("Buscando en la web: {}…", q.trim())));
+                                emit(Event::Status(crate::i18n::t_current(crate::i18n::Key::SearchingWeb).replace("{}", q.trim())));
                                 let started = Instant::now();
                                 let outcome = match search {
                                     Some(f) => f(&q),
@@ -790,11 +952,11 @@ pub(crate) fn answer_mode_search<'a>(
                                             results: 0,
                                             elapsed_ms: started.elapsed().as_millis() as u64,
                                         });
-                                        format!("La búsqueda ha fallado: {e}")
+                                        crate::i18n::t_current(crate::i18n::Key::SearchFailed).replace("{}", &e.to_string())
                                     }
                                 }
                             }
-                            _ => "No se ha podido interpretar la consulta de búsqueda.".into(),
+                            _ => crate::i18n::t_current(crate::i18n::Key::BadSearchQuery).into(),
                         }
                     };
                     messages.push(json!({"role": "tool", "tool_call_id": call.id, "content": content}));
@@ -810,14 +972,14 @@ pub(crate) fn answer_mode_search<'a>(
                 continue;
             }
             if vision && !got && rejects_images(status, &err) {
-                vision_set(&vkey, false);
+                // Solo este turno: un rechazo no tapa a lo comprobado.
                 vision = false;
                 vision_fallback = true;
                 break;
             }
             if with_tools && rejects_tools(status, &err) {
                 tools_disabled = true;
-                strip_search_instruction(&mut messages, &cfg.system_prompt, mode, &today);
+                strip_search_instruction(&mut messages, cfg, mode, &today);
                 continue;
             }
             write_turn_trace(cfg, trace_started, mode, &trace_attempts, &turn_text, &sources, "http_error");
@@ -825,7 +987,7 @@ pub(crate) fn answer_mode_search<'a>(
         }
         if !vision_fallback {
             write_turn_trace(cfg, trace_started, mode, &trace_attempts, &turn_text, &sources, "max_rounds");
-            return emit(Event::Error("El modelo no ha devuelto una respuesta final tras las búsquedas.".into()));
+            return emit(Event::Error(crate::i18n::t_current(crate::i18n::Key::NoFinalAnswer).into()));
         }
     }
 }
@@ -922,7 +1084,7 @@ mod tests {
 
     #[test]
     fn bold_instruction_only_in_sent_copy_and_survives_strip() {
-        let cfg = Config { model: "m".into(), system_prompt: "Prompt base.".into(), ..Default::default() };
+        let cfg = Config { model: "m".into(), system_prompt: "Prompt base.".into(), ui_language: "es".into(), ..Default::default() };
         let conv = Conversation { id: "x".into(), updated: 0, ocr: None, messages: vec![] };
         let mut msgs = build_messages(&cfg, &conv, None);
         let sent = msgs[0]["content"].as_str().unwrap();
@@ -933,10 +1095,10 @@ mod tests {
         // Al quitar la instrucción de búsqueda, la de negrita queda y la
         // del modo pasa a la versión sin búsqueda.
         msgs[0]["content"] = json!(format!("{BOLD_INSTRUCTION}\n\nbuscar_web"));
-        strip_search_instruction(&mut msgs, &cfg.system_prompt, harness::Mode::Fast, "2026-12-29");
+        strip_search_instruction(&mut msgs, &cfg, harness::Mode::Fast, "2026-12-29");
         assert_eq!(
             msgs[0]["content"].as_str().unwrap(),
-            format!("Prompt base.\n\n{BOLD_INSTRUCTION}\n\n{}", harness::instruction(harness::Mode::Fast, false, "2026-12-29"))
+            format!("Prompt base.\n\n{}\n\n{BOLD_INSTRUCTION}\n\n{}", crate::i18n::answer_directive(crate::i18n::LanguageCode::Es), harness::instruction(harness::Mode::Fast, false, "2026-12-29"))
         );
     }
 
@@ -1023,6 +1185,10 @@ mod tests {
     }
 
     fn run_answer_mode(cfg: Config, chat: &Fake, forced: Option<harness::Mode>, text: &str) -> Vec<String> {
+        // `LOCALCOMPANION_DATA` es global al proceso: sin este cerrojo,
+        // una comprobación automática podría guardar en el directorio
+        // de otro test en paralelo.
+        let _guards = answer_guard();
         let data = std::env::temp_dir().join(format!("lc-llm-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&data);
         std::env::set_var("LOCALCOMPANION_DATA", &data);
@@ -1095,6 +1261,9 @@ mod tests {
 
     #[test]
     fn bgra_se_suelta_antes_de_que_responda_el_servidor() {
+        // `LOCALCOMPANION_DATA` es global: sin este cerrojo, otro test
+        // puede cambiarlo a mitad de esta captura.
+        let _guards = answer_guard();
         for (w, h) in [(100u32, 100u32), (1600, 1000)] {
             let (base, received) = slow_server();
             let data = std::env::temp_dir().join(format!("lc-llm-slow-{w}-{h}-{}", std::process::id()));
@@ -1327,7 +1496,7 @@ mod tests {
 
     #[test]
     fn probe_vision_accepts_red_then_blue() {
-        for answer in ["rojo y azul", "Red, blue", "El primero es rojo y el segundo, azul"] {
+        for answer in ["rojo y azul", "Red, blue", "El primero es rojo y el segundo, azul", "vermello e azul", "O primeiro é vermello e o segundo, azul"] {
             let fake = fake_server(vec![(200, probe_reply(answer))]);
             assert_eq!(probe_vision(&probe_cfg(&fake.base)), VisionCheck::Yes, "{answer}");
             let req = fake.requests.lock().unwrap()[0].clone();
@@ -1352,6 +1521,8 @@ mod tests {
 
     #[test]
     fn probe_vision_empty_or_invalid_json_is_error_not_no() {
+        let _lock = crate::config::TEST_DATA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::i18n::set_from_config_value("es");
         for body in [
             probe_reply(""),
             probe_reply("   "),
@@ -1399,24 +1570,24 @@ mod tests {
     #[test]
     fn cache_declared_vision_updates_without_overwriting_checked() {
         let endpoint = "http://cache-test/v1";
-        let mut checked = HashMap::new();
-        checked.insert(format!("{endpoint}|checked"), true);
-        // Lo comprobado ya está en la caché: la recarga no debe pisarlo.
+        // Lo comprobado ya está en la caché: la recarga declarada no
+        // debe pisarlo (cachés separadas).
         vision_set(&format!("{endpoint}|checked"), true);
         let list = vec![
             ModelInfo { id: "m".into(), vision: Some(true), aliases: vec!["alias".into()] },
             ModelInfo { id: "checked".into(), vision: Some(false), aliases: vec![] },
             ModelInfo { id: "unknown".into(), vision: None, aliases: vec![] },
         ];
-        cache_declared_vision(endpoint, &checked, &list);
-        assert_eq!(vision_known(&format!("{endpoint}|m")), Some(true));
-        assert_eq!(vision_known(&format!("{endpoint}|alias")), Some(true));
-        assert_eq!(vision_known(&format!("{endpoint}|checked")), Some(true));
-        assert_eq!(vision_known(&format!("{endpoint}|unknown")), None);
+        cache_declared_vision(endpoint, &list);
+        assert_eq!(vision_declared_cached(endpoint, "m"), Some(true));
+        assert_eq!(vision_declared_cached(endpoint, "alias"), Some(true));
+        assert_eq!(vision_declared_cached(endpoint, "checked"), Some(false));
+        assert_eq!(checked_known(&format!("{endpoint}|checked")), Some(true));
+        assert_eq!(vision_declared_cached(endpoint, "unknown"), None);
         // Si el servidor cambia lo declarado, la siguiente recarga lo refleja.
         let changed = vec![ModelInfo { id: "m".into(), vision: Some(false), aliases: vec![] }];
-        cache_declared_vision(endpoint, &checked, &changed);
-        assert_eq!(vision_known(&format!("{endpoint}|m")), Some(false));
+        cache_declared_vision(endpoint, &changed);
+        assert_eq!(vision_declared_cached(endpoint, "m"), Some(false));
     }
 
     #[test]
@@ -1480,5 +1651,519 @@ mod tests {
         });
         assert_eq!(request(&url, "", Some(b"{}"), &mut |_, _| false), Ok(200));
         assert!(rx.recv_timeout(std::time::Duration::from_secs(3)).is_ok(), "la conexión sigue abierta");
+    }
+
+    // --- Comprobación automática de visión declarada solo texto ---
+
+    static ANSWER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// ANSWER_LOCK (serializa LOCALCOMPANION_DATA dentro de llm)
+    /// más el cerrojo común de config: Ajustes fija la misma variable
+    /// global y no debe hacerlo a mitad de una captura de estos tests.
+    fn answer_guard() -> (std::sync::MutexGuard<'static, ()>, std::sync::MutexGuard<'static, ()>) {
+        (
+            ANSWER_LOCK.lock().unwrap_or_else(|e| e.into_inner()),
+            crate::config::TEST_DATA_LOCK.lock().unwrap_or_else(|e| e.into_inner()),
+        )
+    }
+    static DATA_COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    fn do_answer(cfg: Config, _chat: &Fake, forced: Option<harness::Mode>, text: &str, cancel: &AtomicBool) -> Vec<String> {
+        do_answer_shot(cfg, _chat, forced, text, cancel, crate::image::Image { w: 1, h: 1, px: vec![0, 0, 0, 255] })
+    }
+
+    fn do_answer_shot(cfg: Config, _chat: &Fake, forced: Option<harness::Mode>, text: &str, cancel: &AtomicBool, img: crate::image::Image) -> Vec<String> {
+        let conv = Conversation {
+            id: "llm-cycle".into(),
+            updated: 0,
+            ocr: Some("captura".into()),
+            messages: vec![crate::history::Message { role: "user".into(), text: text.into(), auto: false, ..Default::default() }],
+        };
+        let shot = crate::image::Shot::new(img);
+        let events: std::sync::Mutex<Vec<String>> = Default::default();
+        let emit = |e: Event| {
+            let s = match e {
+                Event::Status(s) => format!("status:{s}"),
+                Event::Delta(t) => format!("delta:{t}"),
+                Event::Sources(s) => format!("sources:{}", s.iter().map(|x| x.number.to_string()).collect::<Vec<_>>().join(",")),
+                Event::Done => "done".into(),
+                Event::Error(e) => format!("error:{e}"),
+                Event::Ocr(t) => format!("ocr:{t}"),
+            };
+            events.lock().unwrap().push(s);
+        };
+        answer_mode(&cfg, conv, &shot, cancel, &emit, forced);
+        events.into_inner().unwrap()
+    }
+
+    fn unique_data_dir() -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("lc-llm-{}-{}", std::process::id(), DATA_COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst)));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::env::set_var("LOCALCOMPANION_DATA", &dir);
+        dir
+    }
+
+    fn run_in_dir(cfg: Config, chat: &Fake, forced: Option<harness::Mode>, text: &str, data: &std::path::Path) -> Vec<String> {
+        std::env::set_var("LOCALCOMPANION_DATA", data);
+        let cancel = AtomicBool::new(false);
+        do_answer(cfg, chat, forced, text, &cancel)
+    }
+
+    fn run_in_unique_dir(cfg: Config, chat: &Fake, forced: Option<harness::Mode>, text: &str) -> (Vec<String>, std::path::PathBuf) {
+        let _guards = answer_guard();
+        // Las aserciones de estado van en español: se fija el idioma
+        // bajo el cerrojo para no heredar el de otro test.
+        crate::i18n::set_from_config_value("es");
+        let data = unique_data_dir();
+        let events = run_in_dir(cfg, chat, forced, text, &data);
+        (events, data)
+    }
+
+    fn run_in_unique_dir_prepped<F: Fn(&std::path::Path)>(cfg: Config, chat: &Fake, forced: Option<harness::Mode>, text: &str, prep: F) -> (Vec<String>, std::path::PathBuf) {
+        let _guards = answer_guard();
+        crate::i18n::set_from_config_value("es");
+        let data = unique_data_dir();
+        prep(&data);
+        let events = run_in_dir(cfg, chat, forced, text, &data);
+        (events, data)
+    }
+
+    fn read_saved_checked(data: &std::path::Path, endpoint: &str, model: &str) -> Option<bool> {
+        let v: Value = serde_json::from_slice(&std::fs::read(data.join("config.json")).ok()?).ok()?;
+        v["vision_checked"].get(format!("{endpoint}|{model}"))?.as_bool()
+    }
+
+    fn text_only_models(model: &str) -> String {
+        format!(r#"{{"data":[{{"id":"{model}","architecture":{{"input_modalities":["text"]}}}}]}}"#)
+    }
+
+    #[test]
+    fn rejects_images_transient_proxy_errors_are_not_rejections() {
+        assert!(!rejects_images(502, b"image input is not supported"));
+        assert!(!rejects_images(503, b"vision gateway busy, image queue full"));
+        assert!(!rejects_images(504, b"image timeout"));
+        assert!(rejects_images(500, b"image input is not supported - hint: provide the mmproj"));
+        assert!(rejects_images(400, b"image input is not supported"));
+        assert!(rejects_images(415, b"image unsupported"));
+        assert!(rejects_images(422, b"vision not supported"));
+        assert!(!rejects_images(401, b"image"));
+        assert!(!rejects_images(404, b"image"));
+    }
+
+    #[test]
+    fn probe_vision_503_with_image_text_is_error_not_no() {
+        let fake = fake_server(vec![(503, r#"{"error":{"message":"image service busy"}}"#.into())]);
+        assert!(matches!(probe_vision(&probe_cfg(&fake.base)), VisionCheck::Error(_)));
+        let fake = fake_server(vec![(502, r#"{"error":{"message":"image gateway"}}"#.into())]);
+        assert!(matches!(probe_vision(&probe_cfg(&fake.base)), VisionCheck::Error(_)));
+    }
+
+    #[test]
+    fn auto_probe_declared_text_only_yes_sends_image_and_saves_true() {
+        let chat = fake_server(vec![
+            (200, text_only_models("test")),
+            (200, probe_reply("rojo y azul")),
+            (200, sse(vec![content_delta("hola")])),
+        ]);
+        let mut cfg = test_cfg(&format!("{}/v1", chat.base));
+        cfg.use_vision = true;
+        cfg.web_search = false;
+        let (events, data) = run_in_unique_dir_prepped(cfg.clone(), &chat, None, "¿Qué es esto?", |dir| {
+            let _ = std::fs::write(dir.join("config.json"), json!({
+                "endpoint": cfg.endpoint, "model": cfg.model, "use_vision": true,
+                "hotkey": "Ctrl+Shift+Space", "system_prompt": "Prompt distinto.", "vision_checked": {}
+            }).to_string());
+        });
+        assert!(events.iter().any(|e| e == "status:Comprobando si el modelo ve imágenes…"), "{events:?}");
+        assert!(events.iter().any(|e| e == "done"), "{events:?}");
+        let reqs = chat.requests.lock().unwrap().clone();
+        assert_eq!(reqs.len(), 3, "{reqs:?}");
+        assert!(reqs[0].contains("/models"), "{}", reqs[0]);
+        assert!(reqs[1].contains("¿Qué dos colores"), "{}", reqs[1]);
+        assert!(reqs[2].contains("image_url"), "{}", reqs[2]);
+        assert_eq!(read_saved_checked(&data, &cfg.endpoint, "test"), Some(true));
+        // Al guardar se relee el disco: el resto de campos no se pisa.
+        let v: Value = serde_json::from_slice(&std::fs::read(data.join("config.json")).unwrap()).unwrap();
+        assert_eq!(v["hotkey"], "Ctrl+Shift+Space");
+        assert_eq!(v["system_prompt"], "Prompt distinto.");
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn auto_probe_declared_text_only_no_uses_ocr_and_saves_false() {
+        let chat = fake_server(vec![
+            (200, text_only_models("test")),
+            (500, r#"{"error":{"message":"image input is not supported - hint: provide the mmproj"}}"#.into()),
+            (200, sse(vec![content_delta("hola")])),
+        ]);
+        let mut cfg = test_cfg(&format!("{}/v1", chat.base));
+        cfg.use_vision = true;
+        cfg.web_search = false;
+        let (events, data) = run_in_unique_dir(cfg.clone(), &chat, None, "¿Qué es esto?");
+        assert!(events.iter().any(|e| e == "status:Comprobando si el modelo ve imágenes…"), "{events:?}");
+        assert!(events.iter().any(|e| e == "done"), "{events:?}");
+        let reqs = chat.requests.lock().unwrap().clone();
+        assert_eq!(reqs.len(), 3, "{reqs:?}");
+        assert!(!reqs[2].contains("image_url"), "{}", reqs[2]);
+        assert!(reqs[2].contains("captura"), "{}", reqs[2]);
+        assert_eq!(read_saved_checked(&data, &cfg.endpoint, "test"), Some(false));
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn auto_probe_401_does_not_save_and_shows_real_error() {
+        let chat = fake_server(vec![
+            (200, text_only_models("test")),
+            (401, r#"{"error":{"message":"invalid key"}}"#.into()),
+            (401, r#"{"error":{"message":"invalid key"}}"#.into()),
+        ]);
+        let mut cfg = test_cfg(&format!("{}/v1", chat.base));
+        cfg.use_vision = true;
+        cfg.web_search = false;
+        let (events, data) = run_in_unique_dir(cfg.clone(), &chat, None, "¿Qué es esto?");
+        let reqs = chat.requests.lock().unwrap().clone();
+        assert_eq!(reqs.len(), 3, "{reqs:?}");
+        assert!(events.iter().any(|e| e.contains("401")), "{events:?}");
+        assert!(!events.iter().any(|e| e.contains("no admite imágenes")), "{events:?}");
+        assert_eq!(read_saved_checked(&data, &cfg.endpoint, "test"), None);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn auto_probe_503_with_image_text_does_not_save_and_chat_can_succeed() {
+        let chat = fake_server(vec![
+            (200, text_only_models("test")),
+            (503, r#"{"error":{"message":"image service busy while loading"}}"#.into()),
+            (200, sse(vec![content_delta("hola")])),
+        ]);
+        let mut cfg = test_cfg(&format!("{}/v1", chat.base));
+        cfg.use_vision = true;
+        cfg.web_search = false;
+        let (events, data) = run_in_unique_dir(cfg.clone(), &chat, None, "¿Qué es esto?");
+        assert!(events.iter().any(|e| e == "done"), "{events:?}");
+        let reqs = chat.requests.lock().unwrap().clone();
+        assert_eq!(reqs.len(), 3, "{reqs:?}");
+        assert!(reqs[2].contains("image_url"), "{}", reqs[2]);
+        assert_eq!(read_saved_checked(&data, &cfg.endpoint, "test"), None);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn second_capture_does_not_probe_again() {
+        // Un solo servidor: lista, sonda, chat y luego solo el chat de
+        // la segunda captura (mismo endpoint, caché de sesión).
+        let chat = fake_server(vec![
+            (200, text_only_models("test")),
+            (200, probe_reply("rojo y azul")),
+            (200, sse(vec![content_delta("uno")])),
+            (200, sse(vec![content_delta("dos")])),
+        ]);
+        let mut cfg = test_cfg(&format!("{}/v1", chat.base));
+        cfg.use_vision = true;
+        cfg.web_search = false;
+        let (events, data) = run_in_unique_dir(cfg.clone(), &chat, None, "¿Qué es esto?");
+        assert!(events.iter().any(|e| e == "done"), "{events:?}");
+        assert_eq!(read_saved_checked(&data, &cfg.endpoint, "test"), Some(true));
+        assert_eq!(chat.requests.lock().unwrap().len(), 3);
+        // Segunda captura con la misma configuración en memoria (sin
+        // vision_checked): la caché de sesión comprobada evita sonda y lista.
+        let _guards = answer_guard();
+        let events2 = run_in_dir(cfg, &chat, None, "¿Y esto?", &data);
+        assert!(events2.iter().any(|e| e == "done"), "{events2:?}");
+        let reqs = chat.requests.lock().unwrap().clone();
+        assert_eq!(reqs.len(), 4, "{reqs:?}");
+        assert!(reqs[3].contains("image_url"), "{}", reqs[3]);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn checked_true_wins_over_declared_text_only() {
+        let endpoint = "http://checked-wins/v1";
+        cache_declared_vision(endpoint, &[ModelInfo { id: "m".into(), vision: Some(false), aliases: vec![] }]);
+        let mut cfg = Config { endpoint: endpoint.into(), model: "m".into(), use_vision: true, ..Default::default() };
+        cfg.vision_checked.insert(format!("{endpoint}|m"), true);
+        assert!(vision_initial(&cfg, false));
+        assert!(vision_initial(&cfg, true));
+    }
+
+    #[test]
+    fn auto_probe_alias_of_llama_swap() {
+        let chat = fake_server(vec![
+            (200, r#"{"data":[{"id":"real","architecture":{"input_modalities":["text"]},"meta":{"llamaswap":{"aliases":["alias"]}}}]}"#.into()),
+            (200, probe_reply("rojo y azul")),
+            (200, sse(vec![content_delta("hola")])),
+        ]);
+        let mut cfg = test_cfg(&format!("{}/v1", chat.base));
+        cfg.use_vision = true;
+        cfg.web_search = false;
+        cfg.model = "alias".into();
+        let (events, data) = run_in_unique_dir(cfg.clone(), &chat, None, "¿Qué es esto?");
+        assert!(events.iter().any(|e| e == "done"), "{events:?}");
+        let reqs = chat.requests.lock().unwrap().clone();
+        assert_eq!(reqs.len(), 3, "{reqs:?}");
+        assert!(reqs[2].contains("image_url"), "{}", reqs[2]);
+        assert_eq!(read_saved_checked(&data, &cfg.endpoint, "alias"), Some(true));
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn cancel_during_auto_probe_stops_without_saving_or_chat() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let requests: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+        let seen = requests.clone();
+        std::thread::spawn(move || {
+            for i in 0..3usize {
+                let Ok((mut stream, _)) = listener.accept() else { break };
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                let mut raw = Vec::new();
+                let mut byte = [0u8; 1];
+                let mut content_len = 0usize;
+                loop {
+                    if stream.read(&mut byte).unwrap_or(0) == 0 { break; }
+                    raw.push(byte[0]);
+                    if raw.ends_with(b"\r\n\r\n") {
+                        for line in String::from_utf8_lossy(&raw).lines() {
+                            if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                        break;
+                    }
+                }
+                let mut body_bytes = vec![0u8; content_len];
+                if content_len > 0 { let _ = stream.read_exact(&mut body_bytes); }
+                raw.extend(body_bytes);
+                seen.lock().unwrap().push(String::from_utf8_lossy(&raw).into_owned());
+                let body = if i == 0 {
+                    text_only_models("test")
+                } else if i == 1 {
+                    std::thread::sleep(std::time::Duration::from_millis(1500));
+                    probe_reply("rojo y azul")
+                } else {
+                    sse(vec![content_delta("hola")])
+                };
+                let _ = stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes());
+            }
+        });
+        let _guards = answer_guard();
+        let data = unique_data_dir();
+        std::env::set_var("LOCALCOMPANION_DATA", &data);
+        let mut cfg = test_cfg(&format!("{base}/v1"));
+        cfg.use_vision = true;
+        cfg.web_search = false;
+        let cancel = AtomicBool::new(false);
+        let (events, elapsed) = std::thread::scope(|scope| {
+            let handle = scope.spawn(|| {
+                let started = std::time::Instant::now();
+                let ev = do_answer(cfg.clone(), &Fake { base: base.clone(), requests: requests.clone() }, None, "¿Qué es esto?", &cancel);
+                (ev, started.elapsed())
+            });
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            cancel.store(true, Ordering::Relaxed);
+            handle.join().unwrap()
+        });
+        assert!(elapsed < std::time::Duration::from_millis(1000), "la cancelación tardó {elapsed:?}");
+        assert!(!events.iter().any(|e| e == "done" || e.starts_with("error:")), "{events:?}");
+        assert!(requests.lock().unwrap().len() <= 2, "{:?}", requests.lock().unwrap());
+        assert_eq!(read_saved_checked(&data, &cfg.endpoint, "test"), None);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn wide_capture_cancelled_during_probe_preserves_full_original() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let requests: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+        let seen = requests.clone();
+        std::thread::spawn(move || {
+            for i in 0..3usize {
+                let Ok((mut stream, _)) = listener.accept() else { break };
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                let mut raw = Vec::new();
+                let mut byte = [0u8; 1];
+                let mut content_len = 0usize;
+                loop {
+                    if stream.read(&mut byte).unwrap_or(0) == 0 { break; }
+                    raw.push(byte[0]);
+                    if raw.ends_with(b"\r\n\r\n") {
+                        for line in String::from_utf8_lossy(&raw).lines() {
+                            if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                        break;
+                    }
+                }
+                let mut body_bytes = vec![0u8; content_len];
+                if content_len > 0 { let _ = stream.read_exact(&mut body_bytes); }
+                raw.extend(body_bytes);
+                seen.lock().unwrap().push(String::from_utf8_lossy(&raw).into_owned());
+                let body = if i == 0 {
+                    text_only_models("test")
+                } else if i == 1 {
+                    std::thread::sleep(std::time::Duration::from_millis(1500));
+                    probe_reply("rojo y azul")
+                } else {
+                    sse(vec![content_delta("hola")])
+                };
+                let _ = stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes());
+            }
+        });
+        let _guards = answer_guard();
+        let data = unique_data_dir();
+        std::env::set_var("LOCALCOMPANION_DATA", &data);
+        let mut cfg = test_cfg(&format!("{base}/v1"));
+        cfg.use_vision = true;
+        cfg.web_search = false;
+        let cancel = AtomicBool::new(false);
+        let (events, elapsed) = std::thread::scope(|scope| {
+            let handle = scope.spawn(|| {
+                let started = std::time::Instant::now();
+                let ev = do_answer_shot(
+                    cfg.clone(),
+                    &Fake { base: base.clone(), requests: requests.clone() },
+                    None,
+                    "¿Qué es esto?",
+                    &cancel,
+                    crate::image::Image { w: 2000, h: 100, px: vec![0u8; 2000 * 100 * 4] },
+                );
+                (ev, started.elapsed())
+            });
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            cancel.store(true, Ordering::Relaxed);
+            handle.join().unwrap()
+        });
+        assert!(elapsed < std::time::Duration::from_millis(1000), "la cancelación tardó {elapsed:?}");
+        assert!(!events.iter().any(|e| e == "done" || e.starts_with("error:")), "{events:?}");
+        assert!(requests.lock().unwrap().len() <= 2, "{:?}", requests.lock().unwrap());
+        assert_eq!(read_saved_checked(&data, &cfg.endpoint, "test"), None);
+        // Cancelada durante la sonda, el original >1568 px debe quedar
+        // en el historial a su ancho original, no solo reducido.
+        let full = data.join("history").join("llm-cycle-full.png");
+        let img = crate::image::Image::from_png(&std::fs::read(&full).unwrap_or_else(|e| panic!("falta {full:?}: {e}"))).unwrap();
+        assert_eq!(img.w, 2000);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn wide_capture_cancelled_before_lock_preserves_full_original() {
+        let fake = fake_server(vec![(200, text_only_models("test"))]);
+        let mut cfg = test_cfg(&format!("{}/v1", fake.base));
+        cfg.use_vision = true;
+        cfg.web_search = false;
+        let _guards = answer_guard();
+        let data = unique_data_dir();
+        std::env::set_var("LOCALCOMPANION_DATA", &data);
+        let cancel = AtomicBool::new(true);
+        let events = do_answer_shot(
+            cfg.clone(),
+            &fake,
+            None,
+            "¿Qué es esto?",
+            &cancel,
+            crate::image::Image { w: 2000, h: 100, px: vec![0u8; 2000 * 100 * 4] },
+        );
+        assert!(!events.iter().any(|e| e == "done" || e.starts_with("error:")), "{events:?}");
+        let full = data.join("history").join("llm-cycle-full.png");
+        let img = crate::image::Image::from_png(&std::fs::read(&full).unwrap_or_else(|e| panic!("falta {full:?}: {e}"))).unwrap();
+        assert_eq!(img.w, 2000);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn second_capture_waiting_for_probe_lock_answers_cancel_promptly() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let requests: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+        let seen = requests.clone();
+        let probe_started: std::sync::Arc<AtomicBool> = Default::default();
+        let probe_started_seen = probe_started.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let seen = seen.clone();
+                let probe_started = probe_started_seen.clone();
+                std::thread::spawn(move || {
+                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                    let mut raw = Vec::new();
+                    let mut byte = [0u8; 1];
+                    let mut content_len = 0usize;
+                    loop {
+                        if stream.read(&mut byte).unwrap_or(0) == 0 { return; }
+                        raw.push(byte[0]);
+                        if raw.ends_with(b"\r\n\r\n") {
+                            for line in String::from_utf8_lossy(&raw).lines() {
+                                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                                    content_len = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                            break;
+                        }
+                    }
+                    let mut body_bytes = vec![0u8; content_len];
+                    if content_len > 0 && stream.read_exact(&mut body_bytes).is_err() { return; }
+                    raw.extend(body_bytes);
+                    let text = String::from_utf8_lossy(&raw).into_owned();
+                    seen.lock().unwrap().push(text.clone());
+                    let body = if text.contains("/models") {
+                        text_only_models("test")
+                    } else if text.contains("¿Qué dos colores") {
+                        probe_started.store(true, Ordering::Relaxed);
+                        std::thread::sleep(std::time::Duration::from_millis(1500));
+                        probe_reply("rojo y azul")
+                    } else {
+                        sse(vec![content_delta("hola")])
+                    };
+                    let _ = stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes());
+                });
+            }
+        });
+        let _guards = answer_guard();
+        let data = unique_data_dir();
+        std::env::set_var("LOCALCOMPANION_DATA", &data);
+        let mut cfg = test_cfg(&format!("{base}/v1"));
+        cfg.use_vision = true;
+        cfg.web_search = false;
+        let first_cancel = AtomicBool::new(false);
+        let second_cancel = AtomicBool::new(false);
+        let dummy = Fake { base: base.clone(), requests: requests.clone() };
+        let (first_events, second_events, second_elapsed) = std::thread::scope(|scope| {
+            let first = scope.spawn(|| {
+                do_answer(cfg.clone(), &dummy, None, "¿Qué es esto?", &first_cancel)
+            });
+            // Esperar a que la primera captura esté dentro de la sonda
+            // lenta (ya tiene el cerrojo de la sonda).
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !probe_started.load(Ordering::Relaxed) {
+                assert!(std::time::Instant::now() < deadline, "la primera captura no llegó a la sonda");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            let second = scope.spawn(|| {
+                let started = std::time::Instant::now();
+                let ev = do_answer(cfg.clone(), &dummy, None, "¿Y esto?", &second_cancel);
+                (ev, started.elapsed())
+            });
+            // La segunda debe estar ya esperando el cerrojo cuando se
+            // pulsa «Parar»: no debe esperar a que acabe la sonda.
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            second_cancel.store(true, Ordering::Relaxed);
+            let (second_events, second_elapsed) = second.join().unwrap();
+            (first.join().unwrap(), second_events, second_elapsed)
+        });
+        assert!(second_elapsed < std::time::Duration::from_millis(1000), "la segunda captura tardó en responder a «Parar»: {second_elapsed:?}");
+        assert!(!second_events.iter().any(|e| e == "done" || e.starts_with("error:")), "{second_events:?}");
+        assert!(first_events.iter().any(|e| e == "done"), "{first_events:?}");
+        let reqs = requests.lock().unwrap().clone();
+        let probes = reqs.iter().filter(|r| r.contains("¿Qué dos colores")).count();
+        let chats = reqs.iter().filter(|r| r.contains("chat/completions") && !r.contains("¿Qué dos colores")).count();
+        assert_eq!(probes, 1, "{reqs:?}");
+        assert_eq!(chats, 1, "{reqs:?}");
+        assert_eq!(read_saved_checked(&data, &cfg.endpoint, "test"), Some(true));
+        let _ = std::fs::remove_dir_all(&data);
     }
 }

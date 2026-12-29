@@ -93,6 +93,10 @@ pub fn trim_working_set() {
     }
 }
 
+/// Identificador del recurso de icono (`MAKEINTRESOURCE(1)`): el grupo
+/// de iconos se incrusta con id 1 en `build.rs`.
+const ICON_ID: usize = 1;
+
 pub fn icon(size: i32) -> HICON {
     // Una carga por tamaño: LoadImageW crea objetos GDI y Windows no los
     // libera al destruir la ventana que lleva el icono; reutilizar el
@@ -105,10 +109,32 @@ pub fn icon(size: i32) -> HICON {
         return h;
     }
     let h = unsafe {
-        LoadImageW(instance(), PCWSTR(1 as *const u16), IMAGE_ICON, size, size, LR_DEFAULTCOLOR)
+        // El 1 es el identificador del recurso, no una dirección:
+        // `without_provenance` lo deja como entero crudo sin la
+        // alineación que impondría `dangling::<u16>()` (2).
+        LoadImageW(instance(), PCWSTR(std::ptr::without_provenance(ICON_ID)), IMAGE_ICON, size, size, LR_DEFAULTCOLOR)
             .map(|h| HICON(h.0))
             .unwrap_or_default()
     };
     CACHED.with_borrow_mut(|c| c.insert(size, h));
     h
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn icono_usa_el_identificador_1() {
+        // Sin provenance: el entero crudo debe valer 1 (el id del
+        // recurso), no 2 como daría `dangling::<u16>()`.
+        assert_eq!(ICON_ID, 1);
+        assert_eq!(std::ptr::without_provenance::<u16>(ICON_ID) as usize, 1);
+        // Si el ejecutable lleva el grupo de iconos, la carga debe
+        // devolver un icono real, no el valor por defecto.
+        let present = unsafe { !windows::Win32::System::LibraryLoader::FindResourceW(instance(), PCWSTR(std::ptr::without_provenance(ICON_ID)), RT_GROUP_ICON).0.is_null() };
+        if present {
+            assert!(!icon(32).0.is_null(), "el recurso de icono está pero LoadImageW no lo carga");
+        }
+    }
 }

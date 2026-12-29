@@ -1,35 +1,16 @@
 //! Detección local del idioma de la captura, sin red ni dependencias.
 //!
-//! El idioma del usuario es el de Windows; si no se puede saber, español.
-//! El de la captura se decide por una heurística de palabras frecuentes y
-//! diacríticos: solo se afirma con una ventaja clara y texto suficiente;
-//! lo corto o dudoso devuelve `None` (sin botón «Traducir»).
-
-use windows::Win32::Globalization::GetUserDefaultLocaleName;
-
-/// Idioma del usuario a partir del locale por defecto de Windows
-/// (`es-ES` → `"es"`); `"es"` si no se puede leer.
-pub fn user_language() -> &'static str {
-    unsafe {
-        let mut buf = [0u16; 64];
-        if GetUserDefaultLocaleName(&mut buf) > 0 {
-            let name: String = buf.iter().take_while(|&&c| c != 0).map(|&c| char::from_u32(c as u32).unwrap_or('?')).collect();
-            return match name.split('-').next().unwrap_or("").to_ascii_lowercase().as_str() {
-                "en" => "en",
-                "fr" => "fr",
-                "de" => "de",
-                "it" => "it",
-                "pt" => "pt",
-                _ => "es",
-            };
-        }
-    }
-    "es"
-}
-
+//! El idioma de la captura se decide por una heurística de palabras
+//! frecuentes y diacríticos: solo se afirma con una ventaja clara y
+//! texto suficiente; lo corto o dudoso devuelve `None` (sin botón
+//! «Traducir»). El idioma de la interfaz es `i18n::current`.
 const STOP: &[(&str, &[&str])] = &[
     ("en", &["the", "is", "and", "of", "to", "in", "you", "that", "it", "for", "on", "are", "as", "with", "at", "by", "they", "this", "have", "from", "or", "not", "but", "we", "he", "she"]),
     ("es", &["el", "la", "los", "las", "un", "una", "de", "del", "que", "es", "con", "por", "para", "en", "y", "lo", "su", "al", "este", "esto", "como", "más", "pero", "los", "del"]),
+    // Gallego: las palabras compartidas con el español puntúan igual
+    // en ambos, así que hace falta un distintivo (unha, non, xa…)
+    // para ganar por dos: en duda, `None` (sin botón «Traducir»).
+    ("gl", &["unha", "non", "xa", "moi", "sen", "tamén", "agora", "outro", "outra", "iso", "isto", "de", "que", "en", "e", "con", "por", "para", "do", "da", "os", "as", "un", "este", "como", "máis", "pero", "se", "a", "o"]),
     ("fr", &["le", "la", "les", "des", "une", "de", "à", "et", "est", "que", "qui", "il", "elle", "au", "du", "dans", "par", "pour", "sur", "avec", "je", "nous"]),
     ("de", &["der", "die", "das", "und", "ist", "ein", "eine", "mit", "für", "auf", "zu", "im", "den", "ich", "wir", "von", "die", "nicht", "das"]),
     ("it", &["il", "di", "che", "è", "la", "un", "una", "per", "con", "non", "in", "del", "da", "non", "questo", "gli", "le", "sono"]),
@@ -80,6 +61,8 @@ pub fn should_translate(text: &str, user_lang: &str) -> bool {
 }
 
 /// Nombre del idioma de destino para la instrucción de traducción.
+/// Solo lo ejercita su test: la app usa `i18n::LanguageCode::own_name()`.
+#[cfg(test)]
 pub fn language_name(code: &str) -> &'static str {
     match code {
         "en" => "inglés",
@@ -87,6 +70,7 @@ pub fn language_name(code: &str) -> &'static str {
         "de" => "alemán",
         "it" => "italiano",
         "pt" => "portugués",
+        "gl" => "gallego",
         _ => "español",
     }
 }
@@ -101,6 +85,9 @@ mod tests {
         assert_eq!(detect_language("El precio es el mismo y no tienes que pagar por eso"), Some("es"));
         assert_eq!(detect_language("Le prix n'est pas le même et vous devez payer pour cela"), Some("fr"));
         assert_eq!(detect_language("Der Preis ist nicht der gleiche und Sie müssen dafür zahlen"), Some("de"));
+        assert_eq!(detect_language("O prezo non é o mesmo e non tes que pagar por iso xa"), Some("gl"));
+        // Español y gallego se parecen: sin distintivos claros, duda.
+        assert_eq!(detect_language("O prezo é o mesmo e non hai que pagar"), None);
     }
 
     #[test]
@@ -121,6 +108,7 @@ mod tests {
     #[test]
     fn language_names_cover_user_languages() {
         assert_eq!(language_name("en"), "inglés");
+        assert_eq!(language_name("gl"), "gallego");
         assert_eq!(language_name("xx"), "español");
     }
 }

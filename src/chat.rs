@@ -532,7 +532,7 @@ fn areas(hwnd: HWND) -> Areas {
         save,
         save_as,
         copy,
-        view: RECT { left: l, top: s(174), right: r, bottom: (row.top - s(6)).max(s(155)) },
+        view: RECT { left: l, top: s(174), right: r, bottom: (row.top - s(6)).max(s(175)) },
         status: RECT { right: r - s(120), ..row },
         again: RECT { left: r - s(112), ..row },
         // A la izquierda de «Nueva captura», sin solaparse a ningún DPI.

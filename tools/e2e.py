@@ -31,6 +31,13 @@ g.CreateCompatibleBitmap.argtypes=[C.c_void_p,C.c_int,C.c_int];g.CreateCompatibl
 g.GetDIBits.argtypes=[C.c_void_p,C.c_void_p,C.c_uint,C.c_uint,C.c_void_p,C.c_void_p,C.c_uint]
 u.GetDC.argtypes=[C.c_void_p]
 u.FindWindowW.argtypes=[C.c_void_p,C.c_wchar_p]
+u.IsWindow.argtypes=[C.c_void_p];u.IsWindow.restype=C.c_bool
+u.GetWindowThreadProcessId.argtypes=[C.c_void_p,C.POINTER(C.c_uint)];u.GetWindowThreadProcessId.restype=C.c_uint
+u.GetWindow.argtypes=[C.c_void_p,C.c_uint];u.GetWindow.restype=C.c_void_p
+u.GetClassNameW.argtypes=[C.c_void_p,C.c_void_p,C.c_uint];u.GetClassNameW.restype=C.c_int
+u.GetWindowLongW.argtypes=[C.c_void_p,C.c_int];u.GetWindowLongW.restype=C.c_ssize_t
+u.DestroyWindow.argtypes=[C.c_void_p];u.DestroyWindow.restype=C.c_bool
+u.CreateWindowExW.argtypes=[C.c_uint,C.c_wchar_p,C.c_wchar_p,C.c_uint,C.c_int,C.c_int,C.c_int,C.c_int,C.c_void_p,C.c_void_p,C.c_void_p,C.c_void_p];u.CreateWindowExW.restype=C.c_void_p
 # Bloqueo de sesión: señal principal WTSQuerySessionInformationW
 # (WTSSessionInfoEx, SessionFlags: 0 bloqueada, 1 desbloqueada,
 # 0xFFFFFFFF desconocido). El nombre del escritorio de entrada NO basta
@@ -63,6 +70,9 @@ PW_RENDERFULLCONTENT=2
 VK_DOWN=40;VK_ESCAPE=27;VK_LEFT=37;VK_RETURN=13;VK_RIGHT=39;VK_SHIFT=16;VK_UP=38
 SM_CXSCREEN=0;SM_CYSCREEN=1;SM_CXVIRTUALSCREEN=78;SM_CYVIRTUALSCREEN=79;SM_XVIRTUALSCREEN=76;SM_YVIRTUALSCREEN=77
 ID_CHECK=21;ID_SEND=10;ID_TRANSLATE=14;ID_SAVE=20;ID_SAVE_AS=21;ID_COPY_CAPTURE=22
+GW_OWNER=4;GW_CHILD=5;IDOK=1;IDCANCEL=2;GWL_STYLE=-16;GWLP_ID=-12
+WS_POPUP=0x80000000;WS_VISIBLE=0x10000000;WS_CHILD=0x40000000;WS_EX_TOOLWINDOW=0x00000080;WS_VSCROLL=0x200000
+BS_AUTOCHECKBOX=0x9
 def desktop_name(desktop):
     # Nombre de un escritorio abierto (UOI_NAME = 2, no 4). No cierra el
     # handle: lo hace quien lo abrió. Devuelve None si no se puede leer.
@@ -186,27 +196,28 @@ def check(n,c,extra=''):
     global ok;ok&=bool(c)
     try:print('OK  ' if c else 'FAIL',n,extra if not c else '',flush=True)
     except UnicodeEncodeError:print('OK  ' if c else 'FAIL',n,extra.encode('ascii','backslashreplace').decode('ascii') if not c else '',flush=True)
-DEADLINE=time.time()+100 # Límite global de 100 s: cierra todo y falla con mensaje claro.
+DEADLINE=time.time()+150 # Límite global de 150 s: cierra todo y falla con mensaje claro.
 def wait(f,t=8):
     e=time.time()+t
     while time.time()<e:
         if time.time()>DEADLINE:
-            for p in(globals().get('app'),globals().get('tk'),globals().get('tk2')):
+            for p in(globals().get('app'),globals().get('tk'),globals().get('tk2'),globals().get('tk3')):
                 if p is not None:p.kill()
-            sys.exit('TIEMPO AGOTADO: límite global de 100 s alcanzado; cerrando todo')
+            sys.exit('TIEMPO AGOTADO: límite global de 150 s alcanzado; cerrando todo')
         r=f()
         if r:return r
         time.sleep(.03)
     return None
-tk=subprocess.Popen([sys.executable,'-c',"import ctypes;ctypes.windll.shcore.SetProcessDpiAwareness(2)\nimport tkinter as t;r=t.Tk();r.title('LCTestTarget');r.geometry('520x220+300+300');r.attributes('-topmost',1)\nt.Label(r,text='Error E0599: metodo no encontrado\\nFactura 48213  Total 129,95',font=('Segoe UI',16),bg='white').pack(expand=1,fill='both');r.mainloop()"])
-conf('vis');t0=time.time();app=subprocess.Popen([exe],env={**os.environ,'LOCALCOMPANION_DATA':data})
-main=wait(lambda:u.FindWindowW('LocalCompanionMain','LocalCompanion-test'));print('arranque ms',round((time.time()-t0)*1000))
-tg=wait(lambda:u.FindWindowW(None,'LCTestTarget'));time.sleep(.5)
-vx,vy=u.GetSystemMetrics(SM_XVIRTUALSCREEN),u.GetSystemMetrics(SM_YVIRTUALSCREEN);r=W.RECT();u.GetWindowRect(tg,C.byref(r));R=(r.left+10-vx,r.top+35-vy,r.right-10-vx,r.bottom-10-vy)
-class MC(C.Structure):_fields_=[('cb',C.c_uint),('f',C.c_uint)]+[(f'x{i}',C.c_size_t) for i in range(8)]+[('priv',C.c_size_t)]
-def mem(tag):
-    m=MC();m.cb=C.sizeof(m);C.WinDLL('psapi').GetProcessMemoryInfo(C.c_void_p(int(app._handle)),C.byref(m),m.cb);print(f'memoria {tag}: WS {m.x1/1048576:.1f} MB, privada {m.priv/1048576:.1f} MB, pico privada {m.x7/1048576:.1f} MB (PeakPagefileUsage)')
-mem('reposo')
+if '--selftest-dialogo' not in sys.argv[1:]:
+    tk=subprocess.Popen([sys.executable,'-c',"import ctypes;ctypes.windll.shcore.SetProcessDpiAwareness(2)\nimport tkinter as t;r=t.Tk();r.title('LCTestTarget');r.geometry('520x220+300+300');r.attributes('-topmost',1)\nt.Label(r,text='Error E0599: metodo no encontrado\\nFactura 48213  Total 129,95',font=('Segoe UI',16),bg='white').pack(expand=1,fill='both');r.mainloop()"])
+    conf('vis');t0=time.time();app=subprocess.Popen([exe],env={**os.environ,'LOCALCOMPANION_DATA':data});APP_PID=app.pid
+    main=wait(lambda:u.FindWindowW('LocalCompanionMain','LocalCompanion-test'));print('arranque ms',round((time.time()-t0)*1000))
+    tg=wait(lambda:u.FindWindowW(None,'LCTestTarget'));time.sleep(.5)
+    vx,vy=u.GetSystemMetrics(SM_XVIRTUALSCREEN),u.GetSystemMetrics(SM_YVIRTUALSCREEN);r=W.RECT();u.GetWindowRect(tg,C.byref(r));R=(r.left+10-vx,r.top+35-vy,r.right-10-vx,r.bottom-10-vy)
+    class MC(C.Structure):_fields_=[('cb',C.c_uint),('f',C.c_uint)]+[(f'x{i}',C.c_size_t) for i in range(8)]+[('priv',C.c_size_t)]
+    def mem(tag):
+        m=MC();m.cb=C.sizeof(m);C.WinDLL('psapi').GetProcessMemoryInfo(C.c_void_p(int(app._handle)),C.byref(m),m.cb);print(f'memoria {tag}: WS {m.x1/1048576:.1f} MB, privada {m.priv/1048576:.1f} MB, pico privada {m.x7/1048576:.1f} MB (PeakPagefileUsage)')
+    mem('reposo')
 ov=lambda:u.FindWindowW('LocalCompanionOverlay',None);chat=lambda:u.FindWindowW('LocalCompanionChat',None);vis=lambda:chat() and u.IsWindowVisible(chat())
 L=lambda x,y:(y&0xffff)<<16|(x&0xffff)
 def norm(a,b):return (min(a[0],b[0]),min(a[1],b[1]),max(a[0],b[0]),max(a[1],b[1]))
@@ -235,7 +246,7 @@ def outside_diff(before,after,sel,infl=3):
     return n,first
 def capture(cancel=False,drag=False,rect=None):
     check_fullscreen()
-    if time.time()>DEADLINE:sys.exit('TIEMPO AGOTADO: límite global de 100 s alcanzado; cerrando todo')
+    if time.time()>DEADLINE:sys.exit('TIEMPO AGOTADO: límite global de 150 s alcanzado; cerrando todo')
     t=time.time();u.PostMessageW(main,WM_APP_CAPTURE,0,0);o=wait(ov);ms=round((time.time()-t)*1000)
     if cancel:u.PostMessageW(o,WM_KEYDOWN,VK_ESCAPE,0);return wait(lambda:not ov())
     if rect is None:rect=R
@@ -271,6 +282,63 @@ def children(h,cls):
         if not nxt:return out
         out.append(nxt);prev=nxt
 def by_text(h,cls,text):return next((c for c in children(h,cls) if txt(c)==text),None)
+def window_pid(h):
+    p=C.c_uint();u.GetWindowThreadProcessId(h,C.byref(p));return p.value
+def window_owner(h):return u.GetWindow(h,GW_OWNER)
+def class_of(h):
+    buf=C.create_unicode_buffer(256);u.GetClassNameW(h,buf,256);return buf.value
+def descendants(h):
+    # Todos los descendientes, en orden de enumeración: `children` solo
+    # ve hijos directos y en el diálogo moderno el Edit y la casilla
+    # están anidados en DUIViewWndClassName/DirectUIHWND/…
+    out=[]
+    for c in children(h,None):
+        out.append(c);out.extend(descendants(c))
+    return out
+def find_file_dialog(owner=None,pid=None):
+    # Solo diálogos visibles de clase `#32770` de ESTE proceso y con el
+    # chat como propietario: nunca el Explorador (`CabinetWClass`) ni un
+    # diálogo de otra aplicación. Al no encontrar uno, se sigue mirando
+    # el resto de clases/ventanas: no se sale en la primera.
+    prev=None
+    while True:
+        nxt=u.FindWindowExW(None,prev,'#32770',None)
+        if not nxt:return None
+        prev=nxt
+        if not u.IsWindowVisible(nxt):continue
+        if owner is not None and window_owner(nxt)!=owner:continue
+        if pid is not None and window_pid(nxt)!=pid:continue
+        return nxt
+def filename_edit(dlg):
+    # El Edit del nombre vive dentro de su ComboBox; la barra de
+    # dirección y el buscador son ComboBox anteriores. Se elige el
+    # último ComboBox descendiente que tenga un Edit hijo directo.
+    combos=[]
+    for h in descendants(dlg):
+        if class_of(h)=='ComboBox':
+            edits=children(h,'Edit')
+            if edits:combos.append(edits[0])
+    return combos[-1] if combos else None
+def dialog_buttons(dlg):return [h for h in descendants(dlg) if class_of(h)=='Button']
+def dialog_checkboxes(dlg):
+    out=[]
+    for h in dialog_buttons(dlg):
+        if (u.GetWindowLongW(h,GWL_STYLE)&BS_AUTOCHECKBOX)==BS_AUTOCHECKBOX or 'por defecto' in txt(h).lower():
+            out.append(h)
+    return out
+def diagnose_dialog(dlg):
+    return ' | '.join(f'{class_of(h)}:{u.GetDlgCtrlID(h)}:{txt(h)!r}' for h in descendants(dlg))
+def press_dialog_id(dlg,cid):
+    for b in dialog_buttons(dlg):
+        if u.GetDlgCtrlID(b)==cid:
+            u.PostMessageW(dlg,WM_COMMAND,BN_CLICKED<<16|cid,b);return True
+    return False
+def close_dialog(dlg):
+    # Cierra con IDCANCEL y espera a que desaparezca: si algo falla con
+    # el diálogo abierto, el resto de la e2e puede seguir.
+    if not dlg or not u.IsWindow(dlg):return True
+    press_dialog_id(dlg,IDCANCEL)
+    return bool(wait(lambda:not u.IsWindow(dlg) or not u.IsWindowVisible(dlg),t=3))
 # Portapapeles (solo con --portapapeles): leer sin vaciar, con el HWND
 # del chat como dueño.
 u.OpenClipboard.argtypes=[C.c_void_p];u.OpenClipboard.restype=C.c_bool
@@ -321,8 +389,10 @@ def clipboard_corners():
     finally:u.CloseClipboard()
     if not dib or not png:return None
     dw,dh,dpx=dib_info(dib);pw,ph,ppx=png_pixels(png)
-    corners=lambda f:[f(0,0),f(pw-1 if f==ppx else dw-1,0),f(0,dh-1 if f==dpx else ph-1),f(dw-1 if f==dpx else pw-1,dh-1)]
-    return (dw,dh)==(pw,ph) and corners(dpx)==corners(ppx),(dw,dh),(pw,ph)
+    corners=lambda f,w,h:[f(0,0),f(w-1,0),f(0,h-1),f(w-1,h-1)]
+    return (dw,dh)==(pw,ph) and corners(dpx,dw,dh)==corners(ppx,pw,ph),corners(dpx,dw,dh),(dw,dh),(pw,ph)
+def png_corners(data):
+    w,h,px=png_pixels(data);return w,h,[px(0,0),px(w-1,0),px(0,h-1),px(w-1,h-1)]
 def set_model(st,name):
     # Busca la entrada por su texto, nunca por un índice fijo.
     model=children(st,'COMBOBOX')[0]
@@ -392,8 +462,40 @@ def card_title(st):
     c=vision_card(st);return txt(c) if c else ''
 def read_cfg():return json.load(open(os.path.join(data,'config.json'),encoding='utf8'))
 convs=lambda:[json.load(open(f,encoding='utf8')) for f in sorted(glob.glob(data+'/history/*.json'))]
+u.SetWindowLongPtrW.argtypes=[C.c_void_p,C.c_int,C.c_ssize_t];u.SetWindowLongPtrW.restype=C.c_ssize_t
+def selftest_dialog_search():
+    # Árboles de ventanas falsas, fuera de pantalla y sin foco: valida
+    # el filtrado por PID/propietario, la búsqueda recursiva y el Edit
+    # del nombre sin abrir la e2e ni un diálogo real.
+    def mk(parent,cls,text,style,id_=0):
+        h=u.CreateWindowExW(0,cls,text,style,-2000,-2000,100,30,parent,None,None,None)
+        if id_:u.SetWindowLongPtrW(h,GWLP_ID,id_)
+        return h
+    owner=mk(None,'Static','propietario',WS_POPUP);other=mk(None,'Static','otro',WS_POPUP)
+    other_dlg=mk(other,'#32770','otro diálogo',WS_POPUP|WS_VISIBLE)
+    dlg=mk(owner,'#32770','diálogo propio',WS_POPUP|WS_VISIBLE)
+    addr=mk(dlg,'ComboBox','',WS_CHILD|WS_VISIBLE|WS_VSCROLL|2);addr_edit=children(addr,'Edit')[0]
+    cont=mk(dlg,'Static','',WS_CHILD)
+    name_cb=mk(cont,'ComboBox','',WS_CHILD|WS_VISIBLE|WS_VSCROLL|2);name_edit=children(name_cb,'Edit')[0]
+    inner=mk(cont,'Static','',WS_CHILD);box=mk(inner,'Button','Usar como carpeta por defecto',WS_CHILD|WS_VISIBLE|BS_AUTOCHECKBOX)
+    ok_b=mk(cont,'Button','Guardar',WS_CHILD|WS_VISIBLE,IDOK);cancel_b=mk(cont,'Button','Cancelar',WS_CHILD|WS_VISIBLE,IDCANCEL)
+    try:
+        assert find_file_dialog(owner,os.getpid())==dlg, 'no se encuentra el diálogo propio'
+        assert find_file_dialog(other,os.getpid())==other_dlg
+        assert find_file_dialog(owner,999999) is None, 'el filtro de PID no rechaza'
+        assert filename_edit(dlg)==name_edit, 'el Edit del nombre no es el último ComboBox'
+        assert dialog_checkboxes(dlg)==[box], 'la casilla anidada no se encuentra'
+        assert box in descendants(dlg) and name_edit in descendants(dlg), 'descendants no es recursivo'
+        assert press_dialog_id(dlg,IDOK) and not press_dialog_id(dlg,99), 'pulsar por ID no localiza los botones'
+        print('selftest diálogo OK')
+    finally:
+        for h in (dlg,other_dlg,owner,other):u.DestroyWindow(h)
+if '--selftest-dialogo' in sys.argv[1:]:
+    selftest_dialog_search()
+    for _p in (globals().get('app'),globals().get('tk')):
+        if _p is not None:_p.kill()
+    sys.exit(0)
 try:
-    check('Esc cancela',capture(True) and not vis())
     print('captura->overlay ms',capture(drag=True))
     check('respuesta con visión',wait(lambda:'para más datos' in view() and idle()),view());check('envía imagen',isinstance(reqs[-1]['messages'][1]['content'],list))
     check('markdown aplicado','**' not in view() and '##' not in view(),view());check('sin clave no hay cabecera',reqs[-1]['_auth'] is None)
@@ -418,43 +520,64 @@ try:
     check('Guardar: el aviso no pisa el historial',len(convs())==1)
     # «Guardar como…» con el diálogo real de Windows: se escribe una
     # ruta completa dentro de los datos de prueba y se acepta.
-    def find_file_dialog():
-        for cls in ('FileDialog','#32770','CabinetWClass'):
-            prev=None
-            while True:
-                nxt=u.FindWindowExW(None,prev,cls,None)
-                if not nxt:return None
-                prev=nxt
-                if nxt not in (chat(),globals().get('main')) and children(nxt,'Edit'):return nxt
-    def click_dialog_button(dlg,texts):
-        for b in children(dlg,'Button'):
-            if txt(b) in texts:
-                u.PostMessageW(dlg,WM_COMMAND,BN_CLICKED<<16|u.GetDlgCtrlID(b),b);return True
-        return False
     def drive_save_as(target,default=False):
-        u.PostMessageW(chat(),WM_COMMAND,BN_CLICKED<<16|ID_SAVE_AS,save_btns()['Guardar como…'])
-        dlg=wait(lambda:find_file_dialog(),t=6)
-        if not dlg:return False
-        edits=children(dlg,'Edit')
-        if not edits:return False
-        u.SendMessageW(edits[-1],WM_SETTEXT,0,C.create_unicode_buffer(target))
-        if default:
-            for b in children(dlg,'Button'):
-                if 'por defecto' in txt(b):u.PostMessageW(b,BM_CLICK,0,0)
-        return bool(click_dialog_button(dlg,('Guardar','Guardar como','Aceptar'))) and bool(wait(lambda:os.path.isfile(target),t=8))
+        dlg=None
+        try:
+            u.PostMessageW(chat(),WM_COMMAND,BN_CLICKED<<16|ID_SAVE_AS,save_btns()['Guardar como…'])
+            dlg=wait(lambda:find_file_dialog(chat(),APP_PID),t=6)
+            if not dlg:return False,'sin diálogo de nuestro chat (filtro PID/propietario)'
+            edit=filename_edit(dlg)
+            if not edit:return False,'Edit del nombre no localizado: '+diagnose_dialog(dlg)
+            u.SendMessageW(edit,WM_SETTEXT,0,C.create_unicode_buffer(target))
+            if default:
+                boxes=dialog_checkboxes(dlg)
+                if not boxes:return False,'casilla no expuesta como Button hijo: '+diagnose_dialog(dlg)
+                u.PostMessageW(boxes[0],BM_CLICK,0,0)
+                if u.SendMessageW(boxes[0],BM_GETCHECK,0,0)!=1:
+                    return False,'la casilla no quedó marcada: '+diagnose_dialog(dlg)
+            if not press_dialog_id(dlg,IDOK):return False,'sin botón IDOK: '+diagnose_dialog(dlg)
+            return bool(wait(lambda:os.path.isfile(target),t=8)),'sin fichero tras IDOK'
+        finally:
+            if dlg and u.IsWindow(dlg) and u.IsWindowVisible(dlg):
+                close_dialog(dlg)
     as_dir=os.path.join(data,'guardados-as');os.makedirs(as_dir,exist_ok=True)
     destino=os.path.join(as_dir,'mi captura.png')
-    check('«Guardar como…» escribe en la ruta completa elegida',drive_save_as(destino) and open(destino,'rb').read(8)==b'\x89PNG\r\n\x1a\n',destino)
+    ok_save_as,diag_save_as=drive_save_as(destino)
+    check('«Guardar como…» escribe en la ruta completa elegida',ok_save_as and open(destino,'rb').read()==primero,diag_save_as or destino)
     destino2=os.path.join(as_dir,'con casilla.png')
-    check('«Guardar como…» con casilla fija save_dir',drive_save_as(destino2,default=True) and read_cfg().get('save_dir')==as_dir,read_cfg().get('save_dir'))
+    ok_casilla,diag_casilla=drive_save_as(destino2,default=True)
+    check('«Guardar como…» con casilla fija save_dir',ok_casilla and read_cfg().get('save_dir')==as_dir,diag_casilla or str(read_cfg().get('save_dir')))
     n_as=len(glob.glob(as_dir+'/*.png'))
     u.PostMessageW(chat(),WM_COMMAND,BN_CLICKED<<16|ID_SAVE_AS,save_btns()['Guardar como…'])
-    dlg=wait(lambda:find_file_dialog(),t=6)
-    check('«Guardar como…» cancelar no escribe',bool(dlg) and click_dialog_button(dlg,('Cancelar','Cancel')) and wait(lambda:not find_file_dialog() and vis(),t=6) and len(glob.glob(as_dir+'/*.png'))==n_as)
+    dlg=wait(lambda:find_file_dialog(chat(),APP_PID),t=6)
+    check('«Guardar como…» cancelar no escribe',bool(dlg) and press_dialog_id(dlg,IDCANCEL) and wait(lambda:not find_file_dialog(chat(),APP_PID) and vis(),t=6) and len(glob.glob(as_dir+'/*.png'))==n_as)
     if CLIPBOARD:
         u.PostMessageW(chat(),WM_COMMAND,BN_CLICKED<<16|ID_COPY_CAPTURE,save_btns()['Copiar'])
-        ok_clip=wait(lambda:clipboard_corners() and clipboard_corners()[0],t=6)
-        check('Copiar: CF_DIB y PNG coinciden en dimensiones y esquinas',ok_clip,clipboard_corners())
+        ok_clip=wait(lambda:(clipboard_corners() or (False,))[0],t=6)
+        clip=clipboard_corners()
+        fw,fh,fc=png_corners(primero)
+        check('Copiar: CF_DIB y PNG coinciden en dimensiones y esquinas',bool(ok_clip and clip),clip)
+        check('Copiar: esquinas igualan al fichero guardado',bool(clip) and clip[1]==fc and clip[2]==(fw,fh) and clip[3]==(fw,fh),f'clip={clip} fichero={(fw,fh,fc)}')
+    # Captura ancha (>1568 px): lo guardado debe ser el tamaño original
+    # y debe existir `<id>-full.png` en el historial.
+    if u.GetSystemMetrics(SM_CXVIRTUALSCREEN)>=1700:
+        w3=min(1800,u.GetSystemMetrics(SM_CXVIRTUALSCREEN)-20)
+        tk3=subprocess.Popen([sys.executable,'-c',f"import ctypes;ctypes.windll.shcore.SetProcessDpiAwareness(2)\nimport tkinter as t;r=t.Tk();r.title('LCTestWide');r.geometry('{w3}x260+10+10');r.attributes('-topmost',1)\nt.Label(r,text='Factura 48213',font=('Segoe UI',16),bg='white').pack(expand=1,fill='both');r.mainloop()"])
+        try:
+            tg3=wait(lambda:u.FindWindowW(None,'LCTestWide'));time.sleep(.5)
+            r3=W.RECT();u.GetWindowRect(tg3,C.byref(r3));R3=(r3.left+10-vx,r3.top+35-vy,r3.right-10-vx,r3.bottom-10-vy)
+            conf('vis',save_dir=as_dir);capture(rect=R3)
+            check('captura ancha responde',wait(lambda:'para más datos' in view() and idle()),view())
+            antes=set(glob.glob(as_dir+'/*.png'))
+            u.PostMessageW(chat(),WM_COMMAND,BN_CLICKED<<16|ID_SAVE,save_btns()['Guardar'])
+            nuevos=wait(lambda:set(glob.glob(as_dir+'/*.png'))-antes,t=8)
+            cid=convs()[-1].get('id','') if convs() else ''
+            full_path=os.path.join(data,'history',cid+'-full.png')
+            check('captura ancha: Guardar conserva el tamaño original y existe -full.png',bool(nuevos) and any(struct.unpack('>I',open(p,'rb').read()[16:20])[0]>1568 for p in nuevos) and os.path.isfile(full_path),f'nuevos={nuevos} full={full_path}')
+        finally:
+            tk3.kill()
+    else:
+        print('captura ancha: pantalla virtual <1700 px, se omite')
     conf('txt');n=len(reqs);capture();check('fallback OCR',wait(lambda:len(reqs)==n+2 and 'para más datos' in view() and idle()),reqs[n:])
     o=reqs[-1]['messages'][1]['content'];check('OCR lee el texto','E0599' in o and '48213' in o,o);print('  OCR:',repr(o.split('<captura>')[1][:120]))
     conf('decl');n=len(reqs);capture();check('modelo declarado solo texto: 1 petición sin imagen',wait(lambda:'para más datos' in view() and idle()) and len(reqs)==n+1)

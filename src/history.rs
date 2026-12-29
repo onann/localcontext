@@ -120,6 +120,27 @@ pub fn purge() {
 /// porque los ids son marcas de tiempo sin guiones.
 fn purge_dir(dir: &Path, now: u64) {
     use std::collections::HashSet;
+    // Temporales huérfanos de `write_atomic` (`.<nombre>-<pid>-<nanos>-<seq>.tmp`):
+    // solo se reconocen dentro del historial y por la hora del fichero,
+    // nunca por el nombre del destino. Fuera de aquí no se borra nada.
+    for e in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if !name.ends_with(".tmp") {
+            continue;
+        }
+        let Some(mtime) = e
+            .metadata()
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|m| m.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+        else {
+            continue;
+        };
+        if mtime.saturating_add(RETENTION_SECS) < now {
+            let _ = fs::remove_file(e.path());
+        }
+    }
     let mut ids: HashSet<String> = HashSet::new();
     let mut stamps: HashMap<String, u64> = HashMap::new();
     for e in fs::read_dir(dir).into_iter().flatten().flatten() {
@@ -205,6 +226,26 @@ mod tests {
             fs::read_dir(&d).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
         left.sort();
         assert_eq!(left, ["new-full.png", "new.json", "new.png"]);
+        clear_dir(&d);
+        assert_eq!(fs::read_dir(&d).unwrap().count(), 0);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn purge_borra_temporales_huerfanos_por_antiguedad() {
+        let d = std::env::temp_dir().join(format!("lc-purge-tmp-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let tmp = d.join(".123-full.png-42-999-0.tmp");
+        fs::write(&tmp, b"a medias").unwrap();
+        let mtime = fs::metadata(&tmp).unwrap().modified().unwrap().duration_since(UNIX_EPOCH).unwrap().as_secs();
+        // Recién creado: se conserva. Pasada la retención: se borra.
+        purge_dir(&d, mtime);
+        assert!(tmp.exists(), "un temporal reciente no se toca");
+        purge_dir(&d, mtime + RETENTION_SECS + 60);
+        assert!(!tmp.exists(), "un temporal de más de 7 días se borra");
+        // `clear` también lo borra por su extensión.
+        fs::write(d.join(".otro-1-2-3.tmp"), b"x").unwrap();
         clear_dir(&d);
         assert_eq!(fs::read_dir(&d).unwrap().count(), 0);
         let _ = fs::remove_dir_all(&d);

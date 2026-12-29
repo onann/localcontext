@@ -97,8 +97,12 @@ pub struct Shot {
     img: Mutex<Option<Arc<Image>>>,
     png: OnceLock<Vec<u8>>,
     /// Si el original a tamaño completo ya quedó en disco (`-full.png`)
-    /// o si no hizo falta porque cabe en `MAX_SEND`.
-    full: Mutex<FullState>,
+    /// o si no hizo falta porque cabe en `MAX_SEND`. En `Arc` para que el
+    /// hilo de `preserve_full_async` actualice el estado sin el `Shot`.
+    full: Arc<Mutex<FullState>>,
+    /// Guardado en curso lanzado por `preserve_full_async`; `None` si no
+    /// hay ninguno. Solo se une una vez, desde `wait_preserve`.
+    pending: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -111,15 +115,27 @@ enum FullState {
 
 impl Shot {
     pub fn new(img: Image) -> Self {
-        Self { img: Mutex::new(Some(Arc::new(img))), png: OnceLock::new(), full: Mutex::new(FullState::Unknown) }
+        Self {
+            img: Mutex::new(Some(Arc::new(img))),
+            png: OnceLock::new(),
+            full: Arc::new(Mutex::new(FullState::Unknown)),
+            pending: Mutex::new(None),
+        }
     }
 
     /// Conserva el original a tamaño completo en `dest` si supera
     /// `MAX_SEND`. El PNG se genera y escribe fuera del hilo de interfaz
     /// y se suelta enseguida; solo queda el fichero. Si ya está guardado
-    /// (o no hizo falta), no reescribe nada.
+    /// (o no hizo falta), no reescribe nada. Si hay un guardado en curso
+    /// de `preserve_full_async`, lo espera antes de decidir.
     fn full_state(&self) -> FullState {
         self.full.lock().map(|g| *g).unwrap_or(FullState::Unknown)
+    }
+
+    fn set_full(&self, state: FullState) {
+        if let Ok(mut g) = self.full.lock() {
+            *g = state;
+        }
     }
 
     /// El `Arc` de la captura sin comprimir, sin clonar los píxeles.
@@ -127,20 +143,69 @@ impl Shot {
         self.img.lock().ok()?.clone()
     }
 
+    /// Une el guardado en curso de `preserve_full_async`, si lo hay. Sin
+    /// esto `release_img` podría soltar el BGRA antes de que el original
+    /// quede en disco. Es idempotente: la segunda llamada no hace nada.
+    pub fn wait_preserve(&self) {
+        let handle = match self.pending.lock() {
+            Ok(mut g) => g.take(),
+            Err(_) => None,
+        };
+        if let Some(h) = handle {
+            let _ = h.join();
+        }
+    }
+
     pub fn preserve_full(&self, dest: &Path) -> bool {
+        self.wait_preserve();
         if matches!(self.full_state(), FullState::Saved | FullState::NotNeeded) {
             return true;
         }
         let Some(img) = self.img_arc() else { return true };
         if img.w.max(img.h) <= MAX_SEND {
-            if let Ok(mut g) = self.full.lock() { *g = FullState::NotNeeded; }
+            self.set_full(FullState::NotNeeded);
             return true;
         }
         let bytes = img.to_png();
         let ok = crate::config::write_atomic(dest, &bytes).is_ok();
         drop(bytes);
-        if let Ok(mut g) = self.full.lock() { *g = if ok { FullState::Saved } else { FullState::Failed }; }
+        self.set_full(if ok { FullState::Saved } else { FullState::Failed });
         ok
+    }
+
+    /// Como `preserve_full`, pero en un hilo propio: la petición no espera
+    /// a codificar ni a escribir el original. Devuelve `true` si ya está
+    /// guardado o no hizo falta; `false` si queda guardado en curso (o si
+    /// ya había uno y no se lanza otro). Quien lo lance debe llamar a
+    /// `wait_preserve` antes de soltar el BGRA (`release_img`).
+    pub fn preserve_full_async(&self, dest: &Path) -> bool {
+        if matches!(self.full_state(), FullState::Saved | FullState::NotNeeded) {
+            return true;
+        }
+        if self.pending.lock().is_ok_and(|g| g.is_some()) {
+            return false;
+        }
+        let Some(img) = self.img_arc() else { return true };
+        if img.w.max(img.h) <= MAX_SEND {
+            self.set_full(FullState::NotNeeded);
+            return true;
+        }
+        let dest = dest.to_path_buf();
+        let full = Arc::clone(&self.full);
+        let handle = std::thread::spawn(move || {
+            let bytes = img.to_png();
+            let ok = crate::config::write_atomic(&dest, &bytes).is_ok();
+            drop(bytes);
+            if let Ok(mut g) = full.lock() {
+                *g = if ok { FullState::Saved } else { FullState::Failed };
+            }
+        });
+        if let Ok(mut g) = self.pending.lock() {
+            *g = Some(handle);
+            false
+        } else {
+            false
+        }
     }
     /// Ejecuta `f` sobre la captura si aún se conserva a tamaño completo.
     /// Clona el `Arc` y suelta el candado antes de trabajar: el OCR o un
@@ -162,6 +227,10 @@ impl Shot {
     /// Libera la captura sin comprimir. Si el PNG aún no existe, se
     /// calcula primero desde la imagen completa.
     pub fn release_img(&self) {
+        // Un guardado en curso debe terminar antes de decidir si se
+        // suelta el BGRA: si falló, `full_state` queda `Failed` y se
+        // conserva la imagen para reintentar.
+        self.wait_preserve();
         if self.png.get().is_none() {
             let _ = self.png();
         }
@@ -255,6 +324,34 @@ mod tests {
         assert!(!png.is_empty());
         println!("5120x1440 fit+to_png: {ms:.1} ms, PNG {len} bytes", len = png.len());
     }
+    /// Medición de `preserve_full` en release con contenido realista
+    /// (barras de texto sobre fondo claro con ruido por píxel, no liso).
+    /// Solo con `-- --ignored`.
+    #[test]
+    #[ignore = "medición de preserve_full 5120x1440"]
+    fn bench_preserve_full_5120x1440() {
+        let (w, h) = (5120u32, 1440u32);
+        let mut px = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                // Filas de «texto»: barras oscuras sobre fondo claro.
+                let text = y % 48 < 6 && x % 32 < 20;
+                let noise = ((x.wrapping_mul(374761393) ^ y.wrapping_mul(668265263) ^ (x.wrapping_mul(y) >> 3)) >> 13) as u8 & 0x1f;
+                let base = if text { 30u8 } else { 235u8 };
+                px.extend([base.wrapping_sub(noise / 2), base.wrapping_add(noise / 3), base.wrapping_sub(noise / 4), 255]);
+            }
+        }
+        let shot = Shot::new(Image { w, h, px });
+        let d = std::env::temp_dir().join(format!("lc-bench-full-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let t = std::time::Instant::now();
+        assert!(shot.preserve_full(&d.join("bench-full.png")));
+        let ms = t.elapsed().as_secs_f64() * 1000.0;
+        let len = fs::metadata(d.join("bench-full.png")).unwrap().len();
+        println!("preserve_full 5120x1440 realista: {ms:.1} ms, PNG {len} bytes");
+        let _ = fs::remove_dir_all(&d);
+    }
     #[test]
     fn preserve_full_guarda_original_y_release_lo_suelta() {
         let d = std::env::temp_dir().join(format!("lc-full-{}", std::process::id()));
@@ -277,6 +374,34 @@ mod tests {
         shot.release_img();
         assert!(shot.with_img(|_| ()).is_none(), "el BGRA completo debe soltarse");
         assert_eq!(Image::from_png(shot.png()).unwrap().w, MAX_SEND);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn preserve_full_async_guarda_y_release_lo_suelta_tras_unir() {
+        let d = std::env::temp_dir().join(format!("lc-full-async-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let mut px = Vec::new();
+        for y in 0..2000u32 {
+            for x in 0..2000u32 {
+                px.extend([((x + y) % 256) as u8, (x % 256) as u8, (y % 256) as u8, 255]);
+            }
+        }
+        let orig = Image { w: 2000, h: 2000, px };
+        let shot = Shot::new(orig.clone());
+        let dest = d.join("123-full.png");
+        assert!(!shot.preserve_full_async(&dest), "queda en curso");
+        // Una segunda llamada no lanza otro guardado.
+        assert!(!shot.preserve_full_async(&dest));
+        shot.wait_preserve();
+        assert_eq!(Image::from_png(&fs::read(&dest).unwrap()).unwrap().px, orig.px);
+        shot.release_img();
+        assert!(shot.with_img(|_| ()).is_none(), "tras unir, el BGRA se suelta");
+        // Una captura pequeña no lanza hilo y marca NotNeeded.
+        let small = Shot::new(Image { w: 100, h: 100, px: vec![1; 100 * 100 * 4] });
+        assert!(small.preserve_full_async(&d.join("small-full.png")));
+        assert!(!d.join("small-full.png").exists());
         let _ = fs::remove_dir_all(&d);
     }
 

@@ -559,6 +559,21 @@ fn write_turn_trace(
     });
 }
 
+/// Une el guardado asíncrono de `preserve_full_async` y libera el BGRA
+/// al salir de `answer_mode_search`, por cualquier retorno. Sin él, un
+/// `return` en mitad de la petición dejaría el guardado sin unir y el
+/// BGRA sin soltar (o soltado a medias).
+struct PreserveGuard<'a> {
+    shot: &'a Shot,
+}
+
+impl Drop for PreserveGuard<'_> {
+    fn drop(&mut self) {
+        self.shot.wait_preserve();
+        self.shot.release_img();
+    }
+}
+
 /// Responde al último mensaje de `conv`. Se ejecuta en un hilo propio.
 pub fn answer_mode(
     cfg: &Config,
@@ -633,9 +648,13 @@ pub(crate) fn answer_mode_search<'a>(
         }
         // El PNG ya existe y el OCR, si hizo falta, se hizo a tamaño
         // completo. Si la captura supera `MAX_SEND`, se conserva el
-        // original en `-full.png` antes de soltar el BGRA.
-        let _ = shot.preserve_full(&crate::history::full_path(&conv.id));
-        shot.release_img();
+        // original en `-full.png` en un hilo propio, en paralelo a la
+        // petición: la primera respuesta no espera a codificarlo. El
+        // guard une ese hilo y libera el BGRA al salir por cualquier
+        // retorno (éxito, error o cancelación), sin perder el original
+        // si la app se cierra con normalidad.
+        let _ = shot.preserve_full_async(&crate::history::full_path(&conv.id));
+        let _preserve_guard = PreserveGuard { shot };
         if cancel.load(Ordering::Relaxed) {
             write_turn_trace(cfg, trace_started, mode, &[], "", &[], "cancelled");
             return;

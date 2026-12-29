@@ -155,7 +155,9 @@ pub fn data_dir() -> PathBuf {
 static TMP_SEQ: AtomicUsize = AtomicUsize::new(0);
 
 /// Nombre temporal único en la misma carpeta que el destino, con
-/// creación exclusiva: nunca se toca un `<nombre>.tmp` ajeno.
+/// creación exclusiva: nunca se toca un `<nombre>.tmp` ajeno. Termina
+/// en `.tmp` para que la limpieza por antigüedad del historial lo
+/// reconozca y lo borre si un corte dejó uno huérfano.
 fn unique_tmp_path(path: &std::path::Path) -> PathBuf {
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -170,7 +172,7 @@ fn unique_tmp_path(path: &std::path::Path) -> PathBuf {
         .parent()
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
-    dir.join(format!(".{stem}.tmp-{}-{stamp}-{seq}", std::process::id()))
+    dir.join(format!(".{stem}-{}-{stamp}-{seq}.tmp", std::process::id()))
 }
 
 /// Escritura atómica: un corte a medias no deja el fichero corrupto.
@@ -494,6 +496,16 @@ mod tests {
         let s = serde_json::to_string(&c).unwrap();
         let back: Config = serde_json::from_str(&s).unwrap();
         assert_eq!(back.search_providers, c.search_providers);
+    }
+
+    #[test]
+    fn unique_tmp_path_termina_en_tmp_y_es_unico() {
+        let dest = std::path::Path::new("C:\\datos\\Captura 2026-01-01.png");
+        let a = unique_tmp_path(dest);
+        let b = unique_tmp_path(dest);
+        assert_eq!(a.extension().and_then(|x| x.to_str()), Some("tmp"), "{}", a.display());
+        assert_eq!(a.parent(), Some(dest.parent().unwrap()));
+        assert_ne!(a, b, "dos temporales seguidos deben ser distintos");
     }
 
     #[test]

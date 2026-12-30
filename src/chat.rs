@@ -187,6 +187,10 @@ struct CaptureSnapshot {
     chats: Vec<ChatSnapshot>,
     settings: Option<SettingsSnapshot>,
     foreground: HWND,
+    /// Todos los ocultados (chats y Ajustes) de arriba a abajo según
+    /// el orden Z real con el que se ocultan, para restaurarlos en ese
+    /// orden y no en el de creación ni de uso.
+    z: Vec<HWND>,
 }
 
 thread_local! {
@@ -416,6 +420,32 @@ fn shared_pair(dpi: u32) -> FontPair {
     SHARED_FONTS.with(|f| f.borrow().pair(dpi)).unwrap_or_default()
 }
 
+/// Orden Z real de `hwnds` de arriba a abajo, recorriendo con
+/// `GetWindow(..., GW_HWNDNEXT)` desde cada ventana hacia abajo.
+fn z_order_top_to_bottom(hwnds: &[HWND]) -> Vec<HWND> {
+    let mut sorted = hwnds.to_vec();
+    for i in 0..sorted.len() {
+        for j in (i + 1)..sorted.len() {
+            let above = unsafe {
+                let mut cur = sorted[j];
+                let mut up = false;
+                while !cur.0.is_null() {
+                    cur = GetWindow(cur, GW_HWNDNEXT).unwrap_or_default();
+                    if cur == sorted[i] {
+                        up = true;
+                        break;
+                    }
+                }
+                up
+            };
+            if above {
+                sorted.swap(i, j);
+            }
+        }
+    }
+    sorted
+}
+
 /// Oculta chats y Ajustes para capturar, sin tocar su estado: sin
 /// temporizadores ni limpieza de respuestas, textos ni miniaturas.
 /// Guarda `HWND` + id, posición, si estaba maximizada y el foco previo.
@@ -452,8 +482,13 @@ pub fn hide_for_capture() {
             // (Si había una foto previa ya se habría salido arriba.)
             return;
         }
+        let mut hidden: Vec<HWND> = chats.iter().map(|c| c.hwnd).collect();
+        if let Some(s) = settings_snap {
+            hidden.push(s.hwnd);
+        }
+        let z = z_order_top_to_bottom(&hidden);
         CAPTURE_SNAPSHOT.with(|s| {
-            *s.borrow_mut() = Some(CaptureSnapshot { chats: chats.clone(), settings: settings_snap, foreground });
+            *s.borrow_mut() = Some(CaptureSnapshot { chats: chats.clone(), settings: settings_snap, foreground, z });
         });
         for snap in &chats {
             let _ = SetWindowDisplayAffinity(snap.hwnd, WDA_EXCLUDEFROMCAPTURE);
@@ -471,41 +506,67 @@ pub fn hide_for_capture() {
     }
 }
 
+/// Muestra una ventana restaurada justo detrás de `insert_after`,
+/// sin activarla: con su rectángulo si no estaba maximizada y con
+/// `NOMOVE|NOSIZE` si lo estaba, para conservar el maximizado.
+unsafe fn show_restored(hwnd: HWND, rect: RECT, maximized: bool, insert_after: HWND) {
+    let _ = SetWindowDisplayAffinity(hwnd, WDA_NONE);
+    if maximized {
+        let _ = SetWindowPos(hwnd, insert_after, 0, 0, 0, 0, SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
+    } else {
+        let _ = SetWindowPos(hwnd, insert_after, rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top, SWP_SHOWWINDOW | SWP_NOACTIVATE);
+    }
+}
+
 /// Restaura lo ocultado por `hide_for_capture`, siempre: captura
 /// correcta, cancelación, fallo o límite. Con `success`, las ventanas
 /// vuelven detrás de la nueva sin activarse y sin tocar el foco; en
-/// cancelación/fallo el foco vuelve al previo. Devuelve si había foto.
+/// cancelación/fallo el foco vuelve al previo. El orden Z se guarda en
+/// la foto y se restaura en ese orden, con `SetWindowPos` encadenando
+/// cada ventana detrás de la anterior, y con Ajustes en su sitio.
+/// Devuelve si había foto.
 pub fn restore_after_capture(success: bool) -> bool {
     let Some(snap) = CAPTURE_SNAPSHOT.with(|s| s.borrow_mut().take()) else {
         return false;
     };
     unsafe {
-        // Primero Ajustes y luego chats, para que el orden Z relativo
-        // entre chats se mantenga: se restauran en orden de foto y,
-        // tras la nueva ventana, quedan detrás de ella.
-        if let Some(s) = snap.settings {
-            let _ = SetWindowDisplayAffinity(s.hwnd, WDA_NONE);
-            let _ = ShowWindow(s.hwnd, if success { SW_SHOWNOACTIVATE } else { SW_SHOW });
-            if !s.maximized {
-                let _ = SetWindowPos(s.hwnd, None, s.rect.left, s.rect.top, s.rect.right - s.rect.left, s.rect.bottom - s.rect.top, SWP_NOZORDER | SWP_NOACTIVATE);
-            }
+        // En éxito la ventana nueva (la abierta más reciente, no en la
+        // foto) queda arriba de todas las restauradas; sin ella, o en
+        // cancelación, la primera restaurada va al frente.
+        let mut insert_after: Option<HWND> = None;
+        if success {
+            insert_after = mru_hwnds().into_iter().find(|h| {
+                !snap.chats.iter().any(|c| c.hwnd == *h)
+                    && with(*h, |c| c.window_state == WindowState::Open).unwrap_or(false)
+            });
         }
-        for snap in &snap.chats {
-            // Solo restaurar la ventana que se ocultó: descarta si el
-            // HWND se reutilizó o la conversación cambió de ventana.
-            let still = with(snap.hwnd, |c| (c.id == snap.id && c.window_state == WindowState::HiddenForCapture).then_some(c.hwnd));
-            if let Some(hwnd) = still.flatten() {
-                with(hwnd, |c| c.window_state = WindowState::Open);
-                let _ = SetWindowDisplayAffinity(hwnd, WDA_NONE);
-                if success {
-                    let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-                } else {
-                    let _ = ShowWindow(hwnd, SW_SHOW);
+        let insert_after = insert_after.unwrap_or(HWND_TOP);
+        // Sin orden Z guardado (foto creada a mano en pruebas): chats
+        // y luego Ajustes, como antes.
+        let order = if snap.z.is_empty() {
+            let mut v: Vec<HWND> = snap.chats.iter().map(|c| c.hwnd).collect();
+            if let Some(s) = snap.settings {
+                v.push(s.hwnd);
+            }
+            v
+        } else {
+            snap.z.clone()
+        };
+        let mut behind: HWND = insert_after;
+        for hwnd in order {
+            if let Some(s) = snap.settings.filter(|s| s.hwnd == hwnd) {
+                show_restored(hwnd, s.rect, s.maximized, behind);
+                behind = hwnd;
+            } else if let Some(snap_chat) = snap.chats.iter().find(|c| c.hwnd == hwnd) {
+                // Solo restaurar la ventana que se ocultó: descarta si
+                // el HWND se reutilizó o la conversación cambió.
+                let still = with(hwnd, |c| (c.id == snap_chat.id && c.window_state == WindowState::HiddenForCapture).then_some(c.hwnd));
+                if let Some(hwnd) = still.flatten() {
+                    with(hwnd, |c| c.window_state = WindowState::Open);
+                    show_restored(hwnd, snap_chat.rect, snap_chat.maximized, behind);
+                    behind = hwnd;
+                    make_thumb(hwnd);
                 }
-                if !snap.maximized {
-                    let _ = SetWindowPos(hwnd, None, snap.rect.left, snap.rect.top, snap.rect.right - snap.rect.left, snap.rect.bottom - snap.rect.top, SWP_NOZORDER | SWP_NOACTIVATE);
-                }
-                make_thumb(hwnd);
             }
         }
         if !success && !snap.foreground.0.is_null() && IsWindow(snap.foreground).as_bool() {
@@ -3785,6 +3846,77 @@ mod tests {
         unsafe { let _ = GetWindowRect(hwnd, &mut after); }
         assert_eq!(after, before, "misma posición");
         assert_eq!(window_text(input), "borrador sin enviar");
+        destroy_current();
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    /// Orden Z real de `hwnds` de arriba a abajo, recorriendo con
+    /// `GetWindow(..., GW_HWNDNEXT)` desde cada ventana hacia abajo:
+    /// no deduce nada del orden de uso.
+    fn z_order_top_to_bottom(hwnds: &[HWND]) -> Vec<HWND> {
+        let mut sorted = hwnds.to_vec();
+        for i in 0..sorted.len() {
+            for j in (i + 1)..sorted.len() {
+                let above = unsafe {
+                    let mut cur = sorted[j];
+                    let mut up = false;
+                    while !cur.0.is_null() {
+                        cur = GetWindow(cur, GW_HWNDNEXT).unwrap_or_default();
+                        if cur == sorted[i] {
+                            up = true;
+                            break;
+                        }
+                    }
+                    up
+                };
+                if above {
+                    sorted.swap(i, j);
+                }
+            }
+        }
+        sorted
+    }
+
+    #[test]
+    fn restaurar_conserva_el_orden_z_real_no_el_de_creacion() {
+        let (data_dir, _lock) = test_data_dir("z-order");
+        let mut hwnds = Vec::new();
+        for _ in 0..3 {
+            hwnds.push(open(HWND::default(), Conversation::new(), Arc::new(Shot::new(synthetic_image(480, 240))), None).expect("consulta abierta"));
+        }
+        // Fuera de la pantalla y sin activar; B al frente: el orden Z
+        // real es B, C, A, distinto del de creación (A, B, C).
+        unsafe {
+            for (i, h) in hwnds.iter().enumerate() {
+                let _ = SetWindowPos(*h, None, -4000 + i as i32 * 30, -2000 + i as i32 * 30, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+            let _ = SetWindowPos(hwnds[1], HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+        let before = z_order_top_to_bottom(&hwnds);
+        assert_eq!(before, vec![hwnds[1], hwnds[2], hwnds[0]], "orden Z real antes de ocultar");
+        hide_for_capture();
+        assert!(restore_after_capture(false), "había foto");
+        assert_eq!(z_order_top_to_bottom(&hwnds), before, "cancelación: el orden Z real se conserva");
+        // Éxito con ventana nueva: la nueva queda arriba de las tres y
+        // el orden Z real de las restauradas se conserva.
+        unsafe {
+            for (i, h) in hwnds.iter().enumerate() {
+                let _ = SetWindowPos(*h, None, -4000 + i as i32 * 30, -2000 + i as i32 * 30, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+        }
+        hide_for_capture();
+        let fresh = open(HWND::default(), Conversation::new(), Arc::new(Shot::new(synthetic_image(480, 240))), None).expect("nueva consulta");
+        unsafe {
+            let _ = SetWindowPos(fresh, None, -4000, -2000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        assert!(restore_after_capture(true), "había foto");
+        let mut all = hwnds.clone();
+        all.push(fresh);
+        assert_eq!(
+            z_order_top_to_bottom(&all),
+            [fresh, before[0], before[1], before[2]],
+            "la nueva queda arriba y el orden Z real de las restauradas se conserva"
+        );
         destroy_current();
         let _ = std::fs::remove_dir_all(&data_dir);
     }

@@ -430,7 +430,7 @@ pub fn hide_for_capture() {
         for h in all_hwnds() {
             let info = with(h, |c| {
                 (c.window_state == WindowState::Open && IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool())
-                    .then(|| (c.id, c.hwnd))
+                    .then_some((c.id, c.hwnd))
             }).flatten();
             if let Some((id, hwnd)) = info {
                 let mut rect = RECT::default();
@@ -493,7 +493,7 @@ pub fn restore_after_capture(success: bool) -> bool {
         for snap in &snap.chats {
             // Solo restaurar la ventana que se ocultó: descarta si el
             // HWND se reutilizó o la conversación cambió de ventana.
-            let still = with(snap.hwnd, |c| (c.id == snap.id && c.window_state == WindowState::HiddenForCapture).then(|| c.hwnd));
+            let still = with(snap.hwnd, |c| (c.id == snap.id && c.window_state == WindowState::HiddenForCapture).then_some(c.hwnd));
             if let Some(hwnd) = still.flatten() {
                 with(hwnd, |c| c.window_state = WindowState::Open);
                 let _ = SetWindowDisplayAffinity(hwnd, WDA_NONE);
@@ -549,7 +549,7 @@ fn close_window(hwnd: HWND) {
     let draft = window_text(input);
     let has_draft = !draft.is_empty();
     if has_draft {
-        DRAFTS.with(|d| crate::chat_windows::drafts_insert(&mut *d.borrow_mut(), &conv_id, draft));
+        DRAFTS.with(|d| crate::chat_windows::drafts_insert(&mut d.borrow_mut(), &conv_id, draft));
     }
     // Como mucho una cerrada en memoria: al cerrar otra, la anterior
     // se destruye al momento, no a los 60 s.
@@ -755,7 +755,7 @@ fn open(owner: HWND, conv: Conversation, shot: Arc<Shot>, near: Option<RECT>) ->
     refresh_capture_buttons(hwnd);
     make_thumb(hwnd);
     set_text(input, "");
-    if let Some(draft) = DRAFTS.with(|d| crate::chat_windows::drafts_take(&mut *d.borrow_mut(), &conv_id)) {
+    if let Some(draft) = DRAFTS.with(|d| crate::chat_windows::drafts_take(&mut d.borrow_mut(), &conv_id)) {
         if !draft.is_empty() {
             set_text(input, &draft);
         }
@@ -3823,7 +3823,7 @@ mod tests {
                 let brush = CreateSolidBrush(COLORREF(0x00ff00ff));
                 let _ = FillRect(dc, &rc, brush);
                 let _ = DeleteObject(brush);
-                let _ = EndPaint(h, &mut ps);
+                let _ = EndPaint(h, &ps);
                 return LRESULT(0);
             }
             DefSubclassProc(h, msg, wp, lp)

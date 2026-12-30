@@ -1,18 +1,27 @@
 //! Captura HDR con DXGI Desktop Duplication en scRGB.
 //!
-//! Con HDR activo, `BitBlt` devuelve el escritorio tonemapeado a SDR
-//! (tonos lavados). Solo cuando una pantalla tiene el color avanzado
-//! encendido se intenta `DuplicateOutput1` en `R16G16B16A16_FLOAT`
-//! (scRGB), se divide por el nivel de blanco SDR de esa pantalla y se
-//! codifica a sRGB de 8 bits. Cada pantalla se empareja con su salida
-//! DXGI por nombre de dispositivo GDI y se captura con un dispositivo
-//! D3D11 creado para su adaptador. Ante un fallo o al agotar el
-//! presupuesto de espera del fotograma (~200 ms) solo esa pantalla
-//! conserva el `BitBlt` ya hecho; las demás no se ven afectadas.
+//! En pantallas con el color avanzado encendido, `BitBlt` devuelve el
+//! escritorio tonemapeado a SDR: con ventanas SDR coincide con lo
+//! esperado, pero con contenido scRGB ya sale demasiado claro por
+//! debajo del blanco (gris 0,25x el blanco: 225 en vez de 137) y satura
+//! a 255 en todos los canales desde 2x. La duplicación en
+//! `R16G16B16A16_FLOAT` (scRGB), dividida por el nivel de blanco SDR
+//! de esa pantalla y con mapeo de tonos solo por encima del blanco,
+//! reproduce el valor esperado. Solo cuando una pantalla tiene el
+//! color avanzado encendido se intenta `DuplicateOutput1`; cada
+//! pantalla se empareja con su salida DXGI por nombre de dispositivo
+//! GDI y se captura con un dispositivo D3D11 creado para su adaptador.
+//! Ante un fallo o al agotar el presupuesto de espera del fotograma
+//! (~200 ms) solo esa pantalla conserva el `BitBlt` ya hecho; las
+//! demás no se ven afectadas.
+//!
+//! Este módulo solo lo carga el proceso auxiliar (`hdr_helper`): la
+//! aplicación residente lo usa únicamente para `monitor_infos`, que
+//! no carga D3D11 ni DXGI.
 
 use std::time::{Duration, Instant};
 use windows::{
-    core::Interface,
+    core::{s, w, Interface, Type},
     Win32::{
         Devices::Display::*,
         Foundation::*,
@@ -22,6 +31,7 @@ use windows::{
             Dwm::DwmFlush,
             Dxgi::{self, Common::*},
         },
+        System::LibraryLoader::{GetProcAddress, LoadLibraryW},
     },
 };
 
@@ -151,10 +161,90 @@ pub fn make_table(white_nits: f32) -> [u8; 65536] {
     table
 }
 
+/// Tabla `f16` -> valor lineal en unidades de blanco SDR: divide cada
+/// valor scRGB por el blanco y lo deja en `f32`, para calcular el
+/// canal máximo sin volver a decodificar el `f16` en cada píxel.
+pub fn make_white_table(white_scrgb: f32) -> [f32; 65536] {
+    let mut table = [0f32; 65536];
+    if white_scrgb.is_finite() && white_scrgb > 0.0 {
+        for (i, slot) in table.iter_mut().enumerate() {
+            *slot = half_to_f32(i as u16) / white_scrgb;
+        }
+    }
+    table
+}
+
+/// Convierte una textura scRGB como `convert_sc_rgb`, pero con mapeo
+/// de tonos por encima del blanco: por debajo o en el blanco (canal
+/// máximo <= 1,0 en unidades de blanco) usa la tabla de bytes y el
+/// resultado es idéntico a la división por el blanco; por encima
+/// comprime el exceso del canal máximo con
+/// `1 + e / (1 + e / 2)` y escala los tres canales por el mismo
+/// factor `t / m`, conservando el matiz. En el umbral el factor
+/// tiende a 1, así que la función es continua y el blanco exacto
+/// (1,0x) da 255. El umbral es 1,0 y no 0,9: comprimir a partir de
+/// 0,9 tocaría valores SDR entre 0,9 y 1,0 y una ventana SDR dejaría
+/// de salir idéntica a `BitBlt`.
+#[allow(clippy::too_many_arguments)]
+pub fn convert_sc_rgb_tone(
+    src: &[u8],
+    pitch: usize,
+    src_w: u32,
+    src_h: u32,
+    rotation: Rotation,
+    table: &[u8; 65536],
+    white_table: &[f32; 65536],
+    dst: &mut [u8],
+    dst_w: u32,
+    dst_h: u32,
+) {
+    if src_w == 0
+        || src_h == 0
+        || pitch < src_w as usize * 8
+        || dst.len() < (dst_w as usize) * (dst_h as usize) * 4
+    {
+        return;
+    }
+    for y in 0..dst_h {
+        for x in 0..dst_w {
+            let (sx, sy) = match rotation {
+                Rotation::Identity => (x, y),
+                Rotation::Rotate90 => (y, src_h - 1 - x),
+                Rotation::Rotate180 => (src_w - 1 - x, src_h - 1 - y),
+                Rotation::Rotate270 => (src_w - 1 - y, x),
+            };
+            let offset = sy as usize * pitch + sx as usize * 8;
+            let o = ((y * dst_w + x) * 4) as usize;
+            let (hr, hg, hb) = (
+                u16::from_le_bytes([src[offset], src[offset + 1]]),
+                u16::from_le_bytes([src[offset + 2], src[offset + 3]]),
+                u16::from_le_bytes([src[offset + 4], src[offset + 5]]),
+            );
+            let (ur, ug, ub) = (white_table[hr as usize], white_table[hg as usize], white_table[hb as usize]);
+            let m = ur.max(ug).max(ub);
+            if m <= 1.0 {
+                dst[o] = table[hb as usize];
+                dst[o + 1] = table[hg as usize];
+                dst[o + 2] = table[hr as usize];
+            } else {
+                let excess = m - 1.0;
+                let target = 1.0 + excess / (1.0 + excess / 2.0);
+                let scale = target / m;
+                dst[o] = srgb_encode(ub * scale);
+                dst[o + 1] = srgb_encode(ug * scale);
+                dst[o + 2] = srgb_encode(ur * scale);
+            }
+            dst[o + 3] = 255;
+        }
+    }
+}
+
 /// Convierte una textura scRGB `src_w` x `src_h` (paso de fila `pitch`
 /// en bytes, halfs en orden R, G, B, A) a BGRA de 8 bits en `dst`,
-/// girando según `rotation`. Solo se lee el rectángulo útil de cada
-/// fila; el resto del paso se ignora.
+/// girando según `rotation`, dividiendo por el blanco con `table`.
+/// Solo se lee el rectángulo útil de cada fila; el resto del paso se
+/// ignora. La captura en producción usa `convert_sc_rgb_tone`.
+#[allow(dead_code)] // Solo lo usan los tests de este módulo.
 #[allow(clippy::too_many_arguments)]
 pub fn convert_sc_rgb(
     src: &[u8],
@@ -349,28 +439,87 @@ pub fn monitor_infos() -> Vec<HdrMonitor> {
     }
 }
 
+/// Firma de `D3D11CreateDevice` en `d3d11.dll`, resuelta con
+/// `GetProcAddress`. Importarla estáticamente cargaría la DLL en
+/// todos los procesos, también en el residente; solo el auxiliar la
+/// usa.
+type D3D11CreateDeviceFn = unsafe extern "system" fn(
+    *mut std::ffi::c_void,
+    D3D_DRIVER_TYPE,
+    HMODULE,
+    D3D11_CREATE_DEVICE_FLAG,
+    *const D3D_FEATURE_LEVEL,
+    u32,
+    u32,
+    *mut *mut std::ffi::c_void,
+    *mut D3D_FEATURE_LEVEL,
+    *mut *mut std::ffi::c_void,
+) -> windows::core::HRESULT;
+
+/// Firma de `CreateDXGIFactory1` en `dxgi.dll`, resuelta con
+/// `GetProcAddress` por el mismo motivo que `D3D11CreateDeviceFn`.
+type CreateDXGIFactory1Fn = unsafe extern "system" fn(
+    *const windows::core::GUID,
+    *mut *mut std::ffi::c_void,
+) -> windows::core::HRESULT;
+
+unsafe fn load_d3d11_create_device() -> Option<D3D11CreateDeviceFn> {
+    let module = LoadLibraryW(w!("d3d11.dll")).ok()?;
+    let proc = GetProcAddress(module, s!("D3D11CreateDevice"))?;
+    // SAFETY: `GetProcAddress` devuelve la dirección de la exportación
+    // `D3D11CreateDevice` de `d3d11.dll`; su firma coincide con
+    // `D3D11CreateDeviceFn` (convención y parámetros) y un puntero a
+    // función y uno a `c_void` tienen el mismo tamaño.
+    Some(unsafe { std::mem::transmute::<usize, D3D11CreateDeviceFn>(proc as usize) })
+}
+
+unsafe fn load_create_dxgi_factory1() -> Option<CreateDXGIFactory1Fn> {
+    let module = LoadLibraryW(w!("dxgi.dll")).ok()?;
+    let proc = GetProcAddress(module, s!("CreateDXGIFactory1"))?;
+    // SAFETY: como en `load_d3d11_create_device`: la exportación
+    // `CreateDXGIFactory1` de `dxgi.dll` tiene la firma de
+    // `CreateDXGIFactory1Fn`.
+    Some(unsafe { std::mem::transmute::<usize, CreateDXGIFactory1Fn>(proc as usize) })
+}
+
+/// `CreateDXGIFactory1` sin importar `dxgi.dll` estáticamente: el
+/// proceso residente nunca la carga; solo el auxiliar llega aquí.
+unsafe fn create_dxgi_factory1<T: Interface>() -> Option<T> {
+    let create = load_create_dxgi_factory1()?;
+    let mut raw: *mut std::ffi::c_void = std::ptr::null_mut();
+    let hr = create(&T::IID, &mut raw);
+    if hr.0 < 0 || raw.is_null() {
+        return None;
+    }
+    T::from_abi(raw).ok()
+}
+
 /// Crea un dispositivo D3D11 para el adaptador indicado.
 ///
 /// Con un adaptador explícito hay que pedir `D3D_DRIVER_TYPE_UNKNOWN`:
 /// `D3D_DRIVER_TYPE_HARDWARE` devuelve `E_INVALIDARG` en esta máquina.
 unsafe fn create_device(adapter: &Dxgi::IDXGIAdapter) -> Option<(ID3D11Device, ID3D11DeviceContext)> {
-    let mut dev: Option<ID3D11Device> = None;
-    let mut ctx: Option<ID3D11DeviceContext> = None;
+    let create = load_d3d11_create_device()?;
+    let mut dev_raw: *mut std::ffi::c_void = std::ptr::null_mut();
+    let mut ctx_raw: *mut std::ffi::c_void = std::ptr::null_mut();
     let mut feature_level = D3D_FEATURE_LEVEL(0);
     let levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
-    D3D11CreateDevice(
-        Some(adapter),
+    let hr = create(
+        adapter.as_raw(),
         D3D_DRIVER_TYPE_UNKNOWN,
-        None,
+        HMODULE(std::ptr::null_mut()),
         D3D11_CREATE_DEVICE_FLAG(0),
-        Some(&levels),
+        levels.as_ptr(),
+        levels.len() as u32,
         D3D11_SDK_VERSION,
-        Some(&mut dev),
-        Some(&mut feature_level),
-        Some(&mut ctx),
-    )
-    .ok()?;
-    dev.zip(ctx)
+        &mut dev_raw,
+        &mut feature_level,
+        &mut ctx_raw,
+    );
+    if hr.0 < 0 || dev_raw.is_null() || ctx_raw.is_null() {
+        return None;
+    }
+    Some((ID3D11Device::from_abi(dev_raw).ok()?, ID3D11DeviceContext::from_abi(ctx_raw).ok()?))
 }
 
 /// Dispositivo del adaptador, reutilizado mientras dure la captura.
@@ -393,24 +542,18 @@ unsafe fn device_for<'a>(
     Some((&entry.1, &entry.2))
 }
 
-/// Captura las pantallas HDR sobre `dst` (BGRA, ancho `dst_w`, alto
-/// `dst_h`, origen `origin_x`/`origin_y` en el escritorio virtual).
-/// Devuelve `true` si al menos una pantalla HDR se capturó. Las
-/// pantallas que fallen conservan el `BitBlt` ya hecho en `dst` y no
-/// impiden capturar las demás; si ninguna funciona, `dst` queda
-/// intacto.
-pub fn capture_hdr(dst: &mut [u8], dst_w: i32, dst_h: i32, origin_x: i32, origin_y: i32) -> bool {
-    if dst_w <= 0 || dst_h <= 0 || dst.len() < (dst_w as usize) * (dst_h as usize) * 4 {
-        return false;
-    }
+/// Captura cada pantalla HDR como un fotograma BGRA independiente,
+/// con su rectángulo en coordenadas del escritorio virtual. Solo lo
+/// usa el proceso auxiliar: la aplicación residente no carga D3D11
+/// ni DXGI. Un fallo en una pantalla no anula las demás.
+pub fn capture_hdr_frames() -> Vec<(RECT, Vec<u8>, u32, u32)> {
     let monitors = monitor_infos();
     if monitors.is_empty() {
-        return false;
+        return Vec::new();
     }
     unsafe {
-        let factory: Dxgi::IDXGIFactory1 = match Dxgi::CreateDXGIFactory1() {
-            Ok(f) => f,
-            Err(_) => return false,
+        let Some(factory) = create_dxgi_factory1::<Dxgi::IDXGIFactory1>() else {
+            return Vec::new();
         };
         let mut results: Vec<(RECT, Vec<u8>, u32, u32)> = Vec::new();
         // Varios adaptadores pueden enumerar la misma salida: un
@@ -458,30 +601,44 @@ pub fn capture_hdr(dst: &mut [u8], dst_w: i32, dst_h: i32, origin_x: i32, origin
                 }
             }
         }
-        if results.is_empty() {
-            return false;
-        }
-        for (rect, buf, w, h) in results {
-            let dx = rect.left - origin_x;
-            let dy = rect.top - origin_y;
-            for y in 0..h as i32 {
-                let (sy, dy_) = (y as usize, dy + y);
-                if dy_ < 0 || dy_ >= dst_h {
+        results
+    }
+}
+
+/// Captura las pantallas HDR sobre `dst` (BGRA, ancho `dst_w`, alto
+/// `dst_h`, origen `origin_x`/`origin_y` en el escritorio virtual).
+/// Devuelve `true` si al menos una pantalla HDR se capturó. Las
+/// pantallas que fallen conservan el `BitBlt` ya hecho en `dst` y no
+/// impiden capturar las demás; si ninguna funciona, `dst` queda
+/// intacto. Solo lo usan los tests de diagnóstico: en producción el
+/// auxiliar devuelve los fotogramas por memoria compartida.
+#[allow(dead_code)] // Solo lo usan los tests de diagnóstico de este módulo.
+pub fn capture_hdr(dst: &mut [u8], dst_w: i32, dst_h: i32, origin_x: i32, origin_y: i32) -> bool {
+    if dst_w <= 0 || dst_h <= 0 || dst.len() < (dst_w as usize) * (dst_h as usize) * 4 {
+        return false;
+    }
+    let mut any = false;
+    for (rect, buf, w, h) in capture_hdr_frames() {
+        any = true;
+        let dx = rect.left - origin_x;
+        let dy = rect.top - origin_y;
+        for y in 0..h as i32 {
+            let (sy, dy_) = (y as usize, dy + y);
+            if dy_ < 0 || dy_ >= dst_h {
+                continue;
+            }
+            for x in 0..w as i32 {
+                let dx_ = dx + x;
+                if dx_ < 0 || dx_ >= dst_w {
                     continue;
                 }
-                for x in 0..w as i32 {
-                    let dx_ = dx + x;
-                    if dx_ < 0 || dx_ >= dst_w {
-                        continue;
-                    }
-                    let s = (sy * w as usize + x as usize) * 4;
-                    let d = (dy_ as usize * dst_w as usize + dx_ as usize) * 4;
-                    dst[d..d + 4].copy_from_slice(&buf[s..s + 4]);
-                }
+                let s = (sy * w as usize + x as usize) * 4;
+                let d = (dy_ as usize * dst_w as usize + dx_ as usize) * 4;
+                dst[d..d + 4].copy_from_slice(&buf[s..s + 4]);
             }
         }
-        true
     }
+    any
 }
 
 /// Captura una salida DXGI en scRGB y la convierte a BGRA con la
@@ -584,14 +741,17 @@ unsafe fn capture_output(
         mapped.pData as *const u8,
         mapped.RowPitch as usize * tex_h as usize,
     );
-    let table = make_table(monitor.white_nits / 80.0);
-    convert_sc_rgb(
+    let white_scrgb = monitor.white_nits / 80.0;
+    let table = make_table(white_scrgb);
+    let white_table = make_white_table(white_scrgb);
+    convert_sc_rgb_tone(
         src,
         mapped.RowPitch as usize,
         tex_w,
         tex_h,
         rotation,
         &table,
+        &white_table,
         &mut buf,
         dst_w,
         dst_h,
@@ -847,6 +1007,104 @@ mod tests {
         assert_eq!(read(&dst, 3, 0, 1), table[0x3c00_usize], "a");
     }
 
+    /// Fuente RGB: cada píxel es `(r, g, b)` en `f16` y alfa `0x3c00`.
+    fn rgb_src(pixels: &[(u16, u16, u16)], w: u32, h: u32) -> Vec<u8> {
+        let pitch = w as usize * 8;
+        let mut src = vec![0u8; pitch * h as usize];
+        for (i, &(r, g, b)) in pixels.iter().enumerate() {
+            let o = (i / w as usize) * pitch + (i % w as usize) * 8;
+            src[o..o + 2].copy_from_slice(&r.to_le_bytes());
+            src[o + 2..o + 4].copy_from_slice(&g.to_le_bytes());
+            src[o + 4..o + 6].copy_from_slice(&b.to_le_bytes());
+            src[o + 6..o + 8].copy_from_slice(&0x3c00u16.to_le_bytes());
+        }
+        src
+    }
+
+    #[test]
+    fn tono_identico_a_tabla_por_debajo_del_blanco() {
+        // Blanco 3,0 en scRGB: píxeles con máximo <= 1,0 de blanco
+        // deben salir byte a byte como `convert_sc_rgb` y como
+        // `tone_map_pixel`.
+        let white = 3.0;
+        let pixels: Vec<(u16, u16, u16)> = [0.0, 0.25, 0.5, 0.75, 0.9, 1.0]
+            .iter()
+            .map(|&v| {
+                (
+                    float_to_half(v * white),
+                    float_to_half(0.2 * v * white),
+                    float_to_half(0.1 * v * white),
+                )
+            })
+            .collect();
+        let src = rgb_src(&pixels, 6, 1);
+        let table = make_table(white);
+        let white_table = make_white_table(white);
+        let mut plain = vec![0u8; 6 * 4];
+        let mut toned = vec![0u8; 6 * 4];
+        convert_sc_rgb(&src, 6 * 8, 6, 1, Rotation::Identity, &table, &mut plain, 6, 1);
+        convert_sc_rgb_tone(&src, 6 * 8, 6, 1, Rotation::Identity, &table, &white_table, &mut toned, 6, 1);
+        assert_eq!(toned, plain, "por debajo del blanco el tono no toca nada");
+        for (i, &v) in [0.0, 0.25, 0.5, 0.75, 0.9, 1.0].iter().enumerate() {
+            assert_eq!(
+                (toned[i * 4 + 2], toned[i * 4 + 1], toned[i * 4]),
+                tone_map_pixel(v * white, 0.2 * v * white, 0.1 * v * white, white),
+                "v={v}"
+            );
+        }
+        assert_eq!(toned[5 * 4 + 2], 255, "blanco exacto 1,0x da 255");
+    }
+
+    #[test]
+    fn tono_continuo_y_monotonico_en_el_umbral() {
+        let white = 1.0;
+        let values = [0.98, 0.99, 1.0, 1.01, 1.02];
+        let pixels: Vec<(u16, u16, u16)> = values
+            .iter()
+            .map(|&v| {
+                let h = float_to_half(v);
+                (h, h, h)
+            })
+            .collect();
+        let src = rgb_src(&pixels, 5, 1);
+        let table = make_table(white);
+        let white_table = make_white_table(white);
+        let mut dst = vec![0u8; 5 * 4];
+        convert_sc_rgb_tone(&src, 5 * 8, 5, 1, Rotation::Identity, &table, &white_table, &mut dst, 5, 1);
+        let grays: Vec<u8> = dst.chunks(4).map(|p| p[0]).collect();
+        assert_eq!(grays[2], 255, "blanco 1,0x");
+        for w in grays.windows(2) {
+            assert!(w[1] >= w[0], "monótono: {grays:?}");
+            assert!(u16::from(w[1]) <= u16::from(w[0]) + 3, "continuo en el umbral: {grays:?}");
+        }
+    }
+
+    #[test]
+    fn tono_por_encima_conserva_matiz_y_coincide_con_tone_map_pixel() {
+        let white = 3.0;
+        let pixels = [
+            (float_to_half(6.0), float_to_half(3.0), float_to_half(1.5)),
+            (float_to_half(12.0), float_to_half(6.0), float_to_half(3.0)),
+        ];
+        let src = rgb_src(&pixels, 2, 1);
+        let table = make_table(white);
+        let white_table = make_white_table(white);
+        let mut dst = vec![0u8; 2 * 4];
+        convert_sc_rgb_tone(&src, 2 * 8, 2, 1, Rotation::Identity, &table, &white_table, &mut dst, 2, 1);
+        assert_eq!(
+            (dst[2], dst[1], dst[0]),
+            tone_map_pixel(6.0, 3.0, 1.5, white)
+        );
+        assert_eq!(
+            (dst[6], dst[5], dst[4]),
+            tone_map_pixel(12.0, 6.0, 3.0, white)
+        );
+        // Matiz rojo dominante: el orden de canales se mantiene y el
+        // secundario crece con el nivel sin saturar igual que el primario.
+        assert!(dst[2] > dst[1] && dst[1] > dst[0]);
+        assert!(dst[5] > dst[1]);
+    }
+
     // --- Diagnóstico 1c: helpers solo para tests #[ignore] ---
 
     fn mem_ex() -> Option<(usize, usize, usize)> {
@@ -889,7 +1147,7 @@ mod tests {
     fn enum_outputs_diag() -> Vec<DiagOutput> {
         let mut out = Vec::new();
         unsafe {
-            let Ok(factory) = Dxgi::CreateDXGIFactory1::<Dxgi::IDXGIFactory1>() else {
+            let Some(factory) = create_dxgi_factory1::<Dxgi::IDXGIFactory1>() else {
                 return out;
             };
             let mut adapter_index = 0u32;
@@ -1143,7 +1401,7 @@ mod tests {
                 Flags: 0,
             };
             let swapchain = unsafe {
-                let Ok(factory) = Dxgi::CreateDXGIFactory1::<Dxgi::IDXGIFactory1>() else {
+                let Some(factory) = create_dxgi_factory1::<Dxgi::IDXGIFactory1>() else {
                     eprintln!("pantalla {}: sin fábrica DXGI", monitor.name);
                     let _ = DestroyWindow(hwnd);
                     continue;
@@ -1300,6 +1558,303 @@ mod tests {
 
     #[test]
     #[ignore = "requiere pantallas reales; ejecutar a mano con -- --ignored --nocapture"]
+    fn hdr_ventana_sdr_coincide_bitblt_y_final() {
+        use windows::Win32::{
+            Foundation::*,
+            Graphics::Gdi::*,
+            UI::WindowsAndMessaging::*,
+        };
+        eprintln!("1e ventana SDR: {}", mem_line("antes"));
+        let monitors = monitor_infos();
+        let outputs = enum_outputs_diag();
+        unsafe extern "system" fn wndproc(
+            hwnd: HWND,
+            msg: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        let class_name = windows::core::w!("LocalCompanionHdrSdr1e");
+        unsafe {
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(wndproc),
+                hInstance: crate::util::instance(),
+                lpszClassName: class_name,
+                ..Default::default()
+            };
+            let _ = RegisterClassW(&wc);
+        }
+        // Colores SDR: (nombre, RGB esperado, COLORREF 0x00BBGGRR).
+        let colorref = |r: u8, g: u8, b: u8| COLORREF(((b as u32) << 16) | ((g as u32) << 8) | r as u32);
+        let colors: [(&str, (u8, u8, u8), COLORREF); 12] = [
+            ("negro", (0, 0, 0), colorref(0, 0, 0)),
+            ("blanco", (255, 255, 255), colorref(255, 255, 255)),
+            ("gris 128", (128, 128, 128), colorref(128, 128, 128)),
+            ("gris 32", (32, 32, 32), colorref(32, 32, 32)),
+            ("rojo", (255, 0, 0), colorref(255, 0, 0)),
+            ("verde", (0, 255, 0), colorref(0, 255, 0)),
+            ("azul", (0, 0, 255), colorref(0, 0, 255)),
+            ("amarillo", (255, 255, 0), colorref(255, 255, 0)),
+            ("cian", (0, 255, 255), colorref(0, 255, 255)),
+            ("magenta", (255, 0, 255), colorref(255, 0, 255)),
+            ("naranja", (255, 128, 0), colorref(255, 128, 0)),
+            ("#336699", (51, 102, 153), colorref(51, 102, 153)),
+        ];
+        let (ww, wh) = (256i32, 256i32);
+        let within1 = |a: (u8, u8, u8), e: (u8, u8, u8)| {
+            (a.0 as i32 - e.0 as i32).abs() <= 1
+                && (a.1 as i32 - e.1 as i32).abs() <= 1
+                && (a.2 as i32 - e.2 as i32).abs() <= 1
+        };
+        for diag in &outputs {
+            let monitor = monitors.iter().find(|m| m.name == diag.name);
+            let (hdr, white_nits) = match monitor {
+                Some(m) => (m.hdr, m.white_nits),
+                None => (false, 0.0),
+            };
+            if diag.coords.right - diag.coords.left < ww || diag.coords.bottom - diag.coords.top < wh {
+                eprintln!("sdr pantalla={} hdr={} blanco={} nits: demasiado pequeña, se omite", diag.name, hdr, white_nits);
+                continue;
+            }
+            let wx = (diag.coords.left + diag.coords.right - ww) / 2;
+            let wy = (diag.coords.top + diag.coords.bottom - wh) / 2;
+            let Ok(hwnd) = (unsafe {
+                CreateWindowExW(
+                    WS_EX_TOPMOST,
+                    class_name,
+                    class_name,
+                    WS_POPUP | WS_VISIBLE,
+                    wx,
+                    wy,
+                    ww,
+                    wh,
+                    None,
+                    None,
+                    crate::util::instance(),
+                    None,
+                )
+            }) else {
+                eprintln!("sdr pantalla={}: no se pudo crear la ventana", diag.name);
+                continue;
+            };
+            let mut pt = POINT { x: 0, y: 0 };
+            let _ = unsafe { ClientToScreen(hwnd, &mut pt) };
+            let (sx, sy) = (pt.x, pt.y);
+            let mut bitblt_ok = 0usize;
+            let mut final_ok = 0usize;
+            let mut frames_seen = 0usize;
+            for (label, expected, ref_color) in &colors {
+                // Rellena toda la ventana con el color SDR y deja que
+                // el escritorio publique el nuevo fotograma.
+                unsafe {
+                    let hdc = GetDC(hwnd);
+                    if !hdc.0.is_null() {
+                        let brush = CreateSolidBrush(*ref_color);
+                        let _ = FillRect(
+                            hdc,
+                            &RECT { left: 0, top: 0, right: ww, bottom: wh },
+                            brush,
+                        );
+                        let _ = DeleteObject(brush);
+                        let _ = ReleaseDC(hwnd, hdc);
+                    }
+                    let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                }
+                std::thread::sleep(Duration::from_millis(60));
+                // BitBlt de la ventana (referencia).
+                let bi = crate::util::bitmap_info(ww, wh);
+                let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+                let Some(dib) = (unsafe {
+                    CreateDIBSection(HDC::default(), &bi, DIB_RGB_COLORS, &mut bits, HANDLE::default(), 0)
+                })
+                .ok() else {
+                    let _ = unsafe { DestroyWindow(hwnd) };
+                    break;
+                };
+                let dc = unsafe { CreateCompatibleDC(HDC::default()) };
+                let old = unsafe { SelectObject(dc, dib) };
+                let screen = unsafe { GetDC(hwnd) };
+                let _ = unsafe { BitBlt(dc, 0, 0, ww, wh, screen, 0, 0, SRCCOPY) };
+                let _ = unsafe { ReleaseDC(hwnd, screen) };
+                let bb: Vec<u8> = unsafe {
+                    std::slice::from_raw_parts(bits as *const u8, (ww * wh * 4) as usize).to_vec()
+                };
+                let _ = unsafe { SelectObject(dc, old) };
+                let _ = unsafe { DeleteDC(dc) };
+                let _ = unsafe { DeleteObject(dib) };
+                let center = ((wh / 2 * ww + ww / 2) * 4) as usize;
+                let bitblt = rgb_from_bgra(&bb, center);
+                // Fotograma final del auxiliar: `capture_hdr_frames`
+                // devuelve cada pantalla HDR con su rectángulo en
+                // coordenadas del escritorio virtual.
+                let t1 = Instant::now();
+                let frames = capture_hdr_frames();
+                let final_ms = t1.elapsed().as_secs_f64() * 1000.0;
+                let (px, py) = (sx + ww / 2, sy + wh / 2);
+                let mut final_px: Option<(u8, u8, u8)> = None;
+                for (rect, buf, w, _h) in &frames {
+                    if px >= rect.left && px < rect.right && py >= rect.top && py < rect.bottom {
+                        frames_seen += 1;
+                        let idx = (((py - rect.top) * (*w as i32) + (px - rect.left)) * 4) as usize;
+                        if idx + 2 < buf.len() {
+                            final_px = Some(rgb_from_bgra(buf, idx));
+                        }
+                        break;
+                    }
+                }
+                let bb_ok = within1(bitblt, *expected);
+                let f_ok = final_px.is_some_and(|f| within1(f, *expected));
+                if bb_ok {
+                    bitblt_ok += 1;
+                }
+                if f_ok {
+                    final_ok += 1;
+                }
+                eprintln!(
+                    "sdr pantalla={} hdr={} blanco={} nits color={} esperado={:?} BitBlt={:?} final={:?} final_ms={:.1} bitblt_dentro1={} final_dentro1={}",
+                    diag.name,
+                    hdr,
+                    white_nits,
+                    label,
+                    expected,
+                    bitblt,
+                    final_px,
+                    final_ms,
+                    bb_ok,
+                    f_ok
+                );
+            }
+            eprintln!(
+                "sdr pantalla={} hdr={} resumen: BitBlt {}/{} dentro de 1, final HDR {}/{} dentro de 1, muestras con fotograma HDR {}/{}",
+                diag.name,
+                hdr,
+                bitblt_ok,
+                colors.len(),
+                final_ok,
+                colors.len(),
+                frames_seen,
+                colors.len()
+            );
+            let _ = unsafe { DestroyWindow(hwnd) };
+        }
+        eprintln!("1e ventana SDR: {}", mem_line("después"));
+    }
+
+    #[test]
+    #[ignore = "requiere pantallas reales; ejecutar a mano con -- --ignored --nocapture"]
+    fn hdr_affinity_excluye_ventana_de_duplicacion() {
+        use windows::Win32::{
+            Foundation::*,
+            Graphics::Gdi::*,
+            UI::WindowsAndMessaging::*,
+        };
+        let monitors = monitor_infos();
+        let outputs = enum_outputs_diag();
+        unsafe extern "system" fn wndproc(
+            hwnd: HWND,
+            msg: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        let class_name = windows::core::w!("LocalCompanionHdrAffinity1e");
+        unsafe {
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(wndproc),
+                hInstance: crate::util::instance(),
+                lpszClassName: class_name,
+                ..Default::default()
+            };
+            let _ = RegisterClassW(&wc);
+        }
+        let (ww, wh) = (256i32, 256i32);
+        // Magenta (255, 0, 255) en COLORREF 0x00BBGGRR.
+        let magenta = COLORREF(0x00FF_00FF);
+        let expected = (255u8, 0u8, 255u8);
+        for diag in &outputs {
+            let Some(monitor) = monitors.iter().find(|m| m.name == diag.name) else {
+                continue;
+            };
+            if !monitor.hdr {
+                eprintln!("affinity pantalla={}: sin HDR, se omite", diag.name);
+                continue;
+            }
+            if diag.coords.right - diag.coords.left < ww || diag.coords.bottom - diag.coords.top < wh {
+                eprintln!("affinity pantalla={}: demasiado pequeña, se omite", diag.name);
+                continue;
+            }
+            let wx = (diag.coords.left + diag.coords.right - ww) / 2;
+            let wy = (diag.coords.top + diag.coords.bottom - wh) / 2;
+            let Ok(hwnd) = (unsafe {
+                CreateWindowExW(
+                    WS_EX_TOPMOST,
+                    class_name,
+                    class_name,
+                    WS_POPUP | WS_VISIBLE,
+                    wx,
+                    wy,
+                    ww,
+                    wh,
+                    None,
+                    None,
+                    crate::util::instance(),
+                    None,
+                )
+            }) else {
+                eprintln!("affinity pantalla={}: no se pudo crear la ventana", diag.name);
+                continue;
+            };
+            unsafe {
+                let hdc = GetDC(hwnd);
+                if !hdc.0.is_null() {
+                    let brush = CreateSolidBrush(magenta);
+                    let _ = FillRect(
+                        hdc,
+                        &RECT { left: 0, top: 0, right: ww, bottom: wh },
+                        brush,
+                    );
+                    let _ = DeleteObject(brush);
+                    let _ = ReleaseDC(hwnd, hdc);
+                }
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            let mut pt = POINT { x: 0, y: 0 };
+            let _ = unsafe { ClientToScreen(hwnd, &mut pt) };
+            let (px, py) = (pt.x + ww / 2, pt.y + wh / 2);
+            let sample = |frames: &Vec<(RECT, Vec<u8>, u32, u32)>| -> Option<(u8, u8, u8)> {
+                for (rect, buf, w, _h) in frames {
+                    if px >= rect.left && px < rect.right && py >= rect.top && py < rect.bottom {
+                        let idx = (((py - rect.top) * (*w as i32) + (px - rect.left)) * 4) as usize;
+                        if idx + 2 < buf.len() {
+                            return Some(rgb_from_bgra(buf, idx));
+                        }
+                        return None;
+                    }
+                }
+                None
+            };
+            let before = sample(&capture_hdr_frames());
+            let affinity_ok = unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE).is_ok() };
+            std::thread::sleep(Duration::from_millis(150));
+            let after = sample(&capture_hdr_frames());
+            eprintln!(
+                "affinity pantalla={} esperado={:?} antes={:?} despues={:?} afinidad_ok={} excluida={}",
+                diag.name,
+                expected,
+                before,
+                after,
+                affinity_ok,
+                before == Some(expected) && after.is_some_and(|a| a != expected)
+            );
+            let _ = unsafe { DestroyWindow(hwnd) };
+        }
+    }
+
+    #[test]
+    #[ignore = "requiere pantallas reales; ejecutar a mano con -- --ignored --nocapture"]
     fn hdr_etapas_tiempos() {
         eprintln!(
             "1c etapas: debug_assertions={} (release si false)",
@@ -1432,16 +1987,19 @@ mod tests {
                         mapped.RowPitch as usize * tex_h as usize,
                     );
                     let t_table = Instant::now();
-                    let table = make_table(monitor.white_nits / 80.0);
+                    let white_scrgb = monitor.white_nits / 80.0;
+                    let table = make_table(white_scrgb);
+                    let white_table = make_white_table(white_scrgb);
                     let table_ms = t_table.elapsed().as_secs_f64() * 1000.0;
                     let t_conv = Instant::now();
-                    convert_sc_rgb(
+                    convert_sc_rgb_tone(
                         src,
                         mapped.RowPitch as usize,
                         tex_w,
                         tex_h,
                         Rotation::from_dxgi(desc.Rotation),
                         &table,
+                        &white_table,
                         &mut buf,
                         dst_w,
                         dst_h,
@@ -1593,7 +2151,7 @@ mod tests {
         // el emparejamiento con `monitor_infos` es por nombre.
         let mut outputs: Vec<(String, RECT)> = Vec::new();
         unsafe {
-            if let Ok(factory) = Dxgi::CreateDXGIFactory1::<Dxgi::IDXGIFactory1>() {
+            if let Some(factory) = create_dxgi_factory1::<Dxgi::IDXGIFactory1>() {
                 let mut adapter_index = 0u32;
                 loop {
                     let Ok(adapter) = factory.EnumAdapters1(adapter_index) else {

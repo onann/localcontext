@@ -7,6 +7,7 @@ mod config;
 mod eval;
 mod harness;
 mod hdr;
+mod hdr_helper;
 mod history;
 mod hotkey;
 mod i18n;
@@ -52,6 +53,15 @@ thread_local! {
 }
 
 fn main() {
+    // Proceso auxiliar y punto de prueba: antes de instancia única,
+    // bandeja, atajo y configuración, para no cargar nada extra.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(pos) = args.iter().position(|a| a == hdr_helper::ARG) {
+        std::process::exit(hdr_helper::run_helper(&args[pos + 1..]));
+    }
+    if let Some(pos) = args.iter().position(|a| a == hdr_helper::PROBE_ARG) {
+        std::process::exit(hdr_helper::run_probe(&args[pos + 1..]));
+    }
     unsafe {
         // Con datos aparte (pruebas) puede convivir con la instancia normal.
         let test = std::env::var_os("LOCALCOMPANION_DATA").is_some();

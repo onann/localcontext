@@ -1,6 +1,6 @@
 //! Congela la pantalla y deja elegir un rectángulo.
 use crate::{image::Image, util::*};
-use std::{cell::RefCell, ffi::c_void};
+use std::{cell::RefCell, ffi::c_void, time::{Duration, Instant}};
 use windows::{
     core::{w, PCWSTR},
     Win32::{
@@ -49,6 +49,7 @@ impl Drop for Dib {
 /// Altura de banda del búfer trasero: ancho de pantalla virtual por 128
 /// filas (~2,6 MB a 5120 px), reutilizado en cada repintado.
 const BAND_H: i32 = 128;
+const TIMER_HDR: usize = 1;
 
 struct State {
     bright: Dib,
@@ -58,6 +59,12 @@ struct State {
     origin: POINT,
     start: Option<POINT>,
     sel: RECT,
+    /// Auxiliar HDR en marcha, si alguna pantalla tiene HDR y se pudo
+    /// lanzar. Se deshecha al llegar, fallar o cancelar.
+    helper: Option<crate::hdr_helper::HdrHelper>,
+    /// Plazo tras soltar el botón: si el auxiliar no llega en 600 ms,
+    /// se usa el `BitBlt` ya hecho.
+    release_deadline: Option<Instant>,
 }
 
 impl Drop for State {
@@ -86,7 +93,7 @@ pub fn open(owner: HWND) {
         let _ = DwmFlush();
         let (x, y) = (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN));
         let (w, h) = (GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN));
-        let Some(mut bright) = Dib::new(w, h) else {
+        let Some(bright) = Dib::new(w, h) else {
             let _ = PostMessageW(owner, WM_APP_SHOT, WPARAM(0), LPARAM(0));
             return;
         };
@@ -97,23 +104,38 @@ pub fn open(owner: HWND) {
             let _ = PostMessageW(owner, WM_APP_SHOT, WPARAM(0), LPARAM(0));
             return;
         }
-        // Con HDR activo el BitBlt llega tonemapeado a SDR (lavado):
-        // solo si una pantalla tiene el color avanzado encendido se
-        // intenta la captura DXGI en scRGB, que sobrescribe esas
-        // zonas; si una pantalla falla o agota su presupuesto queda
-        // el BitBlt solo en esa pantalla.
-        let _ = crate::hdr::capture_hdr(bright.bytes(), w, h, x, y);
-        // El oscurecimiento y el texto se pintan sobre el búfer trasero,
-        // solo en el rectángulo que cambia.
+        // El `BitBlt` ya deja el selector utilizable en ~61 ms. Solo
+        // si alguna pantalla tiene HDR se lanza el auxiliar en
+        // paralelo; con ventanas SDR el `BitBlt` coincide y no hay
+        // nada que mejorar, y con contenido scRGB el auxiliar
+        // sobrescribe esas zonas con la conversión HDR. Si una
+        // pantalla falla o agota su presupuesto queda el `BitBlt`
+        // solo en esa pantalla.
+        let want_hdr = crate::hdr::monitor_infos().iter().any(|m| m.hdr);
         let font = make_font(15, system_dpi(), true);
         OWNER.set(owner);
-        STATE.set(Some(State { bright, back: None, font, origin: POINT { x, y }, start: None, sel: RECT::default() }));
+        STATE.set(Some(State { bright, back: None, font, origin: POINT { x, y }, start: None, sel: RECT::default(), helper: None, release_deadline: None }));
         let title_w = crate::util::wide(crate::i18n::t_current(crate::i18n::Key::SelectArea));
         match CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, CLASS, PCWSTR(title_w.as_ptr()), WS_POPUP, x, y, w, h, None, None, instance(), None) {
             Ok(hwnd) => {
+                // Excluir el selector de las capturas antes de
+                // mostrarlo: así Desktop Duplication ve el escritorio
+                // que está debajo. Si la afinidad falla no se lanza
+                // el auxiliar y se queda el `BitBlt`.
+                let affinity_ok = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE).is_ok();
+                if want_hdr && affinity_ok {
+                    if let Some(helper) = crate::hdr_helper::HdrHelper::launch() {
+                        STATE.with_borrow_mut(|s| {
+                            if let Some(s) = s.as_mut() {
+                                s.helper = Some(helper);
+                            }
+                        });
+                    }
+                }
                 let _ = ShowWindow(hwnd, SW_SHOW);
                 let _ = SetForegroundWindow(hwnd);
                 let _ = SetFocus(hwnd);
+                let _ = SetTimer(hwnd, TIMER_HDR, 25, None);
             }
             Err(_) => finish(None),
         }
@@ -415,15 +437,70 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             WM_LBUTTONUP => {
                 let _ = ReleaseCapture();
-                let shot = STATE.with_borrow_mut(|s| {
-                    let s = s.as_mut()?;
-                    s.sel = normalized(s.start.take()?, point(lp));
-                    s.crop()
+                let (shot, deferred) = STATE.with_borrow_mut(|s| {
+                    let Some(s) = s.as_mut() else { return (None, false) };
+                    let Some(start) = s.start.take() else { return (None, false) };
+                    s.sel = normalized(start, point(lp));
+                    if s.helper.is_some() {
+                        // Se soltó antes de llegar el HDR: se mantiene
+                        // la selección y se espera como mucho 600 ms
+                        // más desde la liberación.
+                        s.release_deadline = Some(Instant::now() + Duration::from_millis(600));
+                        (None, true)
+                    } else {
+                        (s.crop(), false)
+                    }
                 });
+                if deferred {
+                    return LRESULT(0);
+                }
                 if shot.is_some() {
+                    let _ = KillTimer(hwnd, TIMER_HDR);
                     let _ = DestroyWindow(hwnd);
                     finish(shot);
                 } else {
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+                return LRESULT(0);
+            }
+            WM_TIMER if wp.0 == TIMER_HDR => {
+                let (crop_now, repaint, helper_present) = STATE.with_borrow_mut(|s| {
+                    let Some(s) = s.as_mut() else { return (false, false, false) };
+                    let Some(helper) = s.helper.as_mut() else { return (false, false, false) };
+                    match helper.poll() {
+                        Some(Some(frames)) => {
+                            let (bw, bh) = (s.bright.w, s.bright.h);
+                            let (ox, oy) = (s.origin.x, s.origin.y);
+                            crate::hdr_helper::merge_frames(&frames, s.bright.bytes(), bw, bh, ox, oy);
+                            s.helper = None;
+                            (s.release_deadline.is_some(), true, false)
+                        }
+                        Some(None) => {
+                            s.helper = None;
+                            (s.release_deadline.is_some(), false, false)
+                        }
+                        None => {
+                            if s.release_deadline.is_some_and(|d| Instant::now() >= d) {
+                                // Plazo agotado: el `Drop` del
+                                // auxiliar lo termina; se usa el
+                                // `BitBlt` ya hecho.
+                                s.helper = None;
+                                (true, false, false)
+                            } else {
+                                (false, false, true)
+                            }
+                        }
+                    }
+                });
+                if crop_now {
+                    let _ = KillTimer(hwnd, TIMER_HDR);
+                    let shot = STATE.with_borrow_mut(|s| s.as_mut().and_then(|s| s.crop()));
+                    let _ = DestroyWindow(hwnd);
+                    finish(shot);
+                } else if !helper_present {
+                    let _ = KillTimer(hwnd, TIMER_HDR);
+                } else if repaint {
+                    // Solo se repinta: la selección en curso no se toca.
                     let _ = InvalidateRect(hwnd, None, false);
                 }
                 return LRESULT(0);
@@ -437,6 +514,9 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 return LRESULT(0);
             }
             WM_CLOSE => {
+                // Cancelar termina el auxiliar: el `Drop` de `State`
+                // lo hace al retirar `STATE`.
+                let _ = KillTimer(hwnd, TIMER_HDR);
                 let _ = DestroyWindow(hwnd);
                 finish(None);
                 return LRESULT(0);

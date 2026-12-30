@@ -1076,8 +1076,9 @@ try:
     # (src/chat/textview.rs:109), así que la lectura usa 'slow'.
     conf('vis');capture()
     check('texto Parar: captura lista',wait(lambda:idle() and sel_text_btn() and u.IsWindowEnabled(sel_text_btn())),view())
+    conf('slow')
     n=len(reqs);u.PostMessageW(chat(),WM_COMMAND,BN_CLICKED<<16|ID_SELECT_TEXT,sel_text_btn())
-    check('texto Parar: lectura lenta en curso',wait(lambda:len(reqs)>n and 'SIN_TEXTO' in json.dumps(reqs[-1]) and 'Seat Ibiza' in text_view_text()),f'reqs={reqs[n:] if len(reqs)>n else "sin petición"} texto={text_view_text()!r}')
+    check('texto Parar: lectura lenta en curso',wait(lambda:len(reqs)>n and reqs[-1].get('model')=='slow' and 'SIN_TEXTO' in json.dumps(reqs[-1]) and 'Seat Ibiza' in text_view_text()),f'reqs={reqs[n:] if len(reqs)>n else "sin petición"} texto={text_view_text()!r}')
     stop_btn=wait(lambda:next((c for c in children(chat(),'Button') if u.GetDlgCtrlID(c)==ID_TEXT_STOP and u.IsWindowVisible(c)),None))
     check('texto Parar: botón Parar visible en lectura',bool(stop_btn),f'botones={[(u.GetDlgCtrlID(c),txt(c)) for c in children(chat(),"Button")]}' if chat() else 'sin chat')
     if stop_btn:

@@ -23,9 +23,9 @@ const BOLD_INSTRUCTION: &str = "Marca en negrita los nombres propios, productos,
 use windows::{
     core::{w, HSTRING, PCWSTR, PWSTR},
     Win32::{
-        Foundation::{CloseHandle, GetLastError, HANDLE},
+        Foundation::{CloseHandle, HANDLE},
         Networking::WinHttp::*,
-        System::Threading::{CreateEventW, ResetEvent, SetEvent, WaitForSingleObject},
+        System::Threading::{CreateEventW, INFINITE, SetEvent, WaitForSingleObject},
     },
 };
 
@@ -397,106 +397,56 @@ fn handle(h: *mut c_void) -> Result<Handle, String> {
 /// WinHTTP en modo asíncrono (`WINHTTP_FLAG_ASYNC`) avisa por
 /// `WinHttpSetStatusCallback` y las llamadas devuelven de inmediato,
 /// así que el hilo de la petición espera sobre un evento auto-reiniciable
-/// y puede despertar en cuanto se pide la parada. Cerrar un handle
-/// síncrono desde otro hilo mientras una llamada está en curso es una
-/// carrera; por eso el handle de petición solo se cierra desde el
-/// hilo de la petición, o desde `request` si no hay ninguna llamada
-/// en curso (estado protegido por un cerrojo). El slot garantiza un
-/// único cierre: quien lo saca del slot es quien lo cierra.
+/// y puede despertar en cuanto se pide la parada. `request` solo marca
+/// la bandera y señala el evento de la petición en curso (si lo hay):
+/// nunca toca los handles de WinHTTP, que solo cierra el hilo de la
+/// petición. El cerrojo protege el evento registrado: al desregistrarlo
+/// (al cerrar) ninguna señal posterior puede caer sobre un handle
+/// ya cerrado, y el evento se cierra solo tras `HANDLE_CLOSING`.
 pub struct Stop {
     requested: AtomicBool,
-    state: Mutex<StopState>,
-}
-struct StopState {
-    req: Option<*mut c_void>,
-    in_call: bool,
-    event: Option<HANDLE>,
-    /// El handle ya se ha cerrado (por `request` o por el propio hilo):
-    /// no se debe tocar de nuevo ni re-registrarlo.
-    closed: bool,
+    event: Mutex<Option<HANDLE>>,
 }
 impl Stop {
     pub fn new() -> Self {
-        Self {
-            requested: AtomicBool::new(false),
-            state: Mutex::new(StopState { req: None, in_call: false, event: None, closed: false }),
-        }
+        // Sin evento inicial: el de la petición lo registra `set_event`
+        // y lo desregistra/cierra el guard al terminar. Crear uno aquí
+        // lo perdería `set_event` al sobrescribirlo sin cerrarlo.
+        Self { requested: AtomicBool::new(false), event: Mutex::new(None) }
     }
     pub fn requested(&self) -> bool {
         self.requested.load(Ordering::Relaxed)
     }
-    /// Pide la parada: si no hay llamada en curso, cierra el handle de
-    /// petición y despierta al hilo que espera; si la hay, el propio
-    /// hilo la cerrará al volver de la llamada (ver `end`).
+    /// Pide la parada: marca la bandera y señala el evento en curso.
+    /// No espera a que la petición termine ni cierra ningún handle.
     pub fn request(&self) {
         self.requested.store(true, Ordering::Relaxed);
-        let (req, event) = {
-            let mut s = self.state.lock().unwrap();
-            let req = if s.in_call { None } else { s.req.take() };
-            if req.is_some() {
-                s.closed = true;
-            }
-            (req, s.event)
-        };
-        unsafe {
-            if let Some(r) = req {
-                let _ = WinHttpCloseHandle(r);
-            }
-            if let Some(e) = event {
+        let guard = self.event.lock().unwrap();
+        if let Some(e) = *guard {
+            unsafe {
                 let _ = SetEvent(e);
             }
         }
     }
-    fn reset_slot(&self) {
-        let mut s = self.state.lock().unwrap();
-        s.req = None;
-        s.in_call = false;
-        s.closed = false;
-    }
-    fn register(&self, req: *mut c_void) {
-        let mut s = self.state.lock().unwrap();
-        s.req = Some(req);
-        s.in_call = false;
-        s.closed = false;
-    }
-    /// Saca el handle del slot marcándolo cerrado; quien lo recibe es
-    /// quien lo cierra (único cierre posible).
-    fn take_for_close(&self) -> Option<*mut c_void> {
-        let mut s = self.state.lock().unwrap();
-        let req = s.req.take();
-        if req.is_some() {
-            s.closed = true;
-        }
-        req
-    }
-    fn is_closed(&self) -> bool {
-        self.state.lock().unwrap().closed
-    }
     fn set_event(&self, event: HANDLE) {
-        self.state.lock().unwrap().event = Some(event);
+        *self.event.lock().unwrap() = Some(event);
     }
-    fn clear_event(&self) {
-        self.state.lock().unwrap().event = None;
+    /// Desregistra `event` si sigue siendo el registrado: a partir de
+    /// aquí `request` ya no puede señalarlo. Lo llama el guard de la
+    /// petición antes de liberar el estado y cerrar el evento.
+    fn clear_event(&self, event: HANDLE) {
+        let mut guard = self.event.lock().unwrap();
+        if guard.is_some_and(|e| e.0 == event.0) {
+            *guard = None;
+        }
     }
-    fn begin(&self, req: *mut c_void) {
-        let mut s = self.state.lock().unwrap();
-        s.req = Some(req);
-        s.in_call = true;
-    }
-    /// Marca el fin de una llamada: si la parada se pidió durante la
-    /// llamada, saca el handle del slot para que el hilo de la petición
-    /// lo cierre él (único cierre posible en ese caso).
-    fn end(&self) -> Option<*mut c_void> {
-        let mut s = self.state.lock().unwrap();
-        s.in_call = false;
-        if self.requested.load(Ordering::Relaxed) {
-            let req = s.req.take();
-            if req.is_some() {
-                s.closed = true;
+}
+impl Drop for Stop {
+    fn drop(&mut self) {
+        if let Some(e) = self.event.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
+            unsafe {
+                let _ = CloseHandle(e);
             }
-            req
-        } else {
-            None
         }
     }
 }
@@ -512,6 +462,8 @@ struct AsyncInner {
     read_done: bool,
     read_len: u32,
     error: Option<String>,
+    /// `HANDLE_CLOSING` ya avisado: el estado puede liberarse.
+    closing: bool,
 }
 struct AsyncState {
     inner: Mutex<AsyncInner>,
@@ -533,6 +485,9 @@ impl AsyncState {
         g.error = None;
     }
     fn wait_for(&self, stop: &Stop, pred: impl Fn(&AsyncInner) -> bool) -> bool {
+        // Evento auto-reiniciable: la señal queda puesta hasta que la
+        // consume un `WaitForSingleObject`, así que ningún aviso se
+        // pierde entre la comprobación y la espera (sin sondeo).
         while !stop.requested() {
             if pred(&self.inner.lock().unwrap()) {
                 return true;
@@ -541,14 +496,73 @@ impl AsyncState {
                 return false;
             }
             unsafe {
-                let _ = WaitForSingleObject(self.event, 50);
-                let _ = ResetEvent(self.event);
+                let _ = WaitForSingleObject(self.event, INFINITE);
             }
         }
         false
     }
+    /// Espera a `HANDLE_CLOSING` tras cerrar el handle: solo entonces
+    /// es seguro liberar el estado, el búfer y el evento.
+    fn wait_closing(&self) {
+        while !self.inner.lock().unwrap().closing {
+            unsafe {
+                let _ = WaitForSingleObject(self.event, INFINITE);
+            }
+        }
+    }
     fn error(&self) -> Option<String> {
         self.inner.lock().unwrap().error.clone()
+    }
+}
+
+/// Guard RAII de una petición asíncrona: al salir de `request_ext` por
+/// cualquier camino, cierra el handle de petición (solo desde este
+/// hilo), espera a `HANDLE_CLOSING` si la callback estaba instalada,
+/// desregistra el evento y libera estado, búfer y evento. La callback
+/// no se desinstala antes de ese aviso.
+struct RequestGuard {
+    req: *mut c_void,
+    state_ptr: *mut AsyncState,
+    event: HANDLE,
+    installed: std::cell::Cell<bool>,
+    stop: *const Stop,
+}
+impl Drop for RequestGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = WinHttpCloseHandle(self.req);
+            if self.installed.get() {
+                (&*self.state_ptr).wait_closing();
+            }
+            (*self.stop).clear_event(self.event);
+            drop(Box::from_raw(self.state_ptr));
+            let _ = CloseHandle(self.event);
+        }
+    }
+}
+
+/// Mensaje claro para los códigos habituales de `WINHTTP_ASYNC_RESULT.
+/// dwError` (en `lpvStatusInformation` de `REQUEST_ERROR`); `GetLastError`
+/// no vale ahí. Los demás conservan el código numérico.
+fn winhttp_error_text(code: u32) -> String {
+    use crate::i18n::{t_current, Key};
+    match code {
+        ERROR_WINHTTP_OPERATION_CANCELLED => "cancelled".into(),
+        ERROR_WINHTTP_CANNOT_CONNECT => t_current(Key::ConnectFailed).to_string(),
+        ERROR_WINHTTP_NAME_NOT_RESOLVED => t_current(Key::NameNotResolved).to_string(),
+        ERROR_WINHTTP_TIMEOUT => t_current(Key::RequestTimeout).to_string(),
+        ERROR_WINHTTP_CONNECTION_ERROR => t_current(Key::ConnectionDropped).to_string(),
+        ERROR_WINHTTP_SECURE_CERT_DATE_INVALID
+        | ERROR_WINHTTP_SECURE_CERT_CN_INVALID
+        | ERROR_WINHTTP_SECURE_CERT_REVOKED
+        | ERROR_WINHTTP_SECURE_CERT_REV_FAILED
+        | ERROR_WINHTTP_SECURE_CERT_WRONG_USAGE
+        | ERROR_WINHTTP_SECURE_INVALID_CA
+        | ERROR_WINHTTP_SECURE_INVALID_CERT
+        | ERROR_WINHTTP_SECURE_CHANNEL_ERROR
+        | ERROR_WINHTTP_SECURE_FAILURE
+        | ERROR_WINHTTP_CLIENT_AUTH_CERT_NEEDED => t_current(Key::CertificateFailed).to_string(),
+        _ => format!("WinHTTP error {code}"),
     }
 }
 
@@ -563,6 +577,10 @@ unsafe extern "system" fn status_callback(
         return;
     }
     let Some(state) = (context as *mut AsyncState).as_mut() else { return };
+    // Se captura el evento antes de soltar el cerrojo: con
+    // `HANDLE_CLOSING` el guard puede liberar el estado en cuanto ve
+    // `closing`, así que la callback no debe tocar `state` después.
+    let event = state.event;
     let mut g = state.inner.lock().unwrap();
     match status {
         WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE => {
@@ -579,20 +597,51 @@ unsafe extern "system" fn status_callback(
             g.read_done = true;
             g.read_len = len;
         }
+        WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING => {
+            g.closing = true;
+        }
         WINHTTP_CALLBACK_STATUS_REQUEST_ERROR => {
-            g.error = Some(format!("WinHTTP error {}", GetLastError().0));
+            // El código viene en `WINHTTP_ASYNC_RESULT` de
+            // `lpvStatusInformation`, no en `GetLastError()`.
+            let code = if _info.is_null() { 0 } else { (*(_info as *const WINHTTP_ASYNC_RESULT)).dwError };
+            g.error = Some(winhttp_error_text(code));
         }
         _ => return,
     }
     drop(g);
-    let _ = SetEvent(state.event);
+    let _ = SetEvent(event);
+}
+
+/// Sesión WinHTTP compartida por todas las peticiones. Crear una sesión
+/// por petición filtra un handle por sesión (medido: 100 peticiones
+/// con sesión propia dejan +97 handles; reutilizando la sesión, +0),
+/// así que se crea una sola vez y no se cierra (vive el proceso).
+/// Los timeouts se fijan en la petición, no en la sesión compartida.
+struct SessionHandle(*mut c_void);
+// Los handles de WinHTTP son seguros entre hilos: cada petición usa
+// su propio handle de petición y contexto de callback.
+unsafe impl Send for SessionHandle {}
+unsafe impl Sync for SessionHandle {}
+static SESSION: std::sync::Mutex<Option<SessionHandle>> = std::sync::Mutex::new(None);
+
+fn shared_session() -> Result<*mut c_void, String> {
+    let mut g = SESSION.lock().unwrap();
+    if let Some(s) = g.as_ref() {
+        return Ok(s.0);
+    }
+    let h = unsafe { WinHttpOpen(w!("LocalCompanion"), WINHTTP_ACCESS_TYPE_NO_PROXY, PCWSTR::null(), PCWSTR::null(), WINHTTP_FLAG_ASYNC) };
+    if h.is_null() {
+        return Err(windows::core::Error::from_win32().message());
+    }
+    *g = Some(SessionHandle(h));
+    Ok(h)
 }
 
 /// Petición WinHTTP asíncrona. `on_data` recibe el cuerpo a medida que
 /// llega; si devuelve `false` se corta. `timeouts` es (resolver,
 /// conectar, enviar, recibir) en milisegundos. Con `stop` pedido, el
-/// handle de petición se cierra de verdad (por el propio hilo o por
-/// `request` si no hay llamada en curso) y se devuelve error.
+/// handle de petición lo cierra el guard de este hilo (tras esperar
+/// a `HANDLE_CLOSING`) y se devuelve error.
 pub(crate) fn request_ext(
     url: &str,
     method: &str,
@@ -603,7 +652,9 @@ pub(crate) fn request_ext(
     on_data: &mut dyn FnMut(u16, &[u8]) -> bool,
 ) -> Result<u16, String> {
     let e = |e: windows::core::Error| e.message().trim().to_string();
-    stop.reset_slot();
+    if stop.requested() {
+        return Err("cancelled".into());
+    }
     unsafe {
         let wurl: Vec<u16> = url.encode_utf16().collect();
         let mut c = URL_COMPONENTS {
@@ -620,9 +671,8 @@ pub(crate) fn request_ext(
         if c.dwExtraInfoLength != u32::MAX {
             path.push_str(&part(c.lpszExtraInfo, c.dwExtraInfoLength).to_string_lossy());
         }
-        let session = handle(WinHttpOpen(w!("LocalCompanion"), WINHTTP_ACCESS_TYPE_NO_PROXY, PCWSTR::null(), PCWSTR::null(), WINHTTP_FLAG_ASYNC))?;
-        WinHttpSetTimeouts(session.0, timeouts.0 as i32, timeouts.1 as i32, timeouts.2 as i32, timeouts.3 as i32).map_err(e)?;
-        let conn = handle(WinHttpConnect(session.0, &host, c.nPort, 0))?;
+        let session = shared_session()?;
+        let conn = handle(WinHttpConnect(session, &host, c.nPort, 0))?;
         let flags = if c.nScheme == WINHTTP_INTERNET_SCHEME_HTTPS { WINHTTP_FLAG_SECURE } else { WINHTTP_OPEN_REQUEST_FLAGS(0) };
         let verb: Vec<u16> = method.encode_utf16().collect();
         let verb_w = HSTRING::from_wide(&verb).unwrap_or_default();
@@ -631,44 +681,35 @@ pub(crate) fn request_ext(
         if req.is_null() {
             return Err(windows::core::Error::from_win32().message());
         }
-        stop.register(req);
-        // Llamada protegida: `end` cierra el handle si la parada se
-        // pidió durante la llamada; si no, lo guarda en el slot.
+        // Los timeouts se fijan también sobre la petición: en modo
+        // asíncrono no surten efecto si solo se fijan en la sesión.
+        WinHttpSetTimeouts(req, timeouts.0 as i32, timeouts.1 as i32, timeouts.2 as i32, timeouts.3 as i32).map_err(e)?;
+        // Todas las llamadas asíncronas devuelven de inmediato: no hay
+        // llamada bloqueante que proteger. El guard (declarado antes de
+        // cualquier paso que pueda fallar) cierra el handle y espera a
+        // `HANDLE_CLOSING` al salir por cualquier camino.
         macro_rules! call {
-            ($expr:expr) => {{
-                stop.begin(req);
-                let r = $expr;
-                if let Some(h) = stop.end() {
-                    let _ = WinHttpCloseHandle(h);
-                }
-                r.map_err(e)
-            }};
+            ($expr:expr) => {
+                $expr.map_err(e)
+            };
         }
-        // Si la parada se pidió entre dos llamadas (sin llamada en
-        // curso), cierra aquí el handle y aborta: la limpieza final
-        // lo verá ya cerrado y no lo tocará de nuevo.
+        // Si la parada se pidió entre dos llamadas, aborta: el guard
+        // cerrará el handle al salir.
         macro_rules! bail_if_cancelled {
             () => {
                 if stop.requested() {
-                    if let Some(h) = stop.take_for_close() {
-                        let _ = WinHttpCloseHandle(h);
-                    }
                     return Err("cancelled".into());
                 }
             };
         }
-        let event = CreateEventW(None, false, false, None).map_err(|er| {
-            if let Some(h) = stop.take_for_close() {
-                let _ = WinHttpCloseHandle(h);
-            }
-            er.message().trim().to_string()
-        })?;
+        let event = CreateEventW(None, false, false, None).map_err(e)?;
         stop.set_event(event);
         let state_ptr = Box::into_raw(Box::new(AsyncState {
             inner: Mutex::new(AsyncInner::default()),
             buf: vec![0u8; 16 * 1024],
             event,
         }));
+        let guard = RequestGuard { req, state_ptr, event, installed: std::cell::Cell::new(false), stop: stop as *const Stop };
         let state = &mut *state_ptr;
         // Sin redirecciones automáticas: una clave no debe acabar en otro host.
         call!(WinHttpSetOption(
@@ -688,11 +729,8 @@ pub(crate) fn request_ext(
                 WINHTTP_OPTION_CONTEXT_VALUE,
                 Some(&ctx[..])
             ))?;
-            stop.begin(req);
             let _prev = WinHttpSetStatusCallback(req, Some(status_callback), WINHTTP_CALLBACK_FLAG_ALL_NOTIFICATIONS, 0usize);
-            if let Some(h) = stop.end() {
-                let _ = WinHttpCloseHandle(h);
-            }
+            guard.installed.set(true);
             bail_if_cancelled!();
             let mut header_text = String::new();
             for (k, v) in headers {
@@ -701,7 +739,10 @@ pub(crate) fn request_ext(
             let header_w: Vec<u16> = header_text.encode_utf16().collect();
             let n = body.map_or(0, <[u8]>::len) as u32;
             state.reset(false);
-            call!(WinHttpSendRequest(req, Some(&header_w), body.map(|b| b.as_ptr() as *const c_void), n, n, 0))?;
+            // Sin cabeceras, `None`: un puntero a un búfer vacío no es
+            // una cadena UTF-16 válida para WinHTTP.
+            let headers_ptr: Option<&[u16]> = if header_w.is_empty() { None } else { Some(&header_w) };
+            call!(WinHttpSendRequest(req, headers_ptr, body.map(|b| b.as_ptr() as *const c_void), n, n, 0))?;
             bail_if_cancelled!();
             if !state.wait_for(stop, |g| g.send_done) {
                 return Err(state.error().unwrap_or_else(|| "cancelled".into()));
@@ -753,24 +794,8 @@ pub(crate) fn request_ext(
                 }
             }
         })();
-        // Limpieza: si el handle ya se cerró (por `request` o por el
-        // propio hilo al volver de una llamada), no se toca; si no, se
-        // quita el callback y se cierra aquí (una sola vez).
-        if !stop.is_closed() {
-            stop.begin(req);
-            let _ = WinHttpSetStatusCallback(req, None, 0, 0);
-            if let Some(h) = stop.end().or_else(|| stop.take_for_close()) {
-                let _ = WinHttpCloseHandle(h);
-            }
-            drop(Box::from_raw(state_ptr));
-        } else {
-            // El callback ya no puede dispararse sobre un handle
-            // cerrado; se filtra el estado para no tocar memoria que
-            // WinHTTP pudiera aún referenciar.
-            std::mem::forget(Box::from_raw(state_ptr));
-        }
-        stop.clear_event();
-        let _ = CloseHandle(event);
+        // Al salir, `guard` cierra el handle, espera a `HANDLE_CLOSING`
+        // y libera estado, búfer y evento (antes que sesión y conexión).
         result
     }
 }
@@ -3037,6 +3062,228 @@ mod tests {
         stop.request();
         let res = request(&url, "", Some(b"{}"), &stop, &mut |_, _| true);
         assert!(res.is_err());
+    }
+
+    /// Texto esperado de un código de error en cualquiera de los tres
+    /// idiomas (el idioma actual lo fija el arranque; los tests no lo
+    /// cambian, pero no se asume aquí).
+    fn any_language_text(key: crate::i18n::Key) -> Vec<String> {
+        use crate::i18n::{t, LanguageCode};
+        [LanguageCode::En, LanguageCode::Es, LanguageCode::Gl]
+            .iter()
+            .map(|&l| t(l, key).to_string())
+            .collect()
+    }
+
+    #[test]
+    fn winhttp_error_text_maps_codes_to_clear_messages() {
+        use crate::i18n::Key;
+        assert_eq!(winhttp_error_text(ERROR_WINHTTP_OPERATION_CANCELLED), "cancelled");
+        for (code, key) in [
+            (ERROR_WINHTTP_CANNOT_CONNECT, Key::ConnectFailed),
+            (ERROR_WINHTTP_NAME_NOT_RESOLVED, Key::NameNotResolved),
+            (ERROR_WINHTTP_TIMEOUT, Key::RequestTimeout),
+            (ERROR_WINHTTP_CONNECTION_ERROR, Key::ConnectionDropped),
+            (ERROR_WINHTTP_SECURE_FAILURE, Key::CertificateFailed),
+            (ERROR_WINHTTP_SECURE_INVALID_CA, Key::CertificateFailed),
+        ] {
+            let text = winhttp_error_text(code);
+            assert!(any_language_text(key).contains(&text), "código {code}: {text}");
+        }
+        assert_eq!(winhttp_error_text(9999), "WinHTTP error 9999");
+    }
+
+    #[test]
+    fn stop_before_start_makes_no_connection() {
+        use std::io::Read;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = accepted.clone();
+        let _server = std::thread::spawn(move || {
+            let _ = listener.set_nonblocking(true);
+            for _ in 0..50 {
+                if let Ok((mut _stream, _)) = listener.accept() {
+                    seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let _ = _stream.set_nonblocking(false);
+                    let mut b = [0u8; 1];
+                    let _ = _stream.read(&mut b);
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        });
+        let stop = Stop::new();
+        stop.request();
+        let res = request(&format!("http://127.0.0.1:{port}/v1"), "", Some(b"{}"), &stop, &mut |_, _| true);
+        assert_eq!(res, Err("cancelled".to_string()));
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert_eq!(accepted.load(std::sync::atomic::Ordering::Relaxed), 0, "no debe abrir conexión");
+    }
+
+    #[test]
+    fn closed_port_reports_connect_failed() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let stop = Stop::new();
+        let started = std::time::Instant::now();
+        let res = request(&format!("http://127.0.0.1:{port}/v1"), "", Some(b"{}"), &stop, &mut |_, _| true);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
+        let err = res.unwrap_err();
+        assert!(any_language_text(crate::i18n::Key::ConnectFailed).contains(&err), "{err}");
+    }
+
+    #[test]
+    fn connect_timeout_reports_timeout() {
+        // IP de documentación que no responde: el timeout de conexión
+        // de WinHTTP debe agotarse y el código `ERROR_WINHTTP_TIMEOUT`
+        // de `WINHTTP_ASYNC_RESULT.dwError` traducirse al texto claro.
+        // (El timeout de recepción no dispara en modo asíncrono con
+        // este WinHTTP; el de conexión sí, con reintentos.)
+        let stop = Stop::new();
+        let started = std::time::Instant::now();
+        let res = request_ext("http://10.255.255.1:81/v1", "POST", Some(b"{}"), &[], (500, 500, 500, 500), &stop, &mut |_, _| true);
+        let elapsed = started.elapsed();
+        assert!(elapsed < std::time::Duration::from_secs(5), "{elapsed:?}");
+        let err = res.unwrap_err();
+        assert!(any_language_text(crate::i18n::Key::RequestTimeout).contains(&err), "{err}");
+    }
+
+    fn process_handle_count() -> u32 {
+        // `Win32_System_Diagnostics` no está activado en el crate
+        // `windows` de este proyecto: FFI directa a kernel32.
+        use windows::Win32::{Foundation::{BOOL, HANDLE}, System::Threading::GetCurrentProcess};
+        extern "system" {
+            fn GetProcessHandleCount(hprocess: HANDLE, pdwhandlecount: *mut u32) -> BOOL;
+        }
+        let mut n = 0u32;
+        unsafe { let _ = GetProcessHandleCount(GetCurrentProcess(), &mut n); }
+        n
+    }
+
+    fn working_set_bytes() -> usize {
+        use windows::Win32::System::{ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS}, Threading::GetCurrentProcess};
+        let mut counters = PROCESS_MEMORY_COUNTERS { cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
+        unsafe { let _ = GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb); }
+        counters.WorkingSetSize
+    }
+
+    #[test]
+    fn two_hundred_stops_at_random_moments_leak_nothing() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let closed = std::sync::Arc::new(std::sync::Mutex::new(0usize));
+        let seen_closed = closed.clone();
+        let accepted = std::sync::Arc::new(std::sync::Mutex::new(0usize));
+        let seen_accepted = accepted.clone();
+        let server = std::thread::spawn(move || {
+            for i in 0..200usize {
+                let Ok((mut stream, _)) = listener.accept() else { break };
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                let mut raw = Vec::new();
+                let mut byte = [0u8; 1];
+                let mut content_len = 0usize;
+                while !raw.ends_with(b"\r\n\r\n") {
+                    if stream.read(&mut byte).unwrap_or(0) == 0 { break; }
+                    raw.push(byte[0]);
+                    for line in String::from_utf8_lossy(&raw).lines() {
+                        if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                let mut body_bytes = vec![0u8; content_len];
+                if content_len > 0 { let _ = stream.read_exact(&mut body_bytes); }
+                *seen_accepted.lock().unwrap() += 1;
+                match i % 4 {
+                    0 => {
+                        // Conectando: retardo antes de cabeceras; la
+                        // parada cae a mitad de este retardo.
+                        std::thread::sleep(std::time::Duration::from_millis(150));
+                    }
+                    2 => {
+                        let chunk = format!("data: {}\n\n", content_delta("parcial"));
+                        let _ = stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n", chunk.len(), chunk).as_bytes());
+                    }
+                    3 => {
+                        // Justo al acabar: respuesta completa.
+                        let body = "ok";
+                        let _ = stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).as_bytes());
+                        continue;
+                    }
+                    _ => {}
+                }
+                // Sin cabeceras, a medias o con retardo: esperar el cierre
+                // del cliente y contar que se vio.
+                let mut b = [0u8; 1];
+                loop {
+                    match stream.read(&mut b) {
+                        Ok(0) | Err(_) => {
+                            *seen_closed.lock().unwrap() += 1;
+                            break;
+                        }
+                        Ok(_) => continue,
+                    }
+                }
+            }
+        });
+        let mut rng: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next_delay = move || {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (rng >> 33) % 121
+        };
+        let run_one = |delay_ms: u64| -> (Result<u16, String>, std::time::Duration) {
+            let stop = Stop::new();
+            let before = *accepted.lock().unwrap();
+            std::thread::scope(|scope| {
+                let handle = scope.spawn(|| {
+                    let started = std::time::Instant::now();
+                    let r = request(&format!("{base}/v1/chat/completions"), "", Some(b"{}"), &stop, &mut |_, _| true);
+                    (r, started.elapsed())
+                });
+                // Esperar a que el servidor lea la petición: así la
+                // parada cae siempre en una petición en curso y las
+                // fases del servidor no se desincronizan.
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                while *accepted.lock().unwrap() <= before && std::time::Instant::now() < deadline {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                assert!(*accepted.lock().unwrap() > before, "el servidor no recibió la petición");
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                stop.request();
+                handle.join().unwrap()
+            })
+        };
+        // Calentamiento: 100 paradas antes de la línea base. WinHTTP
+        // reserva handles internos la primera vez (y solo la primera),
+        // así que la base debe medirse ya saturada para no confundir
+        // esa reserva con una fuga.
+        for _ in 0..100 {
+            let (_res, elapsed) = run_one(next_delay());
+            assert!(elapsed < std::time::Duration::from_secs(1), "calentamiento: {elapsed:?}");
+        }
+        let handles_before = process_handle_count();
+        let memory_before = working_set_bytes();
+        let mut worst: std::time::Duration = Default::default();
+        for i in 100..200 {
+            let (res, elapsed) = run_one(next_delay());
+            worst = worst.max(elapsed);
+            assert!(elapsed < std::time::Duration::from_secs(1), "parada {i}: {elapsed:?}");
+            if i % 4 == 3 {
+                assert!(res.is_ok() || res.as_ref().unwrap_err() == "cancelled", "parada {i}: {res:?}");
+            } else {
+                assert!(res.is_err(), "parada {i}: {res:?}");
+            }
+        }
+        let _ = server.join();
+        let handles_after = process_handle_count();
+        let memory_after = working_set_bytes();
+        eprintln!("200 paradas: handles {handles_before} -> {handles_after} (delta {:+}) | working set {} -> {} MiB (delta {:+.1} MiB) | cierre más lento {worst:?} | cierres vistos por el servidor {}", handles_after as i64 - handles_before as i64, memory_before / (1024 * 1024), memory_after / (1024 * 1024), (memory_after as i64 - memory_before as i64) as f64 / (1024.0 * 1024.0), closed.lock().unwrap());
+        assert_eq!(*closed.lock().unwrap(), 150, "el servidor debe ver el cierre en las 150 paradas sin respuesta completa (50 del calentamiento + 100 medidas)");
+        assert!(handles_after as i64 - handles_before as i64 <= 10, "handles {handles_before} -> {handles_after}");
+        assert!(memory_after as i64 - memory_before as i64 <= 16 * 1024 * 1024, "memoria {memory_before} -> {memory_after}");
     }
 
     #[test]

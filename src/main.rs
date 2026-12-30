@@ -176,9 +176,11 @@ unsafe fn register_hotkey(hwnd: HWND) {
 }
 
 unsafe fn capture(hwnd: HWND) {
-    // Menú abierto: se aplaza; el selector nunca debe abrirse encima
-    // del menú ni capturarlo.
+    // Menú abierto: se cierra con `EndMenu` y la captura queda
+    // pendiente hasta que `TrackPopupMenu` termine; el selector nunca
+    // debe abrirse encima del menú ni capturarlo.
     if menu::is_open() {
+        let _ = menu::end_for_capture();
         return;
     }
     // Límite antes de abrir el selector: no se pierde una captura
@@ -229,6 +231,12 @@ unsafe fn menu(hwnd: HWND) {
     let open_convs = chat::open_consultations();
     let cfg = Config::load();
     let id = menu::show(hwnd, &convs, &open_convs, autostart_enabled(), &cfg.hotkey);
+    if menu::take_pending_capture() {
+        // Atajo durante el menú: el menú ya terminó, se captura con el
+        // mismo retardo que «Seleccionar zona» para no salir en la foto.
+        SetTimer(hwnd, TIMER_CAPTURE, 200, None);
+        return;
+    }
     match id {
         // Da tiempo a que el menú termine de desvanecerse y no salga en la captura.
         menu::ID_CAPTURE => {

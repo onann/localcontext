@@ -121,11 +121,44 @@ thread_local! {
     /// Menú abierto: `TrackPopupMenu` es síncrono, así que mientras
     /// esté a true, `capture()` se aplaza (no se pierde lo anotado).
     static MENU_OPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Menú raíz en curso (`TrackPopupMenu`), para cerrarlo con `EndMenu`.
+    static CURRENT_MENU: std::cell::Cell<HMENU> = const { std::cell::Cell::new(HMENU(std::ptr::null_mut())) };
+    /// Captura pedida mientras el menú estaba abierto: se dispara tras
+    /// que `TrackPopupMenu` haya terminado, no durante.
+    static PENDING_CAPTURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// ¿Está el menú de la bandeja abierto ahora mismo?
 pub fn is_open() -> bool {
     MENU_OPEN.with(|c| c.get())
+}
+
+/// Cierra el menú abierto para capturar: marca la captura como
+/// pendiente y llama a `EndMenu`, de modo que `TrackPopupMenu`
+/// termine y la captura se dispare después, no encima del menú.
+/// Devuelve si había menú abierto.
+pub fn end_for_capture() -> bool {
+    if !is_open() {
+        return false;
+    }
+    PENDING_CAPTURE.with(|c| c.set(true));
+    let m = CURRENT_MENU.with(|c| c.get());
+    if !m.0.is_null() {
+        // `EndMenu` sin argumentos cierra el menú superior en curso.
+        unsafe {
+            let _ = EndMenu();
+        }
+    }
+    true
+}
+
+/// Toma la captura pendiente dejada por `end_for_capture` (solo una vez).
+pub fn take_pending_capture() -> bool {
+    PENDING_CAPTURE.with(|c| {
+        let pending = c.get();
+        c.set(false);
+        pending
+    })
 }
 
 fn rows() -> Vec<Row> {
@@ -392,9 +425,11 @@ pub fn show(owner: HWND, convs: &[Conversation], open_convs: &[Conversation], au
         let mut p = POINT::default();
         let _ = GetCursorPos(&mut p);
         let _ = SetForegroundWindow(owner);
+        CURRENT_MENU.with(|c| c.set(m));
         MENU_OPEN.with(|c| c.set(true));
         let id = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, 0, owner, None).0 as usize;
         MENU_OPEN.with(|c| c.set(false));
+        CURRENT_MENU.with(|c| c.set(HMENU::default()));
         let _ = DestroyMenu(m);
         let _ = DestroyMenu(sub);
         let _ = DestroyMenu(open);
@@ -880,6 +915,24 @@ mod tests {
         assert_eq!(menu_char(WPARAM('z' as usize), LPARAM(main.0 as isize)), LRESULT(0));
         assert_eq!(menu_char(WPARAM('h' as usize), LPARAM(0)), LRESULT(0));
         clear();
+    }
+
+    #[test]
+    fn atajo_con_menu_abierto_cierra_y_marca_captura_pendiente() {
+        MENU_OPEN.set(true);
+        CURRENT_MENU.set(HMENU(0x4444 as *mut _));
+        assert!(end_for_capture(), "con el menú abierto se cierra para capturar");
+        assert!(take_pending_capture(), "la captura queda pendiente tras TrackPopupMenu");
+        assert!(!take_pending_capture(), "la captura pendiente solo se toma una vez");
+        MENU_OPEN.set(false);
+        CURRENT_MENU.set(HMENU::default());
+    }
+
+    #[test]
+    fn sin_menu_abierto_no_se_marca_captura_pendiente() {
+        MENU_OPEN.set(false);
+        assert!(!end_for_capture(), "sin menú no hay nada que cerrar");
+        assert!(!take_pending_capture(), "sin menú no queda captura pendiente");
     }
 
     #[test]

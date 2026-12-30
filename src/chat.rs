@@ -785,7 +785,7 @@ fn layout() {
             // «Parar» en la misma fila, a la izquierda de «Copiar todo»
             // y solo mientras la lectura de la IA está en curso.
             let dpi = dpi_of(hwnd);
-            let stop_w = text_view::button_width(crate::i18n::t_current(crate::i18n::Key::Stop), dpi);
+            let stop_w = text_view::stop_button_width(crate::i18n::t_current(crate::i18n::Key::Stop), dpi);
             let right = cp.left - scale(8, dpi);
             let left = right - stop_w.max(1);
             let fits = busy && left > act.map(|r| r.right + scale(8, dpi)).unwrap_or(b.right + scale(8, dpi));
@@ -1931,11 +1931,14 @@ unsafe fn draw_button(d: &DRAWITEMSTRUCT) {
     FillRect(d.hDC, &d.rcItem, back);
     let _ = DeleteObject(back);
     let pressed = d.itemState.0 & ODS_SELECTED.0 != 0;
-    let color = match (primary, pressed) {
-        (true, false) => ACCENT,
-        (true, true) => COLORREF(0xd0603a),
-        (false, false) => PANEL,
-        (false, true) => COLORREF(0x453c3a),
+    let is_stop = d.CtlID as usize == ID_TEXT_STOP || (d.CtlID as usize == ID_SEND && with(|c| c.cancel.is_some()).unwrap_or(false));
+    let color = match (is_stop, primary, pressed) {
+        (true, _, false) => theme::STOP_RED,
+        (true, _, true) => theme::STOP_RED_PRESSED,
+        (_, true, false) => ACCENT,
+        (_, true, true) => theme::ACCENT_PRESSED,
+        (_, false, false) => PANEL,
+        (_, false, true) => COLORREF(0x453c3a),
     };
     round_rect(d.hDC, &d.rcItem, color, scale(10, dpi));
     let font = with(|c| c.small).unwrap_or_default();
@@ -1961,27 +1964,22 @@ unsafe fn draw_button(d: &DRAWITEMSTRUCT) {
             tr.left = r.left + scale(30, dpi);
             let _ = DrawTextW(d.hDC, &mut t, &mut tr, DT_SINGLELINE | DT_VCENTER);
         }
+        _ if is_stop => {
+            // «Parar» distinguible de «Enviar» sin depender solo del
+            // texto: texto, hueco y cuadrado centrados juntos en el
+            // botón (medido con la fuente ya seleccionada).
+            let mut sz = SIZE { cx: 0, cy: 0 };
+            let _ = GetTextExtentPoint32W(d.hDC, &t, &mut sz);
+            let (mut text_r, sq_rect) = text_view::stop_group_rect(r, sz.cx, dpi);
+            let _ = DrawTextW(d.hDC, &mut t, &mut text_r, DT_SINGLELINE | DT_VCENTER);
+            let brush = CreateSolidBrush(COLORREF(0xffffff));
+            let _ = FillRect(d.hDC, &sq_rect, brush);
+            let _ = DeleteObject(brush);
+        }
         _ => {
             let mut tr = r;
-            if matches!(d.CtlID as usize, ID_SEND | ID_TEXT_STOP) && (d.CtlID as usize == ID_TEXT_STOP || with(|c| c.cancel.is_some()).unwrap_or(false)) {
-                // «Parar» distinguible de «Enviar» sin depender solo
-                // del texto: cuadrado lleno junto a la palabra.
-                tr.right -= scale(22, dpi);
-            }
             let _ = DrawTextW(d.hDC, &mut t, &mut tr, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
         }
-    }
-    if d.CtlID as usize == ID_TEXT_STOP || (d.CtlID as usize == ID_SEND && with(|c| c.cancel.is_some()).unwrap_or(false)) {
-        let sq = scale(10, dpi);
-        let sq_rect = RECT {
-            left: r.right - scale(16, dpi) - sq,
-            top: (r.top + r.bottom - sq) / 2,
-            right: r.right - scale(16, dpi),
-            bottom: (r.top + r.bottom + sq) / 2,
-        };
-        let brush = CreateSolidBrush(COLORREF(0xffffff));
-        let _ = FillRect(d.hDC, &sq_rect, brush);
-        let _ = DeleteObject(brush);
     }
     SelectObject(d.hDC, old);
     if d.itemState.0 & ODS_FOCUS.0 != 0 {

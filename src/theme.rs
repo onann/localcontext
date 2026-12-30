@@ -31,6 +31,11 @@ pub const SOFT_RED: COLORREF = COLORREF(0x8a8ad9);
 pub const ACCENT_HOVER: COLORREF = COLORREF(0xff916a);
 /// Acento pulsado: azul oscuro #3a60d0.
 pub const ACCENT_PRESSED: COLORREF = COLORREF(0xd0603a);
+/// Rojo apagado #b04a3f de «Parar»: propio, distinto del azul de
+/// «Enviar» y con contraste 5,4:1 con el texto blanco.
+pub const STOP_RED: COLORREF = COLORREF(0x3f4ab0);
+/// Rojo apagado pulsado #8f3a31 de «Parar».
+pub const STOP_RED_PRESSED: COLORREF = COLORREF(0x313a8f);
 /// Fondo de la tarjeta de visión según estado.
 pub const VISION_YES_BG: COLORREF = COLORREF(0x26331f);
 pub const VISION_NO_BG: COLORREF = COLORREF(0x1a2933);
@@ -110,6 +115,26 @@ mod tests {
     /// (0x00BBGGRR: el macro GetRValue no está expuesto en windows 0.58).
     fn rgb(c: COLORREF) -> (u8, u8, u8) {
         (c.0 as u8, (c.0 >> 8) as u8, (c.0 >> 16) as u8)
+    }
+
+    fn luminance(c: COLORREF) -> f64 {
+        let lin = |v: u8| {
+            let c = f64::from(v) / 255.0;
+            if c <= 0.03928 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+        };
+        let (r, g, b) = rgb(c);
+        0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
+    }
+
+    #[test]
+    fn stop_red_es_apagado_distinto_del_acento_y_con_contraste_suficiente() {
+        assert_eq!(rgb(STOP_RED), (0xb0, 0x4a, 0x3f), "rojo apagado #b04a3f");
+        assert_ne!(STOP_RED, ACCENT, "«Parar» no usa el azul de «Enviar»");
+        for c in [STOP_RED, STOP_RED_PRESSED] {
+            // Contraste con el texto blanco (luminancia 1).
+            let contrast = 1.05 / (luminance(c) + 0.05);
+            assert!(contrast >= 4.5, "contraste {contrast:.2} con blanco");
+        }
     }
 
     #[test]

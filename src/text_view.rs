@@ -284,12 +284,13 @@ fn same_text(a: &str, b: &str) -> bool {
 
 // ---------- Disposición ----------
 
-/// Ancho medido con la fuente pequeña de los botones owner-drawn.
-pub fn button_width(text: &str, dpi: u32) -> i32 {
+/// Ancho del texto solo, con la fuente pequeña de los botones
+/// owner-drawn. `None` si no se pudo medir (sin DC).
+fn text_width_measured(text: &str, dpi: u32) -> Option<i32> {
     unsafe {
         let dc = GetDC(None);
         if dc.0.is_null() {
-            return scale(80, dpi);
+            return None;
         }
         let font = make_font(12, dpi, false);
         let mut t = wide(text);
@@ -300,8 +301,40 @@ pub fn button_width(text: &str, dpi: u32) -> i32 {
         let _ = SelectObject(dc, old);
         let _ = DeleteObject(font);
         let _ = ReleaseDC(None, dc);
-        sz.cx + scale(16, dpi)
+        Some(sz.cx)
     }
+}
+
+/// Ancho medido con la fuente pequeña de los botones owner-drawn.
+pub fn button_width(text: &str, dpi: u32) -> i32 {
+    text_width_measured(text, dpi).map_or_else(|| scale(80, dpi), |w| w + scale(16, dpi))
+}
+
+/// Ancho del grupo «texto + hueco + icono» de «Parar»: hueco `s(8)`
+/// y cuadrado de `s(10)`. El botón entero mide el grupo más `s(8)`
+/// de relleno a cada lado.
+pub fn stop_content_width(text_w: i32, dpi: u32) -> i32 {
+    text_w + scale(8, dpi) + scale(10, dpi)
+}
+
+pub fn stop_button_width(text: &str, dpi: u32) -> i32 {
+    text_width_measured(text, dpi).map_or_else(|| scale(80, dpi), |w| stop_content_width(w, dpi) + 2 * scale(8, dpi))
+}
+
+/// Rectángulos del grupo de «Parar» centrado juntos en `r`: el texto
+/// y, tras el hueco, el cuadrado. Sin solape: el texto acaba `s(8)`
+/// antes de que empiece el icono.
+pub fn stop_group_rect(r: RECT, text_w: i32, dpi: u32) -> (RECT, RECT) {
+    let content = stop_content_width(text_w, dpi);
+    let left = r.left + ((r.right - r.left - content) / 2).max(0);
+    let sq = scale(10, dpi);
+    let icon = RECT {
+        left: left + text_w + scale(8, dpi),
+        top: (r.top + r.bottom - sq) / 2,
+        right: left + text_w + scale(8, dpi) + sq,
+        bottom: (r.top + r.bottom + sq) / 2,
+    };
+    (RECT { left, top: r.top, right: left + text_w, bottom: r.bottom }, icon)
 }
 
 /// Vista de texto: «Volver» a la izquierda, «Activar» junto a ella
@@ -534,6 +567,30 @@ mod tests {
         assert!(txt.contains("Lectura de la IA"));
         assert!(txt.contains("IA"));
         assert_eq!(s.copy_all_text().as_deref(), Some("IA"));
+    }
+
+    #[test]
+    fn parar_texto_e_icono_centrados_juntos_sin_solape() {
+        for lang in [i18n::LanguageCode::En, i18n::LanguageCode::Es, i18n::LanguageCode::Gl] {
+            let text = i18n::t(lang, i18n::Key::Stop);
+            for dpi in [96u32, 144, 192] {
+                let text_w = text_width_measured(text, dpi).unwrap_or_else(|| panic!("{lang:?} dpi {dpi}: no se midió «{text}»"));
+                let w = stop_button_width(text, dpi);
+                assert_eq!(w, stop_content_width(text_w, dpi) + 2 * scale(8, dpi), "{lang:?} dpi {dpi}");
+                assert!(w > button_width(text, dpi), "{lang:?} dpi {dpi}: el ancho debe incluir el icono");
+                let r = RECT { left: 0, top: 0, right: w, bottom: scale(28, dpi) };
+                let (text_r, icon) = stop_group_rect(r, text_w, dpi);
+                assert_eq!(icon.left, text_r.right + scale(8, dpi), "{lang:?} dpi {dpi}: hueco texto-icono");
+                assert_eq!(icon.right - icon.left, scale(10, dpi));
+                assert!(text_r.right <= icon.left, "{lang:?} dpi {dpi}: solape texto/icono");
+                assert!(text_r.left >= r.left && icon.right <= r.right);
+                // Centrados juntos: huecos izquierdo y derecho casi iguales.
+                let (margin_l, margin_r) = (text_r.left - r.left, r.right - icon.right);
+                assert!((margin_l - margin_r).abs() <= 1, "{lang:?} dpi {dpi}: grupo no centrado ({margin_l} vs {margin_r})");
+                // Icono centrado verticalmente.
+                assert!(((icon.top + icon.bottom) - (r.top + r.bottom)).abs() <= 1);
+            }
+        }
     }
 
     #[test]

@@ -824,6 +824,16 @@ fn open(owner: HWND, conv: Conversation, shot: Arc<Shot>, near: Option<RECT>) ->
     }
     refresh_capture_buttons(hwnd);
     make_thumb(hwnd);
+    // Con la miniatura hecha, el original a tamaño completo se guarda
+    // en `-full.png` en un hilo propio: al terminar, el propio hilo
+    // suelta el BGRA, así que la ventana no lo retiene hasta enviar.
+    // Guardar/Copiar caen al fichero, y si la escritura falla se
+    // conserva la imagen viva para reintentar. Si cabe en `MAX_SEND`
+    // no hace nada. El envío lo vuelve a pedir: si ya está guardado
+    // (o en curso) no reescribe nada.
+    if let Some(shot) = with(hwnd, |c| c.shot.clone()).flatten() {
+        let _ = shot.preserve_full_async(&crate::history::full_path(&conv_id));
+    }
     set_text(input, "");
     if let Some(draft) = DRAFTS.with(|d| crate::chat_windows::drafts_take(&mut d.borrow_mut(), &conv_id)) {
         if !draft.is_empty() {
@@ -3854,6 +3864,134 @@ mod tests {
         let _ = std::fs::remove_dir_all(&data_dir);
     }
 
+    /// Muestra de memoria/handles del proceso, en MiB para memoria.
+    #[derive(Debug, Clone, Copy)]
+    struct MemSample {
+        private_mib: usize,
+        working_mib: usize,
+        gdi: u32,
+        user: u32,
+    }
+
+    fn mem_sample(label: &str) -> MemSample {
+        use windows::Win32::System::{
+            ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX},
+            Threading::{GetCurrentProcess, GetGuiResources, GR_GDIOBJECTS, GR_USEROBJECTS},
+        };
+        let mut counters = PROCESS_MEMORY_COUNTERS_EX::default();
+        unsafe {
+            let _ = GetProcessMemoryInfo(
+                GetCurrentProcess(),
+                &mut counters as *mut _ as *mut PROCESS_MEMORY_COUNTERS,
+                std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
+            );
+        }
+        let s = MemSample {
+            private_mib: counters.PrivateUsage / (1024 * 1024),
+            working_mib: counters.WorkingSetSize / (1024 * 1024),
+            gdi: unsafe { GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS) },
+            user: unsafe { GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS) },
+        };
+        println!("memoria [{label}]: privada={} MiB, working set={} MiB, GDI={}, USER={}", s.private_mib, s.working_mib, s.gdi, s.user);
+        s
+    }
+
+    /// Abre una ventana de 1920x1080 fuera de la pantalla, sin foco.
+    fn open_memory_window() -> HWND {
+        let hwnd = open(HWND::default(), Conversation::new(), Arc::new(Shot::new(synthetic_image(1920, 1080))), None).expect("ventana de memoria");
+        unsafe {
+            let _ = SetWindowPos(hwnd, None, -4000, -2000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        drain_queue();
+        hwnd
+    }
+
+    /// Bomba de mensajes hasta `pred` o el plazo (para `WM_TIMER`).
+    fn pump_until<F: Fn() -> bool>(deadline: std::time::Duration, pred: F) {
+        use windows::Win32::System::Threading::Sleep;
+        let start = std::time::Instant::now();
+        while start.elapsed() < deadline && !pred() {
+            unsafe { Sleep(10) };
+            drain_queue();
+        }
+    }
+
+    #[test]
+    #[ignore = "medición de memoria/handles: solo a mano con --ignored -- --nocapture"]
+    fn memoria_con_1_4_y_8_ventanas_y_50_aperturas() {
+        let (data_dir, _lock) = test_data_dir("memory");
+        destroy_current();
+        drain_queue();
+        trim_working_set();
+        let rest = mem_sample("reposo, sin ventanas");
+        let mut hwnds = Vec::new();
+        hwnds.push(open_memory_window());
+        let one = mem_sample("1 ventana 1920x1080");
+        for _ in 0..3 {
+            hwnds.push(open_memory_window());
+        }
+        let four = mem_sample("4 ventanas 1920x1080");
+        for _ in 0..4 {
+            hwnds.push(open_memory_window());
+        }
+        assert_eq!(hwnds.len(), 8, "ocho ventanas abiertas");
+        let eight = mem_sample("8 ventanas 1920x1080");
+        println!(
+            "memoria: coste por ventana (reposo->1) {} MiB; (4->8) {:.1} MiB/ventana",
+            one.private_mib.saturating_sub(rest.private_mib),
+            (eight.private_mib as f64 - four.private_mib as f64) / 4.0
+        );
+        // Cerrar todas sin borrador: queda una sola reutilizable.
+        for h in hwnds.clone() {
+            close_window(h);
+        }
+        let _after_close = mem_sample("tras cerrar todas");
+        assert_eq!(all_hwnds().len(), 1, "una cerrada reutilizable");
+        // Caducidad de 60 s acortada solo en el test: TIMER_HIDE a 50 ms.
+        let last = all_hwnds()[0];
+        unsafe {
+            let _ = SetTimer(last, TIMER_HIDE, 50, None);
+        }
+        pump_until(std::time::Duration::from_secs(2), || all_hwnds().is_empty());
+        let after_expiry = mem_sample("tras vencer el plazo de 60 s (acortado)");
+        assert!(all_hwnds().is_empty(), "sin ventanas tras la caducidad");
+        // 50 aperturas y cierres seguidos: sin crecimiento sostenido.
+        // El heap compromete páginas en las primeras aperturas y las
+        // reutiliza después: se compara tras un calentamiento de 10,
+        // no contra el reposo sin ventanas.
+        let _antes_loop = mem_sample("antes de 50 aperturas/cierres");
+        for _ in 0..10 {
+            let h = open_memory_window();
+            close_window(h);
+        }
+        let warm = mem_sample("tras 10 aperturas/cierres (calentamiento)");
+        for _ in 0..40 {
+            let h = open_memory_window();
+            close_window(h);
+        }
+        let after_loop = mem_sample("tras 50 aperturas/cierres");
+        assert!(
+            after_loop.private_mib <= warm.private_mib + 16,
+            "privada crece sin parar: {} -> {} MiB",
+            warm.private_mib, after_loop.private_mib
+        );
+        assert!(after_loop.gdi <= warm.gdi + 4, "GDI: {} -> {}", warm.gdi, after_loop.gdi);
+        assert!(after_loop.user <= warm.user + 4, "USER: {} -> {}", warm.user, after_loop.user);
+        // `PrivateUsage` en debug retiene las arenas del heap tras
+        // codificar los PNG: no vuelve al reposo aunque no haya datos
+        // vivos. Lo que se exige es que no crezca respecto al pico
+        // con 8 ventanas (y que GDI/USER queden cerca del reposo).
+        assert!(
+            after_expiry.private_mib <= eight.private_mib + 16,
+            "tras la caducidad crece respecto al pico: {} -> {} MiB",
+            eight.private_mib, after_expiry.private_mib
+        );
+        assert!(after_expiry.gdi <= rest.gdi + 32, "GDI tras caducidad: {} -> {}", rest.gdi, after_expiry.gdi);
+        assert!(after_expiry.user <= rest.user + 32, "USER tras caducidad: {} -> {}", rest.user, after_expiry.user);
+        destroy_current();
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
     /// Orden Z real de `hwnds` de arriba a abajo, recorriendo con
     /// `GetWindow(..., GW_HWNDNEXT)` desde cada ventana hacia abajo:
     /// no deduce nada del orden de uso.
@@ -3974,6 +4112,21 @@ mod tests {
         assert!(can_open_new());
         let reused = open(HWND::default(), Conversation::new(), Arc::new(Shot::new(synthetic_image(480, 240))), None).expect("reutiliza");
         assert_eq!(reused, first, "reutiliza la única cerrada");
+        destroy_current();
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn abrir_con_captura_grande_guarda_el_original_y_suelta_el_bgra() {
+        let (data_dir, _lock) = test_data_dir("preserve-on-open");
+        let hwnd = open(HWND::default(), Conversation::new(), Arc::new(Shot::new(synthetic_image(1920, 1080))), None).expect("chat abierto");
+        unsafe {
+            let _ = SetWindowPos(hwnd, None, -4000, -2000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        let (shot, id) = test_with(|c| (c.shot.clone().expect("captura"), c.conv.id.clone())).expect("ventana");
+        shot.wait_preserve();
+        assert!(shot.with_img(|_| ()).is_none(), "al abrir se guarda el original y se suelta el BGRA");
+        assert!(crate::history::full_path(&id).is_file(), "el original queda en -full.png");
         destroy_current();
         let _ = std::fs::remove_dir_all(&data_dir);
     }

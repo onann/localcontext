@@ -100,7 +100,8 @@ pub fn open(owner: HWND) {
         // Con HDR activo el BitBlt llega tonemapeado a SDR (lavado):
         // solo si una pantalla tiene el color avanzado encendido se
         // intenta la captura DXGI en scRGB, que sobrescribe esas
-        // zonas; si falla o agota su presupuesto queda el BitBlt.
+        // zonas; si una pantalla falla o agota su presupuesto queda
+        // el BitBlt solo en esa pantalla.
         let _ = crate::hdr::capture_hdr(bright.bytes(), w, h, x, y);
         // El oscurecimiento y el texto se pintan sobre el búfer trasero,
         // solo en el rectángulo que cambia.

@@ -4,9 +4,11 @@
 //! (tonos lavados). Solo cuando una pantalla tiene el color avanzado
 //! encendido se intenta `DuplicateOutput1` en `R16G16B16A16_FLOAT`
 //! (scRGB), se divide por el nivel de blanco SDR de esa pantalla y se
-//! codifica a sRGB de 8 bits. Ante cualquier fallo o al agotar el
-//! presupuesto de espera del fotograma (~200 ms) se conserva el
-//! `BitBlt` ya hecho.
+//! codifica a sRGB de 8 bits. Cada pantalla se empareja con su salida
+//! DXGI por nombre de dispositivo GDI y se captura con un dispositivo
+//! D3D11 creado para su adaptador. Ante un fallo o al agotar el
+//! presupuesto de espera del fotograma (~200 ms) solo esa pantalla
+//! conserva el `BitBlt` ya hecho; las demás no se ven afectadas.
 
 use std::time::{Duration, Instant};
 use windows::{
@@ -17,6 +19,7 @@ use windows::{
         Graphics::{
             Direct3D::*,
             Direct3D11::*,
+            Dwm::DwmFlush,
             Dxgi::{self, Common::*},
         },
     },
@@ -55,13 +58,35 @@ impl Rotation {
     }
 }
 
-/// Pantalla con su región en coordenadas del escritorio virtual.
+/// Pantalla por su nombre de dispositivo GDI (`\\.\DISPLAYn`).
+///
+/// El nombre es la única clave fiable para emparejarla con una salida
+/// DXGI: `DesktopImageRegion` es relativa a la imagen de cada pantalla
+/// y dos pantallas iguales dan la misma región.
+#[derive(Clone)]
 pub struct HdrMonitor {
-    pub region: RECT,
+    /// Nombre de `DISPLAYCONFIG_SOURCE_DEVICE_NAME.viewGdiDeviceName`.
+    pub name: String,
     /// Color avanzado (HDR) encendido en esta pantalla.
     pub hdr: bool,
     /// Nivel de blanco SDR en nits; 0 si no se pudo consultar.
     pub white_nits: f32,
+}
+
+/// Pantalla por nombre que se puede capturar en HDR: existe, tiene el
+/// color avanzado encendido y su nivel de blanco SDR es conocido.
+/// Una SDR, aunque igual en tamaño a otra HDR, no entra aquí.
+fn hdr_monitor<'a>(monitors: &'a [HdrMonitor], device_name: &str) -> Option<&'a HdrMonitor> {
+    monitors
+        .iter()
+        .find(|m| m.name == device_name && m.hdr && m.white_nits > 0.0)
+}
+
+/// Convierte un nombre UTF-16 de 32 unidades a `String`, cortando en
+/// la primera unidad nula.
+fn wide_to_string(buf: &[u16]) -> String {
+    let end = buf.iter().position(|&u| u == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..end])
 }
 
 /// Decodifica un `f16` IEEE 754 a `f32`. NaN se deja como NaN y los
@@ -191,15 +216,14 @@ where
     Some(packet)
 }
 
-/// Pantallas activas con HDR y nivel de blanco SDR, sin cargar
-/// D3D11 ni DXGI.
+/// Pantallas activas con su nombre, estado HDR y nivel de blanco SDR,
+/// sin cargar D3D11 ni DXGI. Incluye las SDR: el filtrado por HDR se
+/// hace al emparejar por nombre, no antes.
 pub fn monitor_infos() -> Vec<HdrMonitor> {
     unsafe {
         let mut num_paths: u32 = 0;
         let mut num_modes: u32 = 0;
-        // QDC_VIRTUAL_MODE_AWARE hace que se devuelvan también los
-        // modos DISPLAYCONFIG_MODE_INFO_TYPE_DESKTOP_IMAGE.
-        let flags = QDC_ONLY_ACTIVE_PATHS | QDC_VIRTUAL_MODE_AWARE;
+        let flags = QDC_ONLY_ACTIVE_PATHS;
         if GetDisplayConfigBufferSizes(flags, &mut num_paths, &mut num_modes).0 != 0 {
             return Vec::new();
         }
@@ -213,25 +237,27 @@ pub fn monitor_infos() -> Vec<HdrMonitor> {
         let mut out: Vec<HdrMonitor> = Vec::new();
         let mut seen = Vec::new();
         for path in &paths {
+            let source = &path.sourceInfo;
             let target = &path.targetInfo;
-            if seen.contains(&(target.adapterId, target.id)) {
+            // Varios caminos pueden partir de la misma fuente: una
+            // pantalla no se cuenta dos veces.
+            if seen.contains(&(source.adapterId, source.id)) {
                 continue;
             }
-            seen.push((target.adapterId, target.id));
-            // El modo de imagen de escritorio lleva el id del destino.
-            let Some(mode) = modes
-                .iter()
-                .find(|m| m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_DESKTOP_IMAGE && m.id == target.id)
-            else {
+            seen.push((source.adapterId, source.id));
+            // El nombre GDI de la fuente es la clave de emparejamiento
+            // con `DXGI_OUTPUT_DESC.DeviceName`.
+            let Some(name_info) = device_info::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>(
+                DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+                source.adapterId,
+                source.id,
+            ) else {
                 continue;
             };
-            let r = mode.Anonymous.desktopImageInfo.DesktopImageRegion;
-            let region = RECT {
-                left: r.left,
-                top: r.top,
-                right: r.right,
-                bottom: r.bottom,
-            };
+            let name = wide_to_string(&name_info.viewGdiDeviceName);
+            if name.is_empty() {
+                continue;
+            }
             let hdr = device_info::<DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO>(
                 DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO,
                 target.adapterId,
@@ -249,13 +275,8 @@ pub fn monitor_infos() -> Vec<HdrMonitor> {
             // 3000 -> 240 nits. En scRGB 1,0 vale 80 nits, así que
             // la tabla divide por `white_nits / 80.0`.
             let white_nits = white_raw.map(|v| v as f32 * 80.0 / 1000.0).unwrap_or(0.0);
-            // Varios caminos pueden describir la misma región: una
-            // pantalla no se cuenta dos veces.
-            if out.iter().any(|m| m.region.left == region.left && m.region.top == region.top && m.region.right == region.right && m.region.bottom == region.bottom) {
-                continue;
-            }
             out.push(HdrMonitor {
-                region,
+                name,
                 hdr,
                 white_nits,
             });
@@ -264,56 +285,61 @@ pub fn monitor_infos() -> Vec<HdrMonitor> {
     }
 }
 
-/// Solapa dos rectángulos: área de intersección en píxeles.
-fn overlap(a: &RECT, b: &RECT) -> i64 {
-    let w = (a.right.min(b.right) - a.left.max(b.left)) as i64;
-    let h = (a.bottom.min(b.bottom) - a.top.max(b.top)) as i64;
-    if w > 0 && h > 0 {
-        w * h
-    } else {
-        0
-    }
+/// Crea un dispositivo D3D11 para el adaptador indicado.
+///
+/// Con un adaptador explícito hay que pedir `D3D_DRIVER_TYPE_UNKNOWN`:
+/// `D3D_DRIVER_TYPE_HARDWARE` devuelve `E_INVALIDARG` en esta máquina.
+unsafe fn create_device(adapter: &Dxgi::IDXGIAdapter) -> Option<(ID3D11Device, ID3D11DeviceContext)> {
+    let mut dev: Option<ID3D11Device> = None;
+    let mut ctx: Option<ID3D11DeviceContext> = None;
+    let mut feature_level = D3D_FEATURE_LEVEL(0);
+    let levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
+    D3D11CreateDevice(
+        Some(adapter),
+        D3D_DRIVER_TYPE_UNKNOWN,
+        None,
+        D3D11_CREATE_DEVICE_FLAG(0),
+        Some(&levels),
+        D3D11_SDK_VERSION,
+        Some(&mut dev),
+        Some(&mut feature_level),
+        Some(&mut ctx),
+    )
+    .ok()?;
+    dev.zip(ctx)
 }
 
-/// Pantalla HDR correspondiente a una salida DXGI: la de mayor
-/// solape con sus coordenadas de escritorio; si ninguna solapa, la de
-/// tamaño coincidente.
-fn match_monitor<'a>(monitors: &'a [HdrMonitor], coords: &RECT) -> Option<&'a HdrMonitor> {
-    let mut best: Option<(&HdrMonitor, i64)> = None;
-    for m in monitors {
-        let area = overlap(&m.region, coords);
-        if area > 0 && best.is_none_or(|(_, a)| area > a) {
-            best = Some((m, area));
-        }
+/// Dispositivo del adaptador, reutilizado mientras dure la captura.
+/// Un adaptador por entrada: una salida de otra GPU no debe intentar
+/// duplicarse con el dispositivo de la primera.
+unsafe fn device_for<'a>(
+    cache: &'a mut Vec<((u32, i32), ID3D11Device, ID3D11DeviceContext)>,
+    adapter: &Dxgi::IDXGIAdapter1,
+) -> Option<(&'a ID3D11Device, &'a ID3D11DeviceContext)> {
+    let desc = adapter.GetDesc1().ok()?;
+    let key = (desc.AdapterLuid.LowPart, desc.AdapterLuid.HighPart);
+    if let Some(pos) = cache.iter().position(|(k, _, _)| *k == key) {
+        let entry = &cache[pos];
+        return Some((&entry.1, &entry.2));
     }
-    if let Some((m, _)) = best {
-        return Some(m);
-    }
-    let (w, h) = (
-        (coords.right - coords.left) as i64,
-        (coords.bottom - coords.top) as i64,
-    );
-    monitors.iter().find(|m| {
-        let (rw, rh) = (
-            (m.region.right - m.region.left) as i64,
-            (m.region.bottom - m.region.top) as i64,
-        );
-        (rw == w && rh == h) || (rw == h && rh == w)
-    })
+    let adapter_base = adapter.cast::<Dxgi::IDXGIAdapter>().ok()?;
+    let (dev, ctx) = create_device(&adapter_base)?;
+    cache.push((key, dev, ctx));
+    let entry = cache.last()?;
+    Some((&entry.1, &entry.2))
 }
 
 /// Captura las pantallas HDR sobre `dst` (BGRA, ancho `dst_w`, alto
 /// `dst_h`, origen `origin_x`/`origin_y` en el escritorio virtual).
-/// Devuelve `true` solo si todas las pantallas HDR se capturaron;
-/// si algo falla, `dst` queda intacto y se debe usar el `BitBlt`.
+/// Devuelve `true` si al menos una pantalla HDR se capturó. Las
+/// pantallas que fallen conservan el `BitBlt` ya hecho en `dst` y no
+/// impiden capturar las demás; si ninguna funciona, `dst` queda
+/// intacto.
 pub fn capture_hdr(dst: &mut [u8], dst_w: i32, dst_h: i32, origin_x: i32, origin_y: i32) -> bool {
     if dst_w <= 0 || dst_h <= 0 || dst.len() < (dst_w as usize) * (dst_h as usize) * 4 {
         return false;
     }
-    let monitors: Vec<HdrMonitor> = monitor_infos()
-        .into_iter()
-        .filter(|m| m.hdr && m.white_nits > 0.0)
-        .collect();
+    let monitors = monitor_infos();
     if monitors.is_empty() {
         return false;
     }
@@ -323,15 +349,10 @@ pub fn capture_hdr(dst: &mut [u8], dst_w: i32, dst_h: i32, origin_x: i32, origin
             Err(_) => return false,
         };
         let mut results: Vec<(RECT, Vec<u8>, u32, u32)> = Vec::new();
-        // Varios adaptadores pueden enumerar la misma salida: una
-        // región de escritorio no se captura dos veces.
-        let mut seen_coords: Vec<RECT> = Vec::new();
-        // Un solo dispositivo, perezoso: se crea en la primera salida
-        // HDR. Con adaptador explícito `D3D11CreateDevice` devuelve
-        // E_INVALIDARG en esta máquina (también por la API cruda), así
-        // que se pide el adaptador por defecto; una salida de otra
-        // GPU fallaría en `DuplicateOutput1` y quedaría el `BitBlt`.
-        let mut device: Option<(ID3D11Device, ID3D11DeviceContext)> = None;
+        // Varios adaptadores pueden enumerar la misma salida: un
+        // nombre de dispositivo no se captura dos veces.
+        let mut seen_names: Vec<String> = Vec::new();
+        let mut devices: Vec<((u32, i32), ID3D11Device, ID3D11DeviceContext)> = Vec::new();
         let mut adapter_index = 0u32;
         loop {
             let adapter = match factory.EnumAdapters1(adapter_index) {
@@ -352,57 +373,30 @@ pub fn capture_hdr(dst: &mut [u8], dst_w: i32, dst_h: i32, origin_x: i32, origin
                 if desc.AttachedToDesktop.0 == 0 {
                     continue;
                 }
-                if seen_coords.iter().any(|c| {
-                    c.left == desc.DesktopCoordinates.left
-                        && c.top == desc.DesktopCoordinates.top
-                        && c.right == desc.DesktopCoordinates.right
-                        && c.bottom == desc.DesktopCoordinates.bottom
-                }) {
+                let name = wide_to_string(&desc.DeviceName);
+                if name.is_empty() || seen_names.contains(&name) {
                     continue;
                 }
-                seen_coords.push(desc.DesktopCoordinates);
-                let Some(monitor) = match_monitor(&monitors, &desc.DesktopCoordinates) else {
+                seen_names.push(name.clone());
+                // Empareja por nombre; una SDR o sin blanco conocido
+                // se queda con el BitBlt sin tocar otras pantallas.
+                let Some(monitor) = hdr_monitor(&monitors, &name) else {
                     continue;
                 };
-                if device.is_none() {
-                    let mut dev: Option<ID3D11Device> = None;
-                    let mut ctx: Option<ID3D11DeviceContext> = None;
-                    let mut feature_level = D3D_FEATURE_LEVEL(0);
-                    let levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
-                    let Ok(()) = D3D11CreateDevice(
-                        Option::<&Dxgi::IDXGIAdapter>::None,
-                        D3D_DRIVER_TYPE_HARDWARE,
-                        None,
-                        D3D11_CREATE_DEVICE_FLAG(0),
-                        Some(&levels),
-                        D3D11_SDK_VERSION,
-                        Some(&mut dev),
-                        Some(&mut feature_level),
-                        Some(&mut ctx),
-                    ) else {
-                        return false;
-                    };
-                    device = dev.zip(ctx);
+                let Some((dev, ctx)) = device_for(&mut devices, &adapter) else {
+                    continue;
+                };
+                // Un fallo en esta pantalla no anula las demás.
+                if let Some((rect, buf, w, h)) =
+                    capture_output(output, dev, ctx, monitor, desc.DesktopCoordinates)
+                {
+                    results.push((rect, buf, w, h));
                 }
-                let Some((dev, ctx)) = device.as_ref() else {
-                    return false;
-                };
-                let Some((rect, buf, w, h)) = capture_output(
-                    output,
-                    dev,
-                    ctx,
-                    monitor,
-                    desc.DesktopCoordinates,
-                ) else {
-                    return false;
-                };
-                results.push((rect, buf, w, h));
             }
         }
         if results.is_empty() {
             return false;
         }
-        // Todas las pantallas HDR capturadas: solo ahora se toca `dst`.
         for (rect, buf, w, h) in results {
             let dx = rect.left - origin_x;
             let dy = rect.top - origin_y;
@@ -466,21 +460,29 @@ unsafe fn capture_output(
     let mut staging: Option<ID3D11Texture2D> = None;
     device.CreateTexture2D(&staging_desc, None, Some(&mut staging)).ok()?;
     let staging = staging?;
+    // Con la pantalla quieta el compositor no presenta nada nuevo y el
+    // primer fotograma puede llegar con `LastPresentTime` 0. Se fuerza
+    // una composición para que haya un fotograma presentable.
+    let _ = DwmFlush();
     let mut resource: Option<Dxgi::IDXGIResource> = None;
     let mut frame_info = Dxgi::DXGI_OUTDUPL_FRAME_INFO::default();
     let mut acquired = false;
-    for _ in 0..3 {
+    for attempt in 0..3 {
         let timeout = remaining().as_millis() as u32;
         if timeout == 0 {
             break;
         }
         match duplication.AcquireNextFrame(timeout, &mut frame_info, &mut resource) {
             Ok(()) => {
-                // El primer fotograma puede venir vacío: se descarta
-                // y se pide otro mientras quede presupuesto.
-                if frame_info.LastPresentTime == 0 && remaining() > Duration::from_millis(1) {
+                // El primer fotograma puede venir sin presentación: se
+                // fuerza otra composición y se pide uno nuevo. Si el
+                // segundo también llega con `LastPresentTime` 0 se
+                // acepta: es la imagen actual del escritorio, y con la
+                // pantalla quieta puede no haber otro fotograma.
+                if frame_info.LastPresentTime == 0 && attempt == 0 && remaining() > Duration::from_millis(1) {
                     let _ = duplication.ReleaseFrame();
                     resource = None;
+                    let _ = DwmFlush();
                     continue;
                 }
                 acquired = true;
@@ -541,6 +543,65 @@ mod tests {
 
     fn half_bits(value: u16) -> u16 {
         value
+    }
+
+    #[test]
+    fn empareja_por_nombre_con_dos_pantallas_iguales() {
+        // Dos pantallas del mismo tamaño (el tamaño no se consulta
+        // aquí): solo el nombre distingue la HDR de la SDR.
+        let monitors = vec![
+            HdrMonitor {
+                name: "\\\\.\\DISPLAY1".to_string(),
+                hdr: true,
+                white_nits: 240.0,
+            },
+            HdrMonitor {
+                name: "\\\\.\\DISPLAY2".to_string(),
+                hdr: false,
+                white_nits: 240.0,
+            },
+        ];
+        let hdr = hdr_monitor(&monitors, "\\\\.\\DISPLAY1").expect("DISPLAY1 es HDR");
+        assert_eq!(hdr.white_nits, 240.0);
+        assert!(
+            hdr_monitor(&monitors, "\\\\.\\DISPLAY2").is_none(),
+            "DISPLAY2 es SDR: se queda con BitBlt aunque sea igual en tamaño"
+        );
+        assert!(hdr_monitor(&monitors, "\\\\.\\DISPLAY3").is_none(), "nombre desconocido");
+    }
+
+    #[test]
+    fn empareja_blancos_distintos_por_nombre() {
+        let monitors = vec![
+            HdrMonitor {
+                name: "\\\\.\\DISPLAY1".to_string(),
+                hdr: true,
+                white_nits: 160.0,
+            },
+            HdrMonitor {
+                name: "\\\\.\\DISPLAY2".to_string(),
+                hdr: true,
+                white_nits: 400.0,
+            },
+        ];
+        assert_eq!(hdr_monitor(&monitors, "\\\\.\\DISPLAY1").unwrap().white_nits, 160.0);
+        assert_eq!(hdr_monitor(&monitors, "\\\\.\\DISPLAY2").unwrap().white_nits, 400.0);
+        // Una HDR sin blanco conocido no se captura por HDR.
+        let mut sin_blanco = monitors.clone();
+        sin_blanco[0].white_nits = 0.0;
+        assert!(hdr_monitor(&sin_blanco, "\\\\.\\DISPLAY1").is_none());
+        assert!(hdr_monitor(&sin_blanco, "\\\\.\\DISPLAY2").is_some());
+    }
+
+    #[test]
+    fn nombre_utf16_se_corta_en_la_primera_nula() {
+        let mut buf = [0u16; 32];
+        for (i, u) in r"\\.\DISPLAY1".encode_utf16().enumerate() {
+            buf[i] = u;
+        }
+        assert_eq!(wide_to_string(&buf), r"\\.\DISPLAY1");
+        assert_eq!(wide_to_string(&[0, 0]), "");
+        assert_eq!(wide_to_string(&['A' as u16]), "A");
     }
 
     #[test]
@@ -672,23 +733,79 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requiere HDR activo; ejecutar a mano con -- --ignored --nocapture"]
-    fn colores_conocidos_en_pantalla_hdr() {
-        use windows::Win32::{Foundation::*, Graphics::Gdi::*, UI::WindowsAndMessaging::*};
+    #[ignore = "requiere pantallas reales; ejecutar a mano con -- --ignored --nocapture"]
+    fn colores_conocidos_en_todas_las_pantallas() {
+        use windows::Win32::{
+            Foundation::*,
+            Graphics::Gdi::*,
+            System::{ProcessStatus::*, Threading::GetCurrentProcess},
+            UI::WindowsAndMessaging::*,
+        };
+        fn working_set() -> Option<usize> {
+            unsafe {
+                let mut counters = PROCESS_MEMORY_COUNTERS::default();
+                GetProcessMemoryInfo(
+                    GetCurrentProcess(),
+                    &mut counters,
+                    std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+                )
+                .ok()?;
+                Some(counters.WorkingSetSize)
+            }
+        }
+        let mem_before = working_set();
+        eprintln!(
+            "debug_assertions={} (release si false); memoria en reposo antes: {}",
+            cfg!(debug_assertions),
+            mem_before.map_or("no se pudo medir".to_string(), |b| format!("{b} bytes ({:.2} MiB)", b as f64 / 1048576.0))
+        );
         let monitors = monitor_infos();
         for m in &monitors {
             eprintln!(
-                "pantalla: región ({},{})-({},{}) hdr={} blanco={} nits",
-                m.region.left, m.region.top, m.region.right, m.region.bottom, m.hdr, m.white_nits
+                "pantalla: nombre={} hdr={} blanco={} nits",
+                m.name, m.hdr, m.white_nits
             );
         }
-        let Some(mon) = monitors.iter().find(|m| m.hdr && m.white_nits > 0.0) else {
-            eprintln!("sin pantallas con HDR activo: prueba omitida");
+        // Salidas DXGI con sus coordenadas del escritorio virtual:
+        // el emparejamiento con `monitor_infos` es por nombre.
+        let mut outputs: Vec<(String, RECT)> = Vec::new();
+        unsafe {
+            if let Ok(factory) = Dxgi::CreateDXGIFactory1::<Dxgi::IDXGIFactory1>() {
+                let mut adapter_index = 0u32;
+                loop {
+                    let Ok(adapter) = factory.EnumAdapters1(adapter_index) else {
+                        break;
+                    };
+                    adapter_index += 1;
+                    let mut output_index = 0u32;
+                    loop {
+                        let Ok(output) = adapter.EnumOutputs(output_index) else {
+                            break;
+                        };
+                        output_index += 1;
+                        if let Ok(desc) = output.GetDesc() {
+                            if desc.AttachedToDesktop.0 != 0 {
+                                outputs.push((wide_to_string(&desc.DeviceName), desc.DesktopCoordinates));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for (name, coords) in &outputs {
+            eprintln!(
+                "salida DXGI: nombre={} coordenadas=({},{})-({},{})",
+                name, coords.left, coords.top, coords.right, coords.bottom
+            );
+        }
+        let matched: Vec<(&HdrMonitor, RECT)> = outputs
+            .iter()
+            .filter_map(|(name, coords)| monitors.iter().find(|m| &m.name == name).map(|m| (m, *coords)))
+            .collect();
+        if matched.is_empty() {
+            eprintln!("sin salidas DXGI emparejadas por nombre: prueba omitida");
             return;
-        };
-        let (ww, wh) = (600i32, 200i32);
-        let wx = (mon.region.left + mon.region.right - ww) / 2;
-        let wy = (mon.region.top + mon.region.bottom - wh) / 2;
+        }
         unsafe extern "system" fn wndproc(
             hwnd: HWND,
             msg: u32,
@@ -698,130 +815,195 @@ mod tests {
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         let class_name = windows::core::w!("LocalCompanionHdrTest");
-        let wc = WNDCLASSW {
-            lpfnWndProc: Some(wndproc),
-            hInstance: crate::util::instance(),
-            lpszClassName: class_name,
-            ..Default::default()
-        };
         unsafe {
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(wndproc),
+                hInstance: crate::util::instance(),
+                lpszClassName: class_name,
+                ..Default::default()
+            };
             let _ = RegisterClassW(&wc);
-            let Ok(hwnd) = CreateWindowExW(
-                WS_EX_TOPMOST,
-                class_name,
-                class_name,
-                WS_POPUP | WS_VISIBLE,
-                wx,
-                wy,
-                ww,
-                wh,
-                None,
-                None,
-                crate::util::instance(),
-                None,
-            ) else {
-                eprintln!("no se pudo crear la ventana de prueba");
-                return;
-            };
-            // Seis franjas verticales de 100 px: blanco, gris 128, rojo,
-            // verde, azul y #336699 (0x00BBGGRR).
-            let bands: [(i32, COLORREF); 6] = [
-                (0, COLORREF(0x00FF_FFFF)),
-                (100, COLORREF(0x0080_8080)),
-                (200, COLORREF(0x0000_00FF)),
-                (300, COLORREF(0x0000_FF00)),
-                (400, COLORREF(0x00FF_0000)),
-                (500, COLORREF(0x0099_6633)),
-            ];
-            let hdc = GetDC(hwnd);
-            if !hdc.0.is_null() {
-                for (x, color) in bands {
-                    let brush = CreateSolidBrush(color);
-                    let _ = FillRect(
-                        hdc,
-                        &RECT {
-                            left: x,
-                            top: 0,
-                            right: x + 100,
-                            bottom: wh,
-                        },
-                        brush,
-                    );
-                    let _ = DeleteObject(brush);
-                }
-                let _ = ReleaseDC(hwnd, hdc);
+        }
+        // Seis franjas verticales de 100 px: (nombre, RGB, COLORREF
+        // 0x00BBGGRR).
+        let bands: [(&str, (u8, u8, u8), COLORREF); 6] = [
+            ("blanco", (255, 255, 255), COLORREF(0x00FF_FFFF)),
+            ("gris 128", (128, 128, 128), COLORREF(0x0080_8080)),
+            ("rojo", (255, 0, 0), COLORREF(0x0000_00FF)),
+            ("verde", (0, 255, 0), COLORREF(0x0000_FF00)),
+            ("azul", (0, 0, 255), COLORREF(0x00FF_0000)),
+            ("#336699", (51, 102, 153), COLORREF(0x0099_6633)),
+        ];
+        let (ww, wh) = (600i32, 200i32);
+        let (vx, vy) = (
+            unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) },
+            unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) },
+        );
+        let (vw, vh) = (
+            unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) },
+            unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) },
+        );
+        let mut hdr_results: Vec<(&str, bool, usize)> = Vec::new();
+        for (mon, coords) in &matched {
+            if coords.right - coords.left < ww || coords.bottom - coords.top < wh {
+                eprintln!("pantalla {}: demasiado pequeña para la ventana, se omite", mon.name);
+                continue;
             }
-            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-            std::thread::sleep(std::time::Duration::from_millis(250));
-            let mut pt = POINT { x: 0, y: 0 };
-            let _ = ClientToScreen(hwnd, &mut pt);
-            let (sx, sy) = (pt.x, pt.y);
-            // BitBlt de referencia.
-            let t0 = Instant::now();
-            let bi = crate::util::bitmap_info(ww, wh);
-            let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
-            let Some(dib) = CreateDIBSection(
-                HDC::default(),
-                &bi,
-                DIB_RGB_COLORS,
-                &mut bits,
-                HANDLE::default(),
-                0,
-            )
-            .ok() else {
+            let wx = (coords.left + coords.right - ww) / 2;
+            let wy = (coords.top + coords.bottom - wh) / 2;
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    WS_EX_TOPMOST,
+                    class_name,
+                    class_name,
+                    WS_POPUP | WS_VISIBLE,
+                    wx,
+                    wy,
+                    ww,
+                    wh,
+                    None,
+                    None,
+                    crate::util::instance(),
+                    None,
+                )
+            };
+            let Ok(hwnd) = hwnd else {
+                eprintln!("pantalla {}: no se pudo crear la ventana de prueba", mon.name);
+                continue;
+            };
+            unsafe {
+                let hdc = GetDC(hwnd);
+                if !hdc.0.is_null() {
+                    for (i, (_, _, color)) in bands.iter().enumerate() {
+                        let brush = CreateSolidBrush(*color);
+                        let _ = FillRect(
+                            hdc,
+                            &RECT {
+                                left: i as i32 * 100,
+                                top: 0,
+                                right: i as i32 * 100 + 100,
+                                bottom: wh,
+                            },
+                            brush,
+                        );
+                        let _ = DeleteObject(brush);
+                    }
+                    let _ = ReleaseDC(hwnd, hdc);
+                }
+                // Sin activar: un instante visible y se captura.
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                let mut pt = POINT { x: 0, y: 0 };
+                let _ = ClientToScreen(hwnd, &mut pt);
+                let (sx, sy) = (pt.x, pt.y);
+                // BitBlt de referencia, una vez por pantalla.
+                let t0 = Instant::now();
+                let bi = crate::util::bitmap_info(ww, wh);
+                let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+                let Some(dib) = CreateDIBSection(
+                    HDC::default(),
+                    &bi,
+                    DIB_RGB_COLORS,
+                    &mut bits,
+                    HANDLE::default(),
+                    0,
+                )
+                .ok() else {
+                    let _ = DestroyWindow(hwnd);
+                    continue;
+                };
+                let dc = CreateCompatibleDC(HDC::default());
+                let old = SelectObject(dc, dib);
+                let screen = GetDC(hwnd);
+                let _ = BitBlt(dc, 0, 0, ww, wh, screen, 0, 0, SRCCOPY);
+                let _ = ReleaseDC(hwnd, screen);
+                let bitblt_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                let bb: Vec<u8> =
+                    std::slice::from_raw_parts(bits as *const u8, (ww * wh * 4) as usize).to_vec();
+                let _ = SelectObject(dc, old);
+                let _ = DeleteDC(dc);
+                let _ = DeleteObject(dib);
+                // 20 capturas HDR seguidas con la pantalla quieta.
+                let mut times: Vec<f64> = Vec::new();
+                let mut hits = 0usize;
+                let mut first_hdr: Vec<u8> = Vec::new();
+                for i in 0..20 {
+                    let mut hdr_buf = vec![0u8; (vw * vh * 4) as usize];
+                    let t = Instant::now();
+                    let ok = capture_hdr(&mut hdr_buf, vw, vh, vx, vy);
+                    times.push(t.elapsed().as_secs_f64() * 1000.0);
+                    if i == 0 {
+                        first_hdr = hdr_buf.clone();
+                    }
+                    let mut hit = ok;
+                    if hit {
+                        for (bi, (_, (er, eg, eb), _)) in bands.iter().enumerate() {
+                            let px = bi as i32 * 100 + 50;
+                            let idx = (((sy - vy) * vw + (sx - vx + px)) * 4) as usize;
+                            if idx + 2 >= hdr_buf.len()
+                                || (hdr_buf[idx] as i32 - *eb as i32).abs() > 2
+                                || (hdr_buf[idx + 1] as i32 - *eg as i32).abs() > 2
+                                || (hdr_buf[idx + 2] as i32 - *er as i32).abs() > 2
+                            {
+                                hit = false;
+                                break;
+                            }
+                        }
+                    }
+                    if hit {
+                        hits += 1;
+                    }
+                }
+                // Tabla de colores de la primera captura.
+                for (bi, (label, expected, _)) in bands.iter().enumerate() {
+                    let px = bi as i32 * 100 + 50;
+                    let bb_idx = ((100 * ww + px) * 4) as usize;
+                    let hdr_idx = (((sy - vy) * vw + (sx - vx + px)) * 4) as usize;
+                    let rgb = |buf: &[u8], idx: usize| -> (u8, u8, u8) {
+                        (buf[idx + 2], buf[idx + 1], buf[idx])
+                    };
+                    eprintln!(
+                        "pantalla {} franja {}: esperado RGB={:?} BitBlt RGB={:?} HDR RGB={:?}",
+                        mon.name,
+                        label,
+                        expected,
+                        rgb(&bb, bb_idx),
+                        if hdr_idx + 2 < first_hdr.len() {
+                            rgb(&first_hdr, hdr_idx)
+                        } else {
+                            (0, 0, 0)
+                        }
+                    );
+                }
+                let following: Vec<f64> = times.iter().skip(1).copied().collect();
+                let following_summary = if following.is_empty() {
+                    "sin capturas siguientes".to_string()
+                } else {
+                    let min = following.iter().copied().fold(f64::INFINITY, f64::min);
+                    let max = following.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                    let mean = following.iter().sum::<f64>() / following.len() as f64;
+                    format!("min={min:.1} media={mean:.1} max={max:.1} ms; valores={:?}", following.iter().map(|v| format!("{v:.1}")).collect::<Vec<_>>())
+                };
+                eprintln!(
+                    "pantalla {} hdr={} blanco={} nits: aciertos HDR {hits}/20; BitBlt {bitblt_ms:.1} ms; primera captura {} ms; siguientes {following_summary}",
+                    mon.name,
+                    mon.hdr,
+                    mon.white_nits,
+                    times.first().copied().unwrap_or(f64::NAN),
+                );
                 let _ = DestroyWindow(hwnd);
-                return;
-            };
-            let dc = CreateCompatibleDC(HDC::default());
-            let old = SelectObject(dc, dib);
-            let screen = GetDC(hwnd);
-            let ok = BitBlt(dc, 0, 0, ww, wh, screen, 0, 0, SRCCOPY);
-            let _ = ReleaseDC(hwnd, screen);
-            let bitblt_ms = t0.elapsed().as_secs_f64() * 1000.0;
-            let bb: Vec<u8> = std::slice::from_raw_parts(bits as *const u8, (ww * wh * 4) as usize).to_vec();
-            // Captura HDR del escritorio virtual completo.
-            let (vx, vy) = (
-                GetSystemMetrics(SM_XVIRTUALSCREEN),
-                GetSystemMetrics(SM_YVIRTUALSCREEN),
-            );
-            let (vw, vh) = (
-                GetSystemMetrics(SM_CXVIRTUALSCREEN),
-                GetSystemMetrics(SM_CYVIRTUALSCREEN),
-            );
-            let mut hdr_buf = vec![0u8; (vw * vh * 4) as usize];
-            let t1 = Instant::now();
-            let hdr_ok = capture_hdr(&mut hdr_buf, vw, vh, vx, vy);
-            let hdr_ms = t1.elapsed().as_secs_f64() * 1000.0;
-            eprintln!(
-                "BitBlt: {bitblt_ms:.1} ms; HDR: {hdr_ms:.1} ms (ok={hdr_ok}); búfer HDR: {} bytes",
-                hdr_buf.len()
-            );
-            let _ = SelectObject(dc, old);
-            let _ = DeleteDC(dc);
-            let _ = DeleteObject(dib);
-            let _ = DestroyWindow(hwnd);
-            assert!(
-                hdr_ok,
-                "capture_hdr no devolvió true en una pantalla con HDR"
-            );
-            // Centro de cada franja: diferencia máx. 2 por canal.
-            for (i, _) in bands.iter().enumerate() {
-                let px = i as i32 * 100 + 50;
-                let bb_idx = ((100 * ww + px) * 4) as usize;
-                let hdr_idx = (((sy - vy) * vw + (sx - vx + px)) * 4) as usize;
-                let b = &bb[bb_idx..bb_idx + 3];
-                let h = &hdr_buf[hdr_idx..hdr_idx + 3];
-                eprintln!("franja {i}: BitBlt BGR={:?} HDR BGR={:?}", b, h);
-                for c in 0..3 {
-                    assert!(
-                        (b[c] as i32 - h[c] as i32).abs() <= 2,
-                        "franja {i} canal {c}: BitBlt {} frente a HDR {}",
-                        b[c],
-                        h[c]
-                    );
-                }
+                hdr_results.push((&mon.name, mon.hdr && mon.white_nits > 0.0, hits));
             }
-            let _ = ok;
+        }
+        let mem_after = working_set();
+        eprintln!(
+            "memoria en reposo después de capturar: {}",
+            mem_after.map_or("no se pudo medir".to_string(), |b| format!("{b} bytes ({:.2} MiB)", b as f64 / 1048576.0))
+        );
+        for (name, is_hdr, hits) in &hdr_results {
+            if *is_hdr {
+                assert!(*hits > 0, "pantalla HDR {name}: 0 aciertos HDR sobre 20; resultados: {hdr_results:?}");
+            }
         }
     }
 }

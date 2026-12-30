@@ -67,10 +67,10 @@ fn corner_too_close(r: RECT, existing: &[RECT], step: (i32, i32)) -> bool {
 
 /// Posición en cascada: respeta la posición junto a la zona capturada y
 /// solo desplaza si la esquina superior izquierda queda a menos de un
-/// paso de la de otra ventana abierta. Avanza un paso a la vez; si el
-/// paso no cabe en vertical, vuelve a empezar desde arriba con otro
-/// desplazamiento horizontal. Nunca dos ventanas en el mismo sitio y
-/// siempre dentro de `work`.
+/// paso de la de otra ventana abierta. Avanza en diagonal (derecha y
+/// abajo a la vez) un paso; si el paso no cabe en un eje, ese eje vuelve
+/// al inicio del área útil y el otro sigue avanzando. Nunca dos ventanas
+/// en el mismo sitio y siempre dentro de `work`.
 pub fn cascade_position(candidate: RECT, work: RECT, existing: &[RECT], step: (i32, i32)) -> RECT {
     let (w, h) = {
         let start = clamp_into_work(candidate, work);
@@ -81,30 +81,30 @@ pub fn cascade_position(candidate: RECT, work: RECT, existing: &[RECT], step: (i
     }
     let mut x = clamp_into_work(candidate, work).left;
     let mut y = clamp_into_work(candidate, work).top;
-    // Inicio horizontal de la pasada actual; al pasar a la siguiente
-    // fila baja un paso y al volver a empezar desde arriba se desplaza.
-    let mut pass_start_x = x;
     let mut last = RECT { left: x, top: y, right: x + w, bottom: y + h };
     for _ in 0..512 {
         last = RECT { left: x, top: y, right: x + w, bottom: y + h };
         if !corner_too_close(last, existing, step) {
             return last;
         }
+        // Paso diagonal: derecha y abajo a la vez. El eje que no cabe
+        // vuelve al inicio del área útil; el otro sigue avanzando.
         let mut nx = x + step.0;
-        let mut ny = y;
+        let mut ny = y + step.1;
         if nx + w > work.right {
             nx = work.left;
-            ny = y + step.1;
         }
         if ny + h > work.bottom {
-            // No cabe el paso en vertical: desde arriba, con otro
-            // desplazamiento horizontal.
             ny = work.top;
-            pass_start_x += step.0;
-            if pass_start_x + w > work.right {
-                pass_start_x = work.left;
+        }
+        if nx == x && ny == y {
+            // Ambos ejes se han reiniciado al mismo sitio: avanza un
+            // eje para no repetir la esquina.
+            nx = x + step.0;
+            if nx + w > work.right {
+                nx = work.left;
+                ny = y + step.1;
             }
-            nx = pass_start_x;
         }
         x = nx;
         y = ny;
@@ -450,9 +450,10 @@ mod tests {
     fn cascada_desplaza_si_taparia_exactamente_otra() {
         let work = rect(0, 0, 1920, 1040);
         let cand = rect(100, 100, 580, 780);
-        // Misma esquina: un paso basta para quedar a un paso de distancia.
+        // Misma esquina: un paso diagonal (derecha y abajo) basta para
+        // quedar a un paso de distancia en ambos ejes.
         let got = cascade_position(cand, work, &[rect(100, 100, 120, 120)], (28, 28));
-        assert_eq!(got, rect(128, 100, 608, 780));
+        assert_eq!(got, rect(128, 128, 608, 808));
     }
 
     #[test]
@@ -493,10 +494,10 @@ mod tests {
     fn cascada_desplaza_varias_veces_si_sigue_solapando() {
         let work = rect(0, 0, 1920, 1040);
         let cand = rect(100, 100, 580, 780);
-        // Con la misma esquina ocupada, un paso deja la esquina a un
-        // paso de distancia: ya no hay choque de esquina.
+        // Con la misma esquina ocupada, un paso diagonal deja la
+        // esquina a un paso de distancia: ya no hay choque de esquina.
         let got = cascade_position(cand, work, &[cand], (28, 28));
-        assert_eq!(got, rect(128, 100, 608, 780));
+        assert_eq!(got, rect(128, 128, 608, 808));
         assert!(got.right <= 1920 && got.bottom <= 1040);
     }
 

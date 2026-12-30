@@ -3813,6 +3813,105 @@ mod tests {
         let _ = std::fs::remove_dir_all(&data_dir);
     }
 
+    extern "system" fn known_color_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _: usize, _: usize) -> LRESULT {
+        unsafe {
+            if msg == WM_PAINT {
+                let mut ps = PAINTSTRUCT::default();
+                let dc = BeginPaint(h, &mut ps);
+                let mut rc = RECT::default();
+                let _ = GetClientRect(h, &mut rc);
+                let brush = CreateSolidBrush(COLORREF(0x00ff00ff));
+                let _ = FillRect(dc, &rc, brush);
+                let _ = DeleteObject(brush);
+                let _ = EndPaint(h, &mut ps);
+                return LRESULT(0);
+            }
+            DefSubclassProc(h, msg, wp, lp)
+        }
+    }
+
+    /// Punto 11 (manual, una vez): 3 consultas + ventana propia de
+    /// color conocido bajo la primera. Tras `hide_for_capture`, ni
+    /// BitBlt ni HDR deben ver la consulta (el magenta reaparece) y
+    /// al restaurar, las 3 vuelven con la misma posición y orden.
+    /// Solo con `-- --ignored` (toca la pantalla real).
+    #[ignore = "prueba real de captura: usa ventanas y la pantalla del usuario"]
+    #[test]
+    fn captura_real_oculta_y_restaura_tres_consultas() {
+        let (data_dir, _lock) = test_data_dir("capture-real");
+        // Ventana propia de color conocido, detrás de la primera consulta.
+        let own = unsafe {
+            let hwnd = CreateWindowExW(WS_EX_TOPMOST, w!("STATIC"), w!(""), WS_POPUP, 200, 200, 480, 680, None, None, instance(), None).expect("ventana conocida");
+            let _ = SetWindowSubclass(hwnd, Some(known_color_proc), 0, 0);
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            drain_queue();
+            hwnd
+        };
+        let mut hwnds = Vec::new();
+        for _ in 0..3 {
+            hwnds.push(open(HWND::default(), Conversation::new(), Arc::new(Shot::new(synthetic_image(480, 240))), None).expect("consulta abierta"));
+        }
+        let mut rects = Vec::new();
+        for (i, h) in hwnds.iter().enumerate() {
+            unsafe { let _ = SetWindowPos(*h, None, 200 + i as i32 * 30, 200 + i as i32 * 30, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE); }
+            drain_queue();
+            let mut r = RECT::default();
+            unsafe { let _ = GetWindowRect(*h, &mut r); }
+            rects.push(r);
+        }
+        // Las consultas van topmost por encima de la propia: si no, el
+        // fondo conocido (topmost) quedaría sobre ellas y tras ocultarlas
+        // no probaría nada frente a ventanas ajenas de pantalla completa.
+        unsafe {
+            for h in &hwnds {
+                let _ = SetWindowPos(*h, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+            drain_queue();
+        }
+        let order_before = mru_hwnds();
+        let start = std::time::Instant::now();
+        hide_for_capture();
+        let hide_ms = start.elapsed().as_millis();
+        eprintln!("ocultar 3 consultas: {hide_ms} ms");
+        for h in &hwnds {
+            assert!(!unsafe { IsWindowVisible(*h).as_bool() }, "oculta para capturar");
+            assert_eq!(with(*h, |c| c.window_state), Some(WindowState::HiddenForCapture));
+        }
+        // BitBlt sobre la primera consulta: debe verse el magenta, no la consulta.
+        unsafe { let _ = DwmFlush(); }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        drain_queue();
+        let bitblt_pixel = |x: i32, y: i32| -> Option<(u8, u8, u8)> {
+            unsafe {
+                let dc = GetDC(None);
+                if dc.0.is_null() { return None; }
+                let c = GetPixel(dc, x, y);
+                ReleaseDC(None, dc);
+                Some(((c.0 & 0xff) as u8, ((c.0 >> 8) & 0xff) as u8, ((c.0 >> 16) & 0xff) as u8))
+            }
+        };
+        assert_eq!(bitblt_pixel(210, 210), Some((255, 0, 255)), "BitBlt ve el fondo conocido: la consulta está oculta");
+        // HDR (solo si hay monitor HDR): mismo punto, con tolerancia de tono.
+        let mut buf = vec![0u8; 480 * 680 * 4];
+        if crate::hdr::capture_hdr(&mut buf, 480, 680, 200, 200) {
+            let (r, g, b) = (buf[4] as u8, buf[5] as u8, buf[6] as u8);
+            assert!(r > 180 && b > 180 && g < 120, "HDR ve el fondo conocido: r={r} g={g} b={b}");
+        } else {
+            eprintln!("sin monitor HDR: se omite la comprobación HDR");
+        }
+        assert!(restore_after_capture(true));
+        for (h, r) in hwnds.iter().zip(&rects) {
+            assert!(unsafe { IsWindowVisible(*h).as_bool() }, "restaurada");
+            let mut now = RECT::default();
+            unsafe { let _ = GetWindowRect(*h, &mut now); }
+            assert_eq!(&now, r, "misma posición tras restaurar");
+        }
+        assert_eq!(mru_hwnds(), order_before, "mismo orden tras restaurar");
+        destroy_current();
+        unsafe { let _ = DestroyWindow(own); }
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
     #[test]
     fn focus_restaura_minimizada() {
         let (data_dir, _lock) = test_data_dir("focus-min");

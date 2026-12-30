@@ -580,6 +580,10 @@ unsafe extern "system" fn status_callback(
     // Se captura el evento antes de soltar el cerrojo: con
     // `HANDLE_CLOSING` el guard puede liberar el estado en cuanto ve
     // `closing`, así que la callback no debe tocar `state` después.
+    // El `SetEvent` de abajo se hace con el cerrojo aún tomado: si el
+    // hilo de la petición ya estaba despierto, `wait_closing` se
+    // bloquea en el cerrojo hasta soltarlo, así que la señal no cae
+    // sobre un evento ya cerrado ni sobre un handle reutilizado.
     let event = state.event;
     let mut g = state.inner.lock().unwrap();
     match status {
@@ -608,8 +612,8 @@ unsafe extern "system" fn status_callback(
         }
         _ => return,
     }
-    drop(g);
     let _ = SetEvent(event);
+    drop(g);
 }
 
 /// Sesión WinHTTP compartida por todas las peticiones. Crear una sesión
@@ -681,12 +685,12 @@ pub(crate) fn request_ext(
         if req.is_null() {
             return Err(windows::core::Error::from_win32().message());
         }
-        // Los timeouts se fijan también sobre la petición: en modo
-        // asíncrono no surten efecto si solo se fijan en la sesión.
-        WinHttpSetTimeouts(req, timeouts.0 as i32, timeouts.1 as i32, timeouts.2 as i32, timeouts.3 as i32).map_err(e)?;
         // Todas las llamadas asíncronas devuelven de inmediato: no hay
-        // llamada bloqueante que proteger. El guard (declarado antes de
-        // cualquier paso que pueda fallar) cierra el handle y espera a
+        // llamada bloqueante que proteger. El guard se crea nada más
+        // obtener el handle de petición (tras crear el evento y el
+        // estado, que son los únicos pasos que pueden fallar antes de
+        // él): así ningún `?` posterior filtra el handle ni lo cierra
+        // dos veces, y el guard cierra el handle y espera a
         // `HANDLE_CLOSING` al salir por cualquier camino.
         macro_rules! call {
             ($expr:expr) => {
@@ -702,7 +706,14 @@ pub(crate) fn request_ext(
                 }
             };
         }
-        let event = CreateEventW(None, false, false, None).map_err(e)?;
+        let event = match CreateEventW(None, false, false, None) {
+            Ok(ev) => ev,
+            Err(err) => {
+                // Sin guard todavía: cerrar el handle a mano, una vez.
+                let _ = WinHttpCloseHandle(req);
+                return Err(e(err));
+            }
+        };
         stop.set_event(event);
         let state_ptr = Box::into_raw(Box::new(AsyncState {
             inner: Mutex::new(AsyncInner::default()),
@@ -710,6 +721,10 @@ pub(crate) fn request_ext(
             event,
         }));
         let guard = RequestGuard { req, state_ptr, event, installed: std::cell::Cell::new(false), stop: stop as *const Stop };
+        // Los timeouts se fijan también sobre la petición: en modo
+        // asíncrono no surten efecto si solo se fijan en la sesión.
+        // Con el guard ya en vigor, un fallo aquí lo cierra él.
+        WinHttpSetTimeouts(req, timeouts.0 as i32, timeouts.1 as i32, timeouts.2 as i32, timeouts.3 as i32).map_err(e)?;
         let state = &mut *state_ptr;
         // Sin redirecciones automáticas: una clave no debe acabar en otro host.
         call!(WinHttpSetOption(
@@ -729,7 +744,15 @@ pub(crate) fn request_ext(
                 WINHTTP_OPTION_CONTEXT_VALUE,
                 Some(&ctx[..])
             ))?;
-            let _prev = WinHttpSetStatusCallback(req, Some(status_callback), WINHTTP_CALLBACK_FLAG_ALL_NOTIFICATIONS, 0usize);
+            let prev = WinHttpSetStatusCallback(req, Some(status_callback), WINHTTP_CALLBACK_FLAG_ALL_NOTIFICATIONS, 0usize);
+            // Al fallar devuelve `WINHTTP_INVALID_STATUS_CALLBACK`
+            // (`(WINHTTP_STATUS_CALLBACK)-1`, todo unos), no `None`:
+            // hay que comparar la dirección, o se marcaría `installed`
+            // y `wait_closing` esperaría para siempre a un aviso que
+            // nunca llega. Sin marcar, el guard cierra sin esperar.
+            if prev.map(|f| f as usize).unwrap_or(0) == usize::MAX {
+                return Err(windows::core::Error::from_win32().message());
+            }
             guard.installed.set(true);
             bail_if_cancelled!();
             let mut header_text = String::new();

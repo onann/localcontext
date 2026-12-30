@@ -1062,7 +1062,7 @@ mod tests {
     }
 
     /// Ninguna variante de `Key` queda sin uso: cada clave debe
-    /// aparecer como `Key::<Nombre>` en algún `src/*.rs` fuera de
+    /// aparecer como `Key::<Nombre>` en algún fichero `src/**/*.rs` fuera de
     /// `i18n.rs`. Añadir una clave sin usarla hace fallar este test.
     #[test]
     fn todas_las_claves_se_usan_fuera_de_i18n() {
@@ -1071,13 +1071,19 @@ mod tests {
         let variants: Vec<&str> = re_variants(enum_body);
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut used = String::new();
-        for entry in std::fs::read_dir(&dir).unwrap().flatten() {
-            let path = entry.path();
-            if path.file_name().and_then(|n| n.to_str()) == Some("i18n.rs") || !path.extension().is_some_and(|e| e == "rs") {
-                continue;
+        fn collect(dir: &std::path::Path, used: &mut String) {
+            for entry in std::fs::read_dir(dir).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    collect(&path, used);
+                } else if path.extension().is_some_and(|e| e == "rs")
+                    && path.file_name().and_then(|n| n.to_str()) != Some("i18n.rs")
+                {
+                    used.push_str(&std::fs::read_to_string(&path).unwrap());
+                }
             }
-            used.push_str(&std::fs::read_to_string(&path).unwrap());
         }
+        collect(&dir, &mut used);
         for v in variants {
             assert!(used.contains(&format!("Key::{v}")), "clave sin uso fuera de i18n.rs: {v}");
         }

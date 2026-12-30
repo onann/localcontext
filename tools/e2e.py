@@ -71,7 +71,7 @@ BM_GETCHECK=240;BM_SETCHECK=241;BM_CLICK=245
 PW_RENDERFULLCONTENT=2
 VK_DOWN=40;VK_ESCAPE=27;VK_LEFT=37;VK_RETURN=13;VK_RIGHT=39;VK_SHIFT=16;VK_UP=38
 SM_CXSCREEN=0;SM_CYSCREEN=1;SM_CXVIRTUALSCREEN=78;SM_CYVIRTUALSCREEN=79;SM_XVIRTUALSCREEN=76;SM_YVIRTUALSCREEN=77
-ID_CHECK=21;ID_SEND=10;ID_TRANSLATE=14;ID_SAVE=20;ID_SAVE_AS=21;ID_COPY_CAPTURE=22;ID_SELECT_TEXT=24;ID_TEXT_BACK=25;ID_TEXT_COPY_ALL=26;ID_TEXT_STOP=28;ID_DIAG_ON=24;ID_DIAG_OPEN=25
+ID_CHECK=21;ID_SEND=10;ID_TRANSLATE=14;ID_SAVE=20;ID_SAVE_AS=21;ID_COPY_CAPTURE=22;ID_SELECT_TEXT=24;ID_TEXT_BACK=25;ID_TEXT_COPY_ALL=26;ID_TEXT_STOP=28;ID_DIAG_ON=24;ID_DIAG_OPEN=25;ID_CLOSE_ALL=6
 GW_OWNER=4;GW_CHILD=5;IDOK=1;IDCANCEL=2;GWL_STYLE=-16;GWLP_ID=-12
 WS_POPUP=0x80000000;WS_VISIBLE=0x10000000;WS_CHILD=0x40000000;WS_EX_TOOLWINDOW=0x00000080;WS_VSCROLL=0x200000
 BS_AUTOCHECKBOX=3;BS_TYPEMASK=0xF
@@ -1005,6 +1005,69 @@ try:
     # Con diagnostics_log ausente (defecto), un turno no añade líneas.
     before=diag_last()
     conf('vis');capture();check('diagnóstico apagado: turno sin registro',wait(lambda:idle()) and diag_last()==before)
+    # --- Varias consultas (encargo 3d, punto C) ---
+    # Preparado, no ejecutado en este encargo: solo `python -m py_compile`.
+    def chats_visible():return [h for h in find_top('LocalCompanionChat') if u.IsWindowVisible(h)]
+    def view_h(h):
+        r=children(h,'RICHEDIT50W');return txt(r[0]) if r else ''
+    def inp_h(h):return u.FindWindowExW(h,None,'Edit',None)
+    def idle_h(h):
+        b=children(h,'Button');return bool(b) and txt(b[0])=='Enviar'
+    def rect_h(h):
+        r=W.RECT();u.GetWindowRect(h,C.byref(r));return (r.left,r.top,r.right,r.bottom)
+    def ask_h(h,t):
+        u.SendMessageW(inp_h(h),WM_SETTEXT,0,C.create_unicode_buffer(t));u.PostMessageW(h,WM_KEYDOWN,VK_RETURN,0)
+    def stop_h(h):u.PostMessageW(h,WM_COMMAND,ID_SEND,0)
+    first=chat();view_first=view_h(first)
+    conf('vis');n=len(reqs);capture(rect=R)
+    second=wait(lambda:next((h for h in chats_visible() if h!=first),None))
+    check('varias: segunda captura abre otra ventana',bool(second),str(chats_visible()))
+    check('varias: la primera queda intacta',bool(first) and u.IsWindowVisible(first) and view_h(first)==view_first,view_h(first) if first else 'sin primera')
+    check('varias: la segunda responde',bool(second) and wait(lambda:'para más datos' in view_h(second) and idle_h(second)) and len(reqs)>n,view_h(second) if second else 'sin segunda')
+    # Ocultado para capturar y restauración al cancelar: con el
+    # selector abierto ninguna ventana de consulta es visible (no
+    # salen en la imagen); al pulsar Esc vuelven en su sitio.
+    rects_before={h:rect_h(h) for h in chats_visible()}
+    u.PostMessageW(main,WM_APP_CAPTURE,0,0);ov_open=wait(ov)
+    check('varias: las ventanas se ocultan para capturar',bool(ov_open) and not any(u.IsWindowVisible(h) for h in find_top('LocalCompanionChat')),str(find_top('LocalCompanionChat')))
+    if ov_open:u.PostMessageW(ov(),WM_KEYDOWN,VK_ESCAPE,0)
+    check('varias: al cancelar vuelven visibles y en su sitio',wait(lambda:not ov()) and all(u.IsWindowVisible(h) and rect_h(h)==r for h,r in rects_before.items()),str({h:rect_h(h) for h in rects_before}))
+    # «Parar» una no afecta a otra: con 'slow' ambas están
+    # respondiendo; se para solo la segunda.
+    conf('slow');ask_h(second,'pregunta de la segunda');ask_h(first,'pregunta de la primera')
+    check('varias: ambas responden a la vez',wait(lambda:len(view_h(second))>400 and len(view_h(first))>400 and not idle_h(second) and not idle_h(first)))
+    stop_h(second)
+    check('varias: Parar detiene solo la segunda',wait(lambda:idle_h(second)) and not idle_h(first),f'segunda idle={idle_h(second)} primera idle={idle_h(first)}')
+    stop_h(first);check('varias: Parar también detiene la primera',wait(lambda:idle_h(first)))
+    # Límite de 8: se abren capturas hasta 8 visibles; la novena se
+    # rechaza sin abrir ventana nueva ni tocar las existentes.
+    while len(chats_visible())<8:
+        conf('vis');capture(rect=R)
+    check('varias: límite de 8 consultas abiertas',len(chats_visible())==8,str(len(chats_visible())))
+    hwnds_before=set(chats_visible());conf('vis');capture(rect=R)
+    check('varias: la novena captura se rechaza',set(chats_visible())==hwnds_before,str(chats_visible()))
+    # «Cerrar todas» desde el submenú «Consultas abiertas» del menú
+    # de la bandeja: ninguna visible y el historial intacto.
+    n_convs=len(convs())
+    u.PostMessageW(main,WM_APP_TRAY,0,0x205);time.sleep(.6)
+    wins=wait(lambda:menu_windows() or None);mwin=wins[0] if wins else None
+    hmain=u.SendMessageW(mwin,MN_GETHMENU,0,0) if mwin else 0
+    ok_close=False
+    if mwin and hmain and press_and_highlight(mwin,hmain,3,u.GetMenuItemCount(hmain)+2):
+        u.PostMessageW(mwin,WM_KEYDOWN,VK_RIGHT,0);time.sleep(.4)
+        sub_win=wait(lambda:next((w for w in menu_windows() if w!=mwin),None),t=3)
+        if sub_win:
+            hsub=u.SendMessageW(sub_win,MN_GETHMENU,0,0)
+            pos=next((i for i in range(u.GetMenuItemCount(hsub)) if (mi:=menu_info(hsub,i)) and mi.wID==ID_CLOSE_ALL),None)
+            if pos is not None and press_and_highlight(sub_win,hsub,pos,u.GetMenuItemCount(hsub)+2):
+                u.PostMessageW(sub_win,WM_KEYDOWN,VK_RETURN,0);ok_close=True
+    check('varias: «Cerrar todas» cierra todas y conserva el historial',ok_close and wait(lambda:not chats_visible()) and len(convs())==n_convs,f'ok={ok_close} visibles={chats_visible()} convs={len(convs())}/{n_convs}')
+    # Clic izquierdo en la bandeja sin consultas abiertas: captura.
+    u.PostMessageW(main,WM_APP_TRAY,0,WM_LBUTTONUP)
+    check('varias: clic en la bandeja sin consultas captura',wait(ov))
+    if ov():u.PostMessageW(ov(),WM_KEYDOWN,VK_ESCAPE,0)
+    check('varias: al cancelar sin consultas no aparece ninguna',wait(lambda:not ov()) and not chats_visible())
+    check('varias: la app sigue viva tras cerrar todas',app.poll() is None)
 finally:
     # También se llega aquí si capture() detecta la sesión bloqueada a
     # mitad de la prueba: ningún proceso de prueba debe quedar vivo.

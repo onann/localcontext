@@ -7,17 +7,17 @@
 use crate::image::{Image, Shot};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
+#[cfg(test)]
+use std::time::Instant;
 use windows::{
     core::Result,
     Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap},
     Media::Ocr::OcrEngine,
     Security::Cryptography::CryptographicBuffer,
-    Win32::{
-        Foundation::{CloseHandle, HANDLE},
-        System::Threading::{CreateEventW, INFINITE, SetEvent, WaitForMultipleObjects, WaitForSingleObject},
-    },
 };
 
 pub fn recognize(img: &Image) -> Result<String> {
@@ -45,73 +45,16 @@ pub fn recognize_shot(shot: &Shot) -> Result<String> {
     })
 }
 
-fn run_recognition(shot: &Shot) -> Result<String> {
-    #[cfg(test)]
-    if gate_blocks() {
-        return Ok("gated".to_string());
-    }
-    recognize_shot(shot)
-}
-
-#[cfg(test)]
-struct GateState {
-    armed: bool,
-    released: bool,
-}
-#[cfg(test)]
-static GATE: Mutex<GateState> = Mutex::new(GateState { armed: false, released: false });
-#[cfg(test)]
-static GATE_CV: Condvar = Condvar::new();
-#[cfg(test)]
-fn gate_blocks() -> bool {
-    let mut g = GATE.lock().unwrap();
-    if !g.armed {
-        return false;
-    }
-    g.armed = false;
-    while !g.released {
-        g = GATE_CV.wait(g).unwrap();
-    }
-    g.released = false;
-    true
-}
-#[cfg(test)]
-fn arm_gate() {
-    let mut g = GATE.lock().unwrap();
-    g.armed = true;
-    g.released = false;
-}
-#[cfg(test)]
-fn release_gate() {
-    let mut g = GATE.lock().unwrap();
-    g.released = true;
-    GATE_CV.notify_all();
-}
-
 /// Un trabajo de la cola: la captura, qué hacer con el resultado y cómo
 /// saber si se canceló antes de leerla o antes de entregarlo.
 struct Job {
     shot: Arc<Shot>,
     done: Box<dyn FnOnce(Result<String>) + Send>,
     cancelled: Arc<AtomicBool>,
-    /// Evento de `llm::Stop`, si el trabajo viene de `recognize_shot_sync`:
-    /// señalarlo basta para que el trabajador lo salte sin leer la imagen.
-    cancel_event: Option<HANDLE>,
 }
-// Los handles de Win32 no son Send/Sync según el crate, pero un evento
-// manual de cancelación solo se señala y se espera desde cualquier hilo.
-unsafe impl Send for Job {}
 
 fn is_cancelled(job: &Job) -> bool {
-    if job.cancelled.load(Ordering::Relaxed) {
-        return true;
-    }
-    if let Some(event) = job.cancel_event {
-        if !event.0.is_null() && unsafe { WaitForSingleObject(event, 0) }.0 == 0 {
-            return true;
-        }
-    }
-    false
+    job.cancelled.load(Ordering::Relaxed)
 }
 
 /// Estado compartido de la cola: trabajos pendientes, cuántos hay en
@@ -124,12 +67,137 @@ struct QueueState {
     worker_running: bool,
 }
 
+/// Reconocimiento de una captura: la producción usa `recognize_shot`;
+/// los tests, un reconocimiento falso con bloqueo propio.
+type Recognize = dyn Fn(&Shot) -> Result<String> + Send + Sync;
+
+/// Una cola con su propio hilo de trabajo. La producción usa una sola
+/// global (`queue()`, con `recognize_shot`); cada test crea la suya con
+/// un reconocimiento falso, así que ningún test puede bloquear ni
+/// consumir el trabajo de otro.
 struct Queue {
     state: Mutex<QueueState>,
     changed: Condvar,
+    recognize: Arc<Recognize>,
+    /// Cuántas veces se ha llamado a `done` de un `recognize_sync` de
+    /// esta cola: tras una parada, el llamador marca el trabajo antes
+    /// de volver, así que el trabajador lo salta y esto queda en 0.
+    #[cfg(test)]
+    sync_done: Arc<AtomicUsize>,
 }
 
-static QUEUE: OnceLock<Queue> = OnceLock::new();
+impl Queue {
+    fn new(recognize: impl Fn(&Shot) -> Result<String> + Send + Sync + 'static) -> Self {
+        Self {
+            state: Mutex::new(QueueState { jobs: VecDeque::new(), pending: 0, worker_running: false }),
+            changed: Condvar::new(),
+            recognize: Arc::new(recognize),
+            #[cfg(test)]
+            sync_done: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    /// Encola un trabajo y devuelve el asa para cancelarlo si aún está
+    /// en espera. Arranca el hilo de trabajo si estaba cerrado.
+    fn enqueue(self: &Arc<Self>, shot: Arc<Shot>, done: Box<dyn FnOnce(Result<String>) + Send>) -> Cancel {
+        let flag = Arc::new(AtomicBool::new(false));
+        let cancel = Cancel { flag: flag.clone() };
+        let mut state = self.state.lock().unwrap();
+        state.pending += 1;
+        state.jobs.push_back(Job { shot, done, cancelled: flag });
+        if !state.worker_running {
+            state.worker_running = true;
+            drop(state);
+            spawn_worker(self.clone());
+        } else {
+            drop(state);
+        }
+        self.changed.notify_all();
+        cancel
+    }
+
+    /// Encola un OCR sin esperar: `done` se ejecuta en el hilo de la cola
+    /// con el resultado. Los trabajos salen en orden de llegada. Solo lo
+    /// usan los tests, que encolan sobre su propia cola.
+    #[cfg(test)]
+    fn submit(self: &Arc<Self>, shot: Arc<Shot>, done: Box<dyn FnOnce(Result<String>) + Send>) -> Cancel {
+        self.enqueue(shot, done)
+    }
+
+    /// OCR por la cola, esperando su turno: para el hilo de respuesta de un
+    /// modelo sin visión, que no debe lanzar un segundo motor a la vez.
+    /// Devuelve «cancelado» en cuanto se pide la parada, sin sondear: espera
+    /// sobre el aviso registrado con `Stop` y sobre el resultado, y marca el
+    /// trabajo antes de volver, así que el trabajador lo salta (o descarta el
+    /// resultado) aunque el `Stop` se suelte a continuación.
+    fn recognize_sync(self: &Arc<Self>, shot: Arc<Shot>, stop: &crate::llm::Stop) -> Result<String> {
+        let slot: Arc<Mutex<Option<Result<String>>>> = Arc::new(Mutex::new(None));
+        let slot_in = slot.clone();
+        let waiter = stop.register_waiter();
+        let waiter_in = waiter.clone();
+        // Desregistra el aviso al salir por cualquier camino: `request`
+        // nunca lo señala tras cerrar este llamador.
+        struct WaiterGuard<'a> {
+            stop: &'a crate::llm::Stop,
+            waiter: std::sync::Arc<crate::llm::Waiter>,
+        }
+        impl Drop for WaiterGuard<'_> {
+            fn drop(&mut self) {
+                self.stop.unregister_waiter(&self.waiter);
+            }
+        }
+        let _guard = WaiterGuard { stop, waiter: waiter.clone() };
+        #[cfg(test)]
+        let done_calls = self.sync_done.clone();
+        let cancel = self.enqueue(shot, Box::new(move |r| {
+            #[cfg(test)]
+            done_calls.fetch_add(1, Ordering::Relaxed);
+            *slot_in.lock().unwrap() = Some(r);
+            waiter_in.notify();
+        }));
+        waiter.wait_until(|| slot.lock().unwrap().is_some() || stop.requested());
+        if stop.requested() {
+            cancel.request();
+            return Err(windows::core::Error::new(windows::core::HRESULT::from_win32(87), "cancelado"));
+        }
+        let taken = { slot.lock().unwrap().take() };
+        taken.unwrap_or_else(|| {
+            Err(windows::core::Error::new(windows::core::HRESULT::from_win32(87), "cancelado"))
+        })
+    }
+
+    #[cfg(test)]
+    fn pending(&self) -> usize {
+        self.state.lock().map(|s| s.pending).unwrap_or(0)
+    }
+
+    /// Espera a que no quede ningún trabajo, con plazo: en los tests un
+    /// bloqueo se convierte en fallo claro en vez de colgar la batería.
+    #[cfg(test)]
+    fn wait_idle_for(&self, deadline: Duration) -> bool {
+        let mut state = self.state.lock().unwrap();
+        let start = Instant::now();
+        while state.pending > 0 {
+            let remaining = deadline.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
+                return false;
+            }
+            let (next, timeout) = self.changed.wait_timeout(state, remaining).unwrap();
+            state = next;
+            if timeout.timed_out() && state.pending > 0 {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[cfg(test)]
+    fn sync_done_calls(&self) -> usize {
+        self.sync_done.load(Ordering::Relaxed)
+    }
+}
+
+static QUEUE: OnceLock<Arc<Queue>> = OnceLock::new();
 
 /// Tras tanto tiempo sin trabajo, el hilo de la cola se cierra y se
 /// vuelve a crear al necesitarlo. En tests, mucho menos: se comprueba
@@ -138,18 +206,17 @@ fn idle_timeout() -> Duration {
     if cfg!(test) { Duration::from_millis(50) } else { Duration::from_secs(5) }
 }
 
-fn queue() -> &'static Queue {
-    QUEUE.get_or_init(|| Queue {
-        state: Mutex::new(QueueState { jobs: VecDeque::new(), pending: 0, worker_running: false }),
-        changed: Condvar::new(),
-    })
+/// La cola global de producción: un solo hilo de OCR para todo el
+/// proceso, con `recognize_shot` como reconocimiento.
+fn queue() -> Arc<Queue> {
+    QUEUE.get_or_init(|| Arc::new(Queue::new(recognize_shot))).clone()
 }
 
-fn spawn_worker(queue: &'static Queue) {
+fn spawn_worker(queue: Arc<Queue>) {
     std::thread::spawn(move || worker_loop(queue));
 }
 
-fn worker_loop(queue: &'static Queue) {
+fn worker_loop(queue: Arc<Queue>) {
     loop {
         let job = {
             let mut state = queue.state.lock().unwrap();
@@ -170,20 +237,20 @@ fn worker_loop(queue: &'static Queue) {
         };
         let Some(job) = job else { return };
         if is_cancelled(&job) {
-            finish(queue, 1);
+            finish(&queue, 1);
             continue;
         }
-        let result = run_recognition(&job.shot);
+        let result = (queue.recognize)(&job.shot);
         if is_cancelled(&job) {
-            finish(queue, 1);
+            finish(&queue, 1);
             continue;
         }
         (job.done)(result);
-        finish(queue, 1);
+        finish(&queue, 1);
     }
 }
 
-fn finish(queue: &'static Queue, count: usize) {
+fn finish(queue: &Queue, count: usize) {
     let mut state = queue.state.lock().unwrap();
     state.pending = state.pending.saturating_sub(count);
     if state.pending == 0 {
@@ -203,102 +270,145 @@ impl Cancel {
     pub fn request(&self) {
         self.flag.store(true, Ordering::Relaxed);
     }
-}
 
-fn enqueue(shot: Arc<Shot>, done: Box<dyn FnOnce(Result<String>) + Send>, cancel_event: Option<HANDLE>) -> Cancel {
-    let flag = Arc::new(AtomicBool::new(false));
-    let cancel = Cancel { flag: flag.clone() };
-    let queue = queue();
-    let mut state = queue.state.lock().unwrap();
-    state.pending += 1;
-    state.jobs.push_back(Job { shot, done, cancelled: flag, cancel_event });
-    if !state.worker_running {
-        state.worker_running = true;
-        drop(state);
-        spawn_worker(queue);
-    } else {
-        drop(state);
+    #[cfg(test)]
+    pub fn requested(&self) -> bool {
+        self.flag.load(Ordering::Relaxed)
     }
-    queue.changed.notify_all();
-    cancel
 }
 
 /// Encola un OCR sin esperar: `done` se ejecuta en el hilo de la cola
 /// con el resultado. Los trabajos salen en orden de llegada. Devuelve
 /// el asa para cancelar el trabajo si aún está en espera.
 pub fn submit(shot: Arc<Shot>, done: Box<dyn FnOnce(Result<String>) + Send>) -> Cancel {
-    enqueue(shot, done, None)
+    queue().enqueue(shot, done)
 }
 
 /// OCR por la cola, esperando su turno: para el hilo de respuesta de un
 /// modelo sin visión, que no debe lanzar un segundo motor a la vez.
 /// Devuelve «cancelado» en cuanto se pide la parada, sin sondear: espera
-/// sobre los eventos de resultado y de cancelación.
+/// sobre el aviso registrado con `Stop` y sobre el resultado, y marca el
+/// trabajo antes de volver, así que el trabajador lo salta (o descarta el
+/// resultado) aunque el `Stop` se suelte a continuación.
 pub fn recognize_shot_sync(shot: Arc<Shot>, stop: &crate::llm::Stop) -> Result<String> {
-    let result_event = match unsafe { CreateEventW(None, true, false, None) } {
-        Ok(e) => e,
-        Err(_) => {
-            return Err(windows::core::Error::new(windows::core::HRESULT::from_win32(87), "cancelado"));
-        }
-    };
-    let slot: Arc<Mutex<Option<Result<String>>>> = Arc::new(Mutex::new(None));
-    let slot_in = slot.clone();
-    let result_event_raw = result_event.0 as usize;
-    enqueue(
-        shot,
-        Box::new(move |r| {
-            *slot_in.lock().unwrap() = Some(r);
-            unsafe {
-                let _ = SetEvent(HANDLE(result_event_raw as *mut std::ffi::c_void));
-            }
-        }),
-        if stop.cancel_handle().0.is_null() { None } else { Some(stop.cancel_handle()) },
-    );
-    let outcome = unsafe {
-        if stop.cancel_handle().0.is_null() {
-            match WaitForSingleObject(result_event, INFINITE).0 {
-                0 => Some(0),
-                _ => None,
-            }
-        } else {
-            match WaitForMultipleObjects(&[result_event, stop.cancel_handle()], false, INFINITE).0 {
-                0 => Some(0),
-                1 => Some(1),
-                _ => None,
-            }
-        }
-    };
-    unsafe {
-        let _ = CloseHandle(result_event);
-    }
-    match outcome {
-        Some(0) => slot.lock().unwrap().take().unwrap_or_else(|| {
-            Err(windows::core::Error::new(windows::core::HRESULT::from_win32(87), "cancelado"))
-        }),
-        _ => Err(windows::core::Error::new(windows::core::HRESULT::from_win32(87), "cancelado")),
-    }
+    queue().recognize_sync(shot, stop)
 }
 
 /// ¿Hay algún OCR en cola o en curso? La medida de memoria sondea el
 /// pico mientras es cierto y el reposo cuando deja de serlo.
 #[cfg(test)]
 pub fn busy() -> bool {
-    queue().state.lock().map(|s| s.pending > 0).unwrap_or(false)
+    queue().pending() > 0
 }
 
 /// Espera a que no quede ningún OCR en cola ni en curso: la medida de
 /// memoria lo usa para no muestrear con trabajos aún vivos.
 #[cfg(test)]
 pub fn wait_idle() {
-    let mut state = queue().state.lock().unwrap();
+    let queue = queue();
+    let mut state = queue.state.lock().unwrap();
     while state.pending > 0 {
-        state = queue().changed.wait(state).unwrap();
+        state = queue.changed.wait(state).unwrap();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::mpsc;
+
+    /// Plazo máximo de toda espera de estos tests: un bloqueo se
+    /// convierte en fallo claro en vez de colgar la batería.
+    const TEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+    /// Bloqueo propio de cada test: el reconocimiento falso entra aquí
+    /// y espera a que el test lo libere. Cada entrada necesita su
+    /// propia liberación: la primera libera el primer trabajo y la
+    /// segunda, uno que entra después.
+    struct Block {
+        state: Mutex<BlockState>,
+        cv: Condvar,
+    }
+    struct BlockState {
+        entered: usize,
+        released: usize,
+    }
+    impl Block {
+        fn new() -> Arc<Self> {
+            Arc::new(Block { state: Mutex::new(BlockState { entered: 0, released: 0 }), cv: Condvar::new() })
+        }
+        fn gate_timeout() -> windows::core::Error {
+            windows::core::Error::new(windows::core::HRESULT::from_win32(87), "bloqueo de test agotado")
+        }
+        fn recognize(&self, _shot: &Shot) -> Result<String> {
+            let mut s = self.state.lock().unwrap();
+            s.entered += 1;
+            let mine = s.entered;
+            self.cv.notify_all();
+            let deadline = Instant::now() + TEST_TIMEOUT;
+            while s.released < mine {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(Self::gate_timeout());
+                }
+                let (next, timeout) = self.cv.wait_timeout(s, remaining).unwrap();
+                s = next;
+                if timeout.timed_out() && s.released < mine {
+                    return Err(Self::gate_timeout());
+                }
+            }
+            Ok("gated".to_string())
+        }
+        fn wait_entered(&self, n: usize) {
+            let deadline = Instant::now() + TEST_TIMEOUT;
+            let mut s = self.state.lock().unwrap();
+            while s.entered < n {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    panic!("el reconocimiento no entró en el bloqueo en 10 s (entradas: {})", s.entered);
+                }
+                let (next, timeout) = self.cv.wait_timeout(s, remaining).unwrap();
+                s = next;
+                if timeout.timed_out() && s.entered < n {
+                    panic!("el reconocimiento no entró en el bloqueo en 10 s (entradas: {})", s.entered);
+                }
+            }
+        }
+        fn release(&self) {
+            let mut s = self.state.lock().unwrap();
+            s.released += 1;
+            self.cv.notify_all();
+        }
+    }
+
+    /// Cola propia del test, con el reconocimiento falso de su `Block`.
+    fn test_queue(block: &Arc<Block>) -> Arc<Queue> {
+        let b = block.clone();
+        Arc::new(Queue::new(move |shot| b.recognize(shot)))
+    }
+
+    /// Cola propia del test sin bloqueo: reconoce sin esperar.
+    fn plain_queue() -> Arc<Queue> {
+        Arc::new(Queue::new(|_| Ok(String::new())))
+    }
+
+    fn assert_idle(queue: &Queue) {
+        assert!(queue.wait_idle_for(TEST_TIMEOUT), "la cola no quedó vacía en 10 s");
+    }
+
+    /// Ejecuta `recognize_sync` en un hilo y entrega el resultado por
+    /// canal con plazo: un bloqueo se convierte en fallo, no en espera.
+    fn run_sync(queue: Arc<Queue>, shot: Arc<Shot>, stop: Arc<crate::llm::Stop>) -> mpsc::Receiver<Result<String>> {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(queue.recognize_sync(shot, &stop));
+        });
+        rx
+    }
+
+    fn recv_sync(rx: mpsc::Receiver<Result<String>>) -> Result<String> {
+        rx.recv_timeout(TEST_TIMEOUT).expect("recognize_sync no devolvió en 10 s")
+    }
     #[test]
     fn recognize_shot_usa_el_full_guardado_tras_soltar_el_bgra() {
         // Tras `preserve_full_async` + `wait_preserve` el BGRA ya se
@@ -339,57 +449,219 @@ mod tests {
 
     #[test]
     fn cancel_queued_job_skips_it_without_running_done() {
-        arm_gate();
+        let block = Block::new();
+        let queue = test_queue(&block);
         let first_done = Arc::new(AtomicBool::new(false));
         let first = first_done.clone();
-        submit(dummy_shot(), Box::new(move |r| {
+        queue.submit(dummy_shot(), Box::new(move |r| {
             assert_eq!(r.unwrap(), "gated");
             first.store(true, Ordering::Relaxed);
         }));
-        // El primero está bloqueado en la compuerta; el segundo queda en espera.
-        std::thread::sleep(Duration::from_millis(100));
+        // El primero está bloqueado en el bloqueo; el segundo queda en espera.
+        block.wait_entered(1);
         let second_done = Arc::new(AtomicBool::new(false));
         let second = second_done.clone();
-        let cancel = submit(dummy_shot(), Box::new(move |_| second.store(true, Ordering::Relaxed)));
+        let cancel = queue.submit(dummy_shot(), Box::new(move |_| second.store(true, Ordering::Relaxed)));
         cancel.request();
-        release_gate();
-        wait_idle();
+        block.release();
+        assert_idle(&queue);
         assert!(first_done.load(Ordering::Relaxed), "el primero sí se entrega");
         assert!(!second_done.load(Ordering::Relaxed), "el cancelado en espera no se ejecuta");
     }
 
     #[test]
     fn sync_returns_cancelled_as_soon_as_stop_is_requested() {
-        arm_gate();
+        let block = Block::new();
+        let queue = test_queue(&block);
         // Bloquea al trabajador con un primer trabajo para que el sync quede en cola.
-        let _first = submit(dummy_shot(), Box::new(|_| {}));
-        std::thread::sleep(Duration::from_millis(100));
+        queue.submit(dummy_shot(), Box::new(|_| {}));
+        block.wait_entered(1);
         let stop = Arc::new(crate::llm::Stop::new());
-        let stop_in = stop.clone();
-        let shot = dummy_shot();
-        let handle = std::thread::spawn(move || recognize_shot_sync(shot, &stop_in));
-        std::thread::sleep(Duration::from_millis(100));
+        let rx = run_sync(queue.clone(), dummy_shot(), stop.clone());
+        std::thread::sleep(Duration::from_millis(100)); // el sync ya está en cola
         stop.request();
-        let started = std::time::Instant::now();
-        let result = handle.join().unwrap();
+        let started = Instant::now();
+        let result = recv_sync(rx);
         assert!(started.elapsed() < Duration::from_secs(2), "debe despertar al pedir la parada");
         assert_eq!(result.unwrap_err().message(), "cancelado");
-        release_gate();
-        wait_idle();
+        block.release();
+        assert_idle(&queue);
+        assert_eq!(queue.sync_done_calls(), 0);
+    }
+
+    #[test]
+    fn stop_in_progress_does_not_signal_reused_events() {
+        use windows::Win32::{
+            Foundation::{CloseHandle, HANDLE},
+            System::Threading::{CreateEventW, WaitForSingleObject},
+        };
+        let block = Block::new();
+        let queue = test_queue(&block);
+        let stop = Arc::new(crate::llm::Stop::new());
+        let rx = run_sync(queue.clone(), dummy_shot(), stop.clone());
+        // El trabajador ya está dentro del bloqueo.
+        block.wait_entered(1);
+        stop.request();
+        let started = Instant::now();
+        let result = recv_sync(rx);
+        assert!(started.elapsed() < Duration::from_secs(2), "debe despertar al pedir la parada");
+        assert_eq!(result.unwrap_err().message(), "cancelado");
+        // Se suelta el `Stop`: sus handles quedan libres para reutilizarse.
+        drop(stop);
+        let mut events: Vec<HANDLE> = Vec::new();
+        for _ in 0..1024 {
+            events.push(unsafe { CreateEventW(None, true, false, None).expect("evento de prueba") });
+        }
+        block.release();
+        assert_idle(&queue);
+        // Al volver de la parada, el trabajo ya quedó marcado: el
+        // trabajador lo salta y `done` no se llama tras soltar el `Stop`.
+        assert_eq!(queue.sync_done_calls(), 0, "done se llamó tras la parada");
+        for e in &events {
+            assert_ne!(unsafe { WaitForSingleObject(*e, 0) }.0, 0, "un evento nuevo quedó señalado tras la parada");
+        }
+        for e in events {
+            unsafe {
+                let _ = CloseHandle(e);
+            }
+        }
+    }
+
+    #[test]
+    fn stop_queued_job_does_not_run_after_stop_dropped() {
+        let block = Block::new();
+        let queue = test_queue(&block);
+        queue.submit(dummy_shot(), Box::new(|_| {}));
+        block.wait_entered(1); // el trabajador está ocupado
+        let stop = Arc::new(crate::llm::Stop::new());
+        let rx = run_sync(queue.clone(), dummy_shot(), stop.clone());
+        std::thread::sleep(Duration::from_millis(100)); // el sync ya está en cola
+        stop.request();
+        let started = Instant::now();
+        let result = recv_sync(rx);
+        assert!(started.elapsed() < Duration::from_secs(2), "debe despertar al pedir la parada");
+        assert_eq!(result.unwrap_err().message(), "cancelado");
+        drop(stop);
+        block.release(); // el primero termina
+        std::thread::sleep(Duration::from_millis(150));
+        // Si el cancelado se hubiera colado, el trabajador quedaría
+        // bloqueado en la segunda entrada y la cola seguiría pendiente.
+        assert_eq!(queue.pending(), 0, "el trabajo en espera cancelado se ejecutó tras soltar el Stop");
+        block.release(); // segunda liberación: deja salir a quien haya entrado
+        assert_idle(&queue);
+        assert_eq!(queue.sync_done_calls(), 0);
+    }
+
+    fn process_handle_count() -> u32 {
+        use windows::Win32::{Foundation::{BOOL, HANDLE}, System::Threading::GetCurrentProcess};
+        extern "system" {
+            fn GetProcessHandleCount(hprocess: HANDLE, pdwhandlecount: *mut u32) -> BOOL;
+        }
+        let mut n = 0u32;
+        unsafe {
+            let _ = GetProcessHandleCount(GetCurrentProcess(), &mut n);
+        }
+        n
+    }
+
+    /// Lee el conteo de handles del proceso hasta que se estabiliza
+    /// (cinco lecturas iguales seguidas, 20 ms de separación): en la
+    /// batería en paralelo, otros tests abren y cierran handles y una
+    /// sola lectura mediría ruido ajeno, no una fuga de la cola.
+    fn stable_handle_count() -> u32 {
+        let mut last = process_handle_count();
+        let mut same = 1usize;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+            let n = process_handle_count();
+            if n == last {
+                same += 1;
+                if same >= 5 {
+                    return n;
+                }
+            } else {
+                last = n;
+                same = 1;
+            }
+        }
+        last
+    }
+
+    #[test]
+    fn two_hundred_stops_at_random_moments_leak_no_handles() {
+        // Calentamiento: un sync completo con bloqueo, para que la línea
+        // base no mida la primera creación del hilo de la cola.
+        {
+            let block = Block::new();
+            let queue = test_queue(&block);
+            let rx = run_sync(queue.clone(), dummy_shot(), Arc::new(crate::llm::Stop::new()));
+            block.wait_entered(1);
+            block.release();
+            assert_eq!(recv_sync(rx).unwrap(), "gated");
+            assert_idle(&queue);
+        }
+        // Calentamiento con parada: la primera `request` + `drop` puede
+        // abrir handles del arnés que no deben contar como fuga.
+        {
+            let block = Block::new();
+            let queue = test_queue(&block);
+            let stop = Arc::new(crate::llm::Stop::new());
+            let rx = run_sync(queue.clone(), dummy_shot(), stop.clone());
+            block.wait_entered(1);
+            stop.request();
+            assert_eq!(recv_sync(rx).unwrap_err().message(), "cancelado");
+            drop(stop);
+            block.release();
+            assert_idle(&queue);
+        }
+        let handles_before = stable_handle_count();
+        let mut rng: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next_delay = move || {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (rng >> 33) % 6
+        };
+        for _ in 0..200 {
+            // Cola y bloqueo propios de cada parada: nada se comparte
+            // entre iteraciones.
+            let block = Block::new();
+            let queue = test_queue(&block);
+            let stop = Arc::new(crate::llm::Stop::new());
+            let rx = run_sync(queue.clone(), dummy_shot(), stop.clone());
+            std::thread::sleep(Duration::from_millis(next_delay()));
+            stop.request();
+            assert_eq!(recv_sync(rx).unwrap_err().message(), "cancelado");
+            drop(stop);
+            block.release();
+            assert_idle(&queue);
+            assert_eq!(queue.sync_done_calls(), 0, "done se llamó tras una parada");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        let handles_after = stable_handle_count();
+        eprintln!("200 paradas OCR: handles {handles_before} -> {handles_after} (delta {:+})", handles_after as i64 - handles_before as i64);
+        assert!(handles_after as i64 - handles_before as i64 <= 10, "handles {handles_before} -> {handles_after}");
     }
 
     #[test]
     fn worker_restarts_after_idle_shutdown() {
-        // Drena la cola y espera a que el hilo se cierre por inactividad.
-        wait_idle();
-        std::thread::sleep(Duration::from_millis(200));
+        // Cola propia, sin bloqueo: el hilo se cierra por inactividad y
+        // se recrea al llegar el siguiente trabajo.
+        let queue = plain_queue();
         let done = Arc::new(AtomicBool::new(false));
         let flag = done.clone();
-        submit(dummy_shot(), Box::new(move |r| {
+        queue.submit(dummy_shot(), Box::new(move |r| {
             assert!(r.is_ok());
             flag.store(true, Ordering::Relaxed);
         }));
-        wait_idle();
-        assert!(done.load(Ordering::Relaxed), "un trabajo tras el cierre recrea el hilo");
+        assert_idle(&queue);
+        std::thread::sleep(Duration::from_millis(200)); // el hilo se cierra por inactividad (50 ms en tests)
+        let done2 = Arc::new(AtomicBool::new(false));
+        let flag2 = done2.clone();
+        queue.submit(dummy_shot(), Box::new(move |r| {
+            assert!(r.is_ok());
+            flag2.store(true, Ordering::Relaxed);
+        }));
+        assert_idle(&queue);
+        assert!(done.load(Ordering::Relaxed) && done2.load(Ordering::Relaxed), "un trabajo tras el cierre recrea el hilo");
     }
 }

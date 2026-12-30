@@ -12,7 +12,7 @@ use std::{
     ffi::c_void,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
     },
     time::Instant,
 };
@@ -391,6 +391,45 @@ fn handle(h: *mut c_void) -> Result<Handle, String> {
     }
 }
 
+/// Aviso registrado con un `Stop`: `request` lo despierta. Quien espera
+/// comprueba su condición con el cerrojo del aviso tomado, así que un
+/// aviso entre la comprobación y la espera no se pierde, sin sondear la
+/// bandera ni usar handles de Win32 que otro propietario pueda cerrar.
+pub struct Waiter {
+    /// Candado de aviso: `true` cuando `notify` lo ha despertado.
+    latch: Mutex<bool>,
+    cv: Condvar,
+}
+impl Waiter {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Waiter { latch: Mutex::new(false), cv: Condvar::new() })
+    }
+    /// Despierta a quien espera en este aviso.
+    pub fn notify(&self) {
+        let mut g = self.latch.lock().unwrap();
+        *g = true;
+        self.cv.notify_all();
+    }
+    /// Espera hasta que `check` sea cierto. La comprobación se hace
+    /// con el cerrojo del aviso tomado: si `notify` ya se produjo, su
+    /// efecto (bandera o resultado) se ve antes de dormir; si llega
+    /// después, despierta y se vuelve a comprobar.
+    pub fn wait_until(&self, mut check: impl FnMut() -> bool) {
+        let mut g = self.latch.lock().unwrap();
+        loop {
+            if check() {
+                return;
+            }
+            *g = false;
+            g = self.cv.wait(g).unwrap();
+            if !*g {
+                // Despertado sin aviso (espurio): se vuelve a comprobar.
+                continue;
+            }
+        }
+    }
+}
+
 /// Cancelación compartida entre el hilo que hace la petición y el hilo
 /// de interfaz que pulsa «Parar».
 ///
@@ -398,41 +437,48 @@ fn handle(h: *mut c_void) -> Result<Handle, String> {
 /// `WinHttpSetStatusCallback` y las llamadas devuelven de inmediato,
 /// así que el hilo de la petición espera sobre un evento auto-reiniciable
 /// y puede despertar en cuanto se pide la parada. `request` solo marca
-/// la bandera y señala el evento de la petición en curso (si lo hay):
-/// nunca toca los handles de WinHTTP, que solo cierra el hilo de la
-/// petición. El cerrojo protege el evento registrado: al desregistrarlo
-/// (al cerrar) ninguna señal posterior puede caer sobre un handle
-/// ya cerrado, y el evento se cierra solo tras `HANDLE_CLOSING`.
+/// la bandera, señala el evento de la petición en curso (si lo hay) y
+/// despierta los avisos registrados: nunca toca los handles de WinHTTP,
+/// que solo cierra el hilo de la petición. El cerrojo protege el evento
+/// registrado: al desregistrarlo (al cerrar) ninguna señal posterior
+/// puede caer sobre un handle ya cerrado, y el evento se cierra solo
+/// tras `HANDLE_CLOSING`. Los avisos son memoria compartida (`Arc`), sin
+/// handle que cerrar, así que pueden sobrevivir al `Stop` sin riesgo.
 pub struct Stop {
     requested: AtomicBool,
     event: Mutex<Option<HANDLE>>,
-    /// Evento manual de cancelación, señalado al pedir la parada: quien
-    /// espera (p. ej. la cola de OCR) despierta sin sondear la bandera.
-    cancel: HANDLE,
+    waiters: Mutex<Vec<Arc<Waiter>>>,
 }
 impl Stop {
     pub fn new() -> Self {
         // Sin evento inicial: el de la petición lo registra `set_event`
         // y lo desregistra/cierra el guard al terminar. Crear uno aquí
         // lo perdería `set_event` al sobrescribirlo sin cerrarlo.
-        let cancel = unsafe { CreateEventW(None, true, false, None) }.unwrap_or_default();
-        Self { requested: AtomicBool::new(false), event: Mutex::new(None), cancel }
-    }
-    /// Evento manual de cancelación (puede ser nulo si su creación falló).
-    pub fn cancel_handle(&self) -> HANDLE {
-        self.cancel
+        Self { requested: AtomicBool::new(false), event: Mutex::new(None), waiters: Mutex::new(Vec::new()) }
     }
     pub fn requested(&self) -> bool {
         self.requested.load(Ordering::Relaxed)
     }
-    /// Pide la parada: marca la bandera y señala el evento en curso.
-    /// No espera a que la petición termine ni cierra ningún handle.
+    /// Registra un aviso: `request` lo despierta. Si la parada ya se
+    /// pidió, el llamador lo ve en su comprobación y no espera.
+    pub fn register_waiter(&self) -> Arc<Waiter> {
+        let w = Waiter::new();
+        self.waiters.lock().unwrap().push(w.clone());
+        w
+    }
+    /// Desregistra un aviso: a partir de aquí `request` ya no lo
+    /// despierta.
+    pub fn unregister_waiter(&self, waiter: &Arc<Waiter>) {
+        self.waiters.lock().unwrap().retain(|w| !Arc::ptr_eq(w, waiter));
+    }
+    /// Pide la parada: marca la bandera, despierta los avisos y señala
+    /// el evento en curso. No espera a que la petición termine ni
+    /// cierra ningún handle.
     pub fn request(&self) {
         self.requested.store(true, Ordering::Relaxed);
-        if !self.cancel.0.is_null() {
-            unsafe {
-                let _ = SetEvent(self.cancel);
-            }
+        let waiters = self.waiters.lock().unwrap().clone();
+        for w in &waiters {
+            w.notify();
         }
         let guard = self.event.lock().unwrap();
         if let Some(e) = *guard {
@@ -456,11 +502,6 @@ impl Stop {
 }
 impl Drop for Stop {
     fn drop(&mut self) {
-        if !self.cancel.0.is_null() {
-            unsafe {
-                let _ = CloseHandle(self.cancel);
-            }
-        }
         if let Some(e) = self.event.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
             unsafe {
                 let _ = CloseHandle(e);

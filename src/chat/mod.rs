@@ -1197,6 +1197,35 @@ mod tests {
         let _ = std::fs::remove_dir_all(&data_dir);
     }
 
+    #[test]
+    fn stop_no_cancela_el_ocr_de_fondo() {
+        let (data_dir, _lock) = test_data_dir("stop-keeps-ocr");
+        let hwnd = open(HWND::default(), Conversation::new(), Arc::new(Shot::new(synthetic_image(480, 240))), None).expect("chat abierto");
+        unsafe {
+            let _ = SetWindowPos(hwnd, None, -2000, -2000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        // OCR de fondo propio y petición en curso: «Parar» debe parar
+        // solo la petición y dejar el OCR para que «Traducir» se ofrezca.
+        test_with(|c| {
+            c.ocr_cancel = Some(crate::ocr::submit(
+                Arc::new(Shot::new(Image { w: 4, h: 4, px: vec![0; 64] })),
+                Box::new(|_| {}),
+            ));
+        });
+        let stop_arc = Arc::new(crate::llm::Stop::new());
+        test_with(|c| c.cancel = Some(stop_arc.clone()));
+        stop(hwnd);
+        assert!(stop_arc.requested(), "la petición en curso se detiene");
+        assert_eq!(test_with(|c| c.cancel.is_none()), Some(true), "la petición se da por terminada");
+        assert_eq!(
+            test_with(|c| c.ocr_cancel.as_ref().is_some_and(|f| !f.requested())),
+            Some(true),
+            "el OCR de fondo no se cancela al parar la respuesta"
+        );
+        destroy_current();
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
     /// Muestra de memoria/handles del proceso, en MiB para memoria.
     #[derive(Debug, Clone, Copy)]
     struct MemSample {

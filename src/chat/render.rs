@@ -247,18 +247,15 @@ pub(super) fn finish(hwnd: HWND, stopped: bool) {
 }
 
 pub(super) fn stop(hwnd: HWND) {
-    let running = with(hwnd, |c| {
-        if let Some(f) = &c.ocr_cancel {
+    // Solo la respuesta en curso: el OCR de fondo sigue, para que
+    // «Traducir» pueda ofrecerse. Se cancela al cerrar la ventana o al
+    // cambiar de captura, vía `cancel_ocr`.
+    let running = with(hwnd, |c| match &c.cancel {
+        Some(f) => {
             f.request();
+            true
         }
-        c.ocr_cancel = None;
-        match &c.cancel {
-            Some(f) => {
-                f.request();
-                true
-            }
-            None => false,
-        }
+        None => false,
     });
     if running == Some(true) {
         finish(hwnd, true);

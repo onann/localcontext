@@ -10,8 +10,9 @@ Uso: python tools\\e2e.py target\\release\\localcompanion.exe [--portapapeles]
 
 Con `--portapapeles` (por defecto desactivado: toca el portapapeles del
 usuario) «Copiar» se comprueba leyendo `CF_DIB` y «PNG» y comparando
-dimensiones y esquinas. Sin él, «Copiar» solo se comprueba presente y
-activado.
+dimensiones y esquinas. Sin él, «Copiar» y «Copiar todo» solo se comprueban
+presentes y activados: ningún clic ni envío del guion escribe en el
+portapapeles del usuario.
 
 Aviso: abre ventanas y toma el foco; dura menos de un minuto en la
 práctica (límite global de 240 s).
@@ -335,6 +336,12 @@ if '--selftest-dialogo' not in sys.argv[1:]:
     def mem(tag):
         m=MC();m.cb=C.sizeof(m);C.WinDLL('psapi').GetProcessMemoryInfo(C.c_void_p(int(app._handle)),C.byref(m),m.cb);print(f'memoria {tag}: WS {m.x1/1048576:.1f} MB, privada {m.priv/1048576:.1f} MB, pico privada {m.x7/1048576:.1f} MB (PeakPagefileUsage)')
     mem('reposo')
+def refresh_main():
+    # Tras cada reinicio de `app` el HWND de la instancia anterior queda
+    # obsoleto: `capture()` y la bandeja deben usar siempre la actual.
+    global main
+    main=wait(lambda:find_one('LocalCompanionMain','LocalCompanion-test'))
+    return main
 ov=lambda:find_one('LocalCompanionOverlay')
 def chat():
     # La más alta visible en orden Z: una cerrada sin borrador queda
@@ -418,6 +425,16 @@ def children(h,cls):
         if not nxt:return out
         out.append(nxt);prev=nxt
 def by_text(h,cls,text):return next((c for c in children(h,cls) if txt(c)==text),None)
+def click_by_text(h,cls,text,cid=None):
+    # Pulsado por texto con guarda: si `by_text` no encuentra el botón
+    # se registra FAIL y se sigue (no se envía nada a un HWND nulo).
+    b=by_text(h,cls,text)
+    if not b:
+        check(f'pulsar {text!r} localizado',False,f'{cls} en {h} sin texto {text!r}')
+        return False
+    if cid is None:cid=u.GetDlgCtrlID(b)
+    u.PostMessageW(h,WM_COMMAND,BN_CLICKED<<16|int(cid),b)
+    return True
 def window_owner(h):return u.GetWindow(h,GW_OWNER)
 def class_of(h):
     buf=C.create_unicode_buffer(256);u.GetClassNameW(h,buf,256);return buf.value
@@ -872,10 +889,23 @@ try:
     check('texto: petición de lectura sin tools y con SIN_TEXTO',wait(lambda:len(reqs)>n and 'tools' not in reqs[-1] and 'SIN_TEXTO' in json.dumps(reqs[-1])) and 'tools' not in reqs[-1] and 'SIN_TEXTO' in json.dumps(reqs[-1]),reqs[n:] if len(reqs)>n else 'sin petición')
     check('texto: la lectura de la IA aparece rotulada',wait(lambda:'Lectura de la IA' in text_view_text() and 'Seat Ibiza' in text_view_text()),text_view_text())
     check('texto: «SIN_TEXTO» no se ve nunca',wait(lambda:'Lectura de la IA' in text_view_text()) and 'SIN_TEXTO' not in text_view_text(),text_view_text())
-    u.PostMessageW(chat(),WM_COMMAND,BN_CLICKED<<16|ID_TEXT_COPY_ALL,by_text(chat(),'Button','Copiar todo'))
-    check('texto: «Copiar todo» no sale de la vista',wait(lambda:text_view_visible()))
-    u.PostMessageW(chat(),WM_COMMAND,BN_CLICKED<<16|ID_TEXT_BACK,by_text(chat(),'Button','Volver'))
-    check('texto: «Volver» restaura conversación y borrador',wait(lambda:u.IsWindowVisible(inp())) and view()==view_before and txt(inp())=='borrador ficticio',view())
+    if CLIPBOARD:
+        click_by_text(chat(),'Button','Copiar todo',ID_TEXT_COPY_ALL)
+        check('texto: «Copiar todo» no sale de la vista',wait(lambda:text_view_visible()))
+    else:
+        # Sin --portapapeles no se pulsa: solo presencia, visibilidad y
+        # activado, sin escribir en el portapapeles del usuario.
+        copy_all_btn=next((c for c in children(chat(),'Button') if u.GetDlgCtrlID(c)==ID_TEXT_COPY_ALL),None)
+        check('texto: «Copiar todo» presente, visible y activado (sin pulsar)',bool(copy_all_btn) and u.IsWindowVisible(copy_all_btn) and u.IsWindowEnabled(copy_all_btn),f'btn={copy_all_btn}')
+    click_by_text(chat(),'Button','Volver',ID_TEXT_BACK)
+    def volver_visible():
+        i=inp()
+        return bool(i) and u.IsWindowVisible(i)
+    check('texto: «Volver» hace visible la caja',wait(volver_visible),f'caja={inp()!r}')
+    def volver_textos():
+        i=inp()
+        return bool(i) and view()==view_before and txt(i)=='borrador ficticio'
+    check('texto: «Volver» restaura conversación y borrador',wait(volver_textos),f'vista={view()!r} esperada={view_before!r} caja={(txt(inp()) if inp() else None)!r} esperada={"borrador ficticio"!r}')
     conf('vs');capture();check('respuesta con enlace de palabra clave',wait(lambda:'Visual Studio' in view() and idle()),view())
     # El destino del enlace «Visual Studio» no se lee aquí (callback
     # EDITSTREAM entre procesos); lo cubre el test de Rust citado arriba.
@@ -958,12 +988,12 @@ try:
     if st_lang:
         time.sleep(.5)
         check('idioma: combo de idioma localizado',set_language(st_lang,'English'))
-        u.PostMessageW(st_lang,WM_COMMAND,1,by_text(st_lang,'Button','Guardar'))
+        click_by_text(st_lang,'Button','Guardar',1)
         check('idioma: Guardar cierra Ajustes',wait(lambda:not find_one('LocalCompanionSettings')))
         check('idioma: Guardar guarda ui_language=en',read_cfg().get('ui_language')=='en',str(read_cfg().get('ui_language')))
         check('idioma en: botones del chat en inglés sin reiniciar',wait(lambda:vis() and {'Send','Save','Save as…','Copy','New screenshot'}<=set(txt(b) for b in children(chat(),'Button'))),str([txt(b) for b in children(chat(),'Button')] if vis() else None))
     p=C.POINTER(C.c_char);u.PostMessageW(main,WM_DESTROY,0,0);check('sale limpia',wait(lambda:app.poll()==0))
-    conf('');app=subprocess.Popen([exe],env={**os.environ,'LOCALCOMPANION_DATA':data});st=wait(lambda:find_one('LocalCompanionSettings'));check('sin modelo abre Ajustes',st);time.sleep(.8);shot(st,'settings.png')
+    conf('');app=subprocess.Popen([exe],env={**os.environ,'LOCALCOMPANION_DATA':data});refresh_main();st=wait(lambda:find_one('LocalCompanionSettings'));check('sin modelo abre Ajustes',st);time.sleep(.8);shot(st,'settings.png')
     model=wait(lambda:model_combo(st))
     # El servidor simulado devuelve 5 modelos (vis, txt, decl, falso,
     # unv); se exige el recuento exacto, no solo «al menos 3». Si el
@@ -975,55 +1005,61 @@ try:
     for name,exp in [('vis','Tiene visión'),('txt','Visión sin confirmar'),('decl','Visión sin confirmar')]:
         set_model(st,name)
         check(f'ajustes: visión declarada de {name}',wait(lambda exp=exp:card_title(st)==exp),card_title(st))
-    check_btn=by_text(st,'Button','Comprobar');before=read_cfg();set_model(st,'vis');u.PostMessageW(st,WM_COMMAND,ID_CHECK,check_btn)
+    check_btn=by_text(st,'Button','Comprobar')
+    check('ajustes: botón Comprobar localizado',bool(check_btn))
+    before=read_cfg();set_model(st,'vis')
+    if check_btn:u.PostMessageW(st,WM_COMMAND,ID_CHECK,check_btn)
     check('ajustes: Comprobar vis = sí',wait(lambda:card_title(st)=='Tiene visión'),card_title(st))
     after=read_cfg();ep=after.get('endpoint','')
     check('ajustes: Comprobar solo guarda vision_checked',all(after.get(k)==v for k,v in before.items() if k!='vision_checked') and after.get('vision_checked',{}).get(f'{ep}|vis') is True,f'{before} -> {after}')
-    set_model(st,'txt');u.PostMessageW(st,WM_COMMAND,ID_CHECK,check_btn)
+    set_model(st,'txt')
+    if check_btn:u.PostMessageW(st,WM_COMMAND,ID_CHECK,check_btn)
     check('ajustes: Comprobar txt = no',wait(lambda:card_title(st)=='Sin visión'),card_title(st))
     check('ajustes: Comprobar txt guarda no',read_cfg().get('vision_checked',{}).get(f'{ep}|txt') is False,read_cfg().get('vision_checked'))
     before=read_cfg();model=wait(lambda:model_combo(st))
     if model:u.SendMessageW(model,WM_SETTEXT,0,C.create_unicode_buffer('locked'))
     else:check('ajustes: modelo locked tecleado',False,'combo de modelo no localizado')
-    time.sleep(.1);u.PostMessageW(st,WM_COMMAND,ID_CHECK,check_btn)
+    time.sleep(.1)
+    if check_btn:u.PostMessageW(st,WM_COMMAND,ID_CHECK,check_btn)
     # El 401 se avisa en la nota (STATIC) y la tarjeta queda sin confirmar,
     # sin escribir vision_checked para locked.
     check('ajustes: Comprobar locked 401 no cambia estado',wait(lambda:any('API key' in txt(c) for c in children(st,'STATIC')) and card_title(st)=='Visión sin confirmar' and read_cfg().get('vision_checked',{}).get(f'{ep}|locked') is None),f"tarjeta={card_title(st)} cfg={read_cfg().get('vision_checked')}")
     check('ajustes: Comprobar locked no guarda otros campos',all(read_cfg().get(k)==v for k,v in before.items() if k!='vision_checked'),read_cfg())
     # Reordenar buscadores: Camofox (id de «Subir» 107 = 100 + 3*2 + 1)
     # sube una vez y se guarda; el orden debe quedar en el config.json.
-    nav_b=by_text(st,'Button','Búsqueda web');u.PostMessageW(st,WM_COMMAND,32,nav_b);time.sleep(.3)
-    up_btn=next((c for c in children(st,'Button') if u.GetDlgCtrlID(c)==107),None)
-    check('ajustes: botón Subir de Camofox localizado',bool(up_btn))
+    ok_nav=click_by_text(st,'Button','Búsqueda web',32)
+    up_btn=wait(lambda:next((c for c in children(st,'Button') if u.GetDlgCtrlID(c)==107 and u.IsWindowVisible(c)),None))
+    check('ajustes: botón Subir de Camofox localizado y visible',bool(ok_nav and up_btn),f'nav={ok_nav} btn={up_btn}')
     if up_btn:u.PostMessageW(st,WM_COMMAND,107,up_btn)
     time.sleep(.3)
-    u.PostMessageW(st,WM_COMMAND,1,by_text(st,'Button','Guardar'))
+    click_by_text(st,'Button','Guardar',1)
     check('ajustes: Guardar cierra Ajustes tras reordenar',wait(lambda:not find_one('LocalCompanionSettings')))
     check('ajustes: reordenar guarda search_providers',[p['id'] for p in read_cfg().get('search_providers',[])]==['tavily','camofox','firecrawl'],str(read_cfg().get('search_providers')))
     saved_provs=read_cfg().get('search_providers',[])
     app.kill();wait(lambda:app.poll() is not None)
-    conf('',search_providers=saved_provs);app=subprocess.Popen([exe],env={**os.environ,'LOCALCOMPANION_DATA':data})
+    conf('',search_providers=saved_provs);app=subprocess.Popen([exe],env={**os.environ,'LOCALCOMPANION_DATA':data});refresh_main()
     st=wait(lambda:find_one('LocalCompanionSettings'));check('sin modelo reabre Ajustes tras reordenar',st);time.sleep(.5)
-    nav_b=by_text(st,'Button','Búsqueda web');u.PostMessageW(st,WM_COMMAND,32,nav_b);time.sleep(.3)
+    click_by_text(st,'Button','Búsqueda web',32);time.sleep(.3)
     def top_of(h):
         r=W.RECT();u.GetWindowRect(h,C.byref(r));return r.top
     heads=[]
     for c in children(st,'STATIC'):
+        if not u.IsWindowVisible(c):continue
         partes=txt(c).split('. ',1)
         if len(partes)==2 and partes[0].isdigit() and partes[1] in('Tavily','Firecrawl','Camofox'):heads.append(c)
     heads.sort(key=top_of)
     check('ajustes: orden de buscadores conservado al reabrir',[txt(h) for h in heads]==['1. Tavily','2. Camofox','3. Firecrawl'],str([txt(h) for h in heads]))
     # Registro de diagnóstico: interruptor en Captura, apagado por
     # defecto; al activar y guardar, el config lo refleja.
-    nav_b=by_text(st,'Button','Captura');u.PostMessageW(st,WM_COMMAND,31,nav_b);time.sleep(.3)
-    diag_btn=next((c for c in children(st,'Button') if u.GetDlgCtrlID(c)==ID_DIAG_ON),None)
-    check('diagnóstico: interruptor localizado en Captura',bool(diag_btn))
+    ok_nav=click_by_text(st,'Button','Captura y chat',31)
+    diag_btn=wait(lambda:next((c for c in children(st,'Button') if u.GetDlgCtrlID(c)==ID_DIAG_ON and u.IsWindowVisible(c)),None))
+    check('diagnóstico: interruptor localizado y visible en «Captura y chat»',bool(ok_nav and diag_btn),f'nav={ok_nav} btn={diag_btn}')
     if diag_btn:u.PostMessageW(st,WM_COMMAND,BN_CLICKED<<16|ID_DIAG_ON,diag_btn)
-    u.PostMessageW(st,WM_COMMAND,1,by_text(st,'Button','Guardar'))
+    click_by_text(st,'Button','Guardar',1)
     check('diagnóstico: Guardar cierra Ajustes',wait(lambda:not find_one('LocalCompanionSettings')))
     check('diagnóstico: Guardar guarda diagnostics_log',read_cfg().get('diagnostics_log') is True,read_cfg())
     app.kill();wait(lambda:app.poll() is not None)
-    conf('vis',diagnostics_log=True);app=subprocess.Popen([exe],env={**os.environ,'LOCALCOMPANION_DATA':data})
+    conf('vis',diagnostics_log=True);app=subprocess.Popen([exe],env={**os.environ,'LOCALCOMPANION_DATA':data});refresh_main()
     capture();check('diagnóstico: respuesta con registro activo',wait(lambda:idle()))
     diag_path=os.path.join(data,'diagnostico.log')
     def diag_last():
@@ -1049,18 +1085,27 @@ try:
     before=diag_last()
     conf('vis');capture();check('diagnóstico apagado: turno sin registro',wait(lambda:idle()) and diag_last()==before)
     # --- Varias consultas (encargo 3d, punto C) ---
-    # Preparado, no ejecutado en este encargo: solo `python -m py_compile`.
     def chats_visible():return [h for h in find_top('LocalCompanionChat') if u.IsWindowVisible(h)]
     def view_h(h):
         r=children(h,'RICHEDIT50W');return txt(r[0]) if r else ''
     def inp_h(h):return u.FindWindowExW(h,None,'Edit',None)
     def idle_h(h):
-        b=children(h,'Button');return bool(b) and txt(b[0])=='Enviar'
+        # Por ID (ID_SEND), no por el primer hijo: el orden de
+        # enumeración no se confunde con el de creación.
+        b=next((c for c in children(h,'Button') if u.GetDlgCtrlID(c)==ID_SEND),None)
+        return bool(b) and txt(b)=='Enviar'
     def rect_h(h):
         r=W.RECT();u.GetWindowRect(h,C.byref(r));return (r.left,r.top,r.right,r.bottom)
     def ask_h(h,t):
-        u.SendMessageW(inp_h(h),WM_SETTEXT,0,C.create_unicode_buffer(t));u.PostMessageW(h,WM_KEYDOWN,VK_RETURN,0)
-    def stop_h(h):u.PostMessageW(h,WM_COMMAND,ID_SEND,0)
+        # VK_RETURN lo atiende `input_proc` de la caja, no la ventana:
+        # hay que enviarlo a `inp_h(h)`, como hace `ask`.
+        i=inp_h(h)
+        if not i:return False
+        u.SendMessageW(i,WM_SETTEXT,0,C.create_unicode_buffer(t));u.PostMessageW(i,WM_KEYDOWN,VK_RETURN,0);return True
+    def stop_h(h):
+        b=next((c for c in children(h,'Button') if u.GetDlgCtrlID(c)==ID_SEND),None)
+        if not b:return False
+        u.PostMessageW(h,WM_COMMAND,BN_CLICKED<<16|ID_SEND,b);return True
     first=chat();view_first=view_h(first)
     conf('vis');n=len(reqs);capture(rect=R,close_prev=False)
     second=wait(lambda:next((h for h in chats_visible() if h!=first),None))
@@ -1074,21 +1119,33 @@ try:
     u.PostMessageW(main,WM_APP_CAPTURE,0,0);ov_open=wait(ov)
     check('varias: las ventanas se ocultan para capturar',bool(ov_open) and not any(u.IsWindowVisible(h) for h in find_top('LocalCompanionChat')),str(find_top('LocalCompanionChat')))
     if ov_open:u.PostMessageW(ov(),WM_KEYDOWN,VK_ESCAPE,0)
-    check('varias: al cancelar vuelven visibles y en su sitio',wait(lambda:not ov()) and all(u.IsWindowVisible(h) and rect_h(h)==r for h,r in rects_before.items()),str({h:rect_h(h) for h in rects_before}))
+    # `wait(lambda:not ov())` solo no basta: el selector se destruye
+    # antes de que `WM_APP_SHOT` restaure las ventanas. Se exige en el
+    # mismo predicado visibilidad y rectángulo de todas.
+    check('varias: al cancelar vuelven visibles y en su sitio',wait(lambda:not ov() and len(rects_before)==len(chats_visible()) and all(u.IsWindowVisible(h) and rect_h(h)==r for h,r in rects_before.items())),str({h:rect_h(h) for h in rects_before}))
     # «Parar» una no afecta a otra: con 'slow' ambas están
     # respondiendo; se para solo la segunda.
-    conf('slow');ask_h(second,'pregunta de la segunda');ask_h(first,'pregunta de la primera')
-    check('varias: ambas responden a la vez',wait(lambda:len(view_h(second))>400 and len(view_h(first))>400 and not idle_h(second) and not idle_h(first)))
+    conf('slow');len_antes={first:len(view_h(first)),second:len(view_h(second))}
+    ok_ask=ask_h(second,'pregunta de la segunda') and ask_h(first,'pregunta de la primera')
+    # La vista acumula turnos anteriores: se exige crecimiento desde
+    # antes de cada pregunta, no un total absoluto.
+    check('varias: ambas responden a la vez',ok_ask and wait(lambda:len(view_h(second))>len_antes[second]+400 and len(view_h(first))>len_antes[first]+400 and not idle_h(second) and not idle_h(first)))
     stop_h(second)
     check('varias: Parar detiene solo la segunda',wait(lambda:idle_h(second)) and not idle_h(first),f'segunda idle={idle_h(second)} primera idle={idle_h(first)}')
     stop_h(first);check('varias: Parar también detiene la primera',wait(lambda:idle_h(first)))
     # Límite de 8: se abren capturas hasta 8 visibles; la novena se
     # rechaza sin abrir ventana nueva ni tocar las existentes.
     while len(chats_visible())<8:
+        antes=len(chats_visible())
         conf('vis');capture(rect=R,close_prev=False)
+        if not wait(lambda:len(chats_visible())>antes,t=8):break
     check('varias: límite de 8 consultas abiertas',len(chats_visible())==8,str(len(chats_visible())))
-    hwnds_before=set(chats_visible());conf('vis');capture(rect=R,close_prev=False)
-    check('varias: la novena captura se rechaza',set(chats_visible())==hwnds_before,str(chats_visible()))
+    # La novena no pasa por `capture()`: con 8 abiertas `main` rechaza
+    # antes de abrir el selector, así que `capture()` esperaría 8 s a un
+    # overlay que no viene. Se envía `WM_APP_CAPTURE` directo y se
+    # exige que no aparezca overlay ni ventana nueva.
+    hwnds_before=set(chats_visible());conf('vis');u.PostMessageW(main,WM_APP_CAPTURE,0,0);time.sleep(1.0)
+    check('varias: la novena captura se rechaza',not ov() and set(chats_visible())==hwnds_before,str(chats_visible()))
     # «Cerrar todas» desde el submenú «Consultas abiertas» del menú
     # de la bandeja: ninguna visible y el historial intacto.
     n_convs=len(convs())

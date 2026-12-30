@@ -173,6 +173,10 @@ pub fn t(lang: LanguageCode, key: Key) -> &'static str {
             Key::TextNoVisionNote => "Small text in a photo may not be detected.",
             Key::TextAiFailed => "Could not read the text with the AI.",
             Key::TextReadingAi => "Reading with the AI…",
+            Key::TextActivate => "Activate",
+            Key::TextCopied => "Copied",
+            Key::TextCopyFailed => "Could not copy the text: {}",
+            Key::TextAiIncomplete => "The reading was cut short; it may be incomplete.",
             Key::Translate => "Translate",
             Key::TranslateTo => "Translate it to {}",
             Key::SavedIn => "Saved to {}",
@@ -341,6 +345,10 @@ pub fn t(lang: LanguageCode, key: Key) -> &'static str {
             Key::TextNoVisionNote => "El texto pequeño de una foto puede no salir.",
             Key::TextAiFailed => "No se pudo leer el texto con la IA.",
             Key::TextReadingAi => "Leyendo con la IA…",
+            Key::TextActivate => "Activar",
+            Key::TextCopied => "Copiado",
+            Key::TextCopyFailed => "No se pudo copiar el texto: {}",
+            Key::TextAiIncomplete => "La lectura quedó cortada; puede estar incompleta.",
             Key::Translate => "Traducir",
             Key::TranslateTo => "Tradúcelo al {}",
             Key::SavedIn => "Guardada en {}",
@@ -509,6 +517,10 @@ pub fn t(lang: LanguageCode, key: Key) -> &'static str {
             Key::TextNoVisionNote => "O texto pequeno dunha foto pode non saír.",
             Key::TextAiFailed => "Non se puido ler o texto coa IA.",
             Key::TextReadingAi => "Lendo coa IA…",
+            Key::TextActivate => "Activar",
+            Key::TextCopied => "Copiado",
+            Key::TextCopyFailed => "Non se puido copiar o texto: {}",
+            Key::TextAiIncomplete => "A lectura quedou cortada; pode estar incompleta.",
             Key::Translate => "Traducir",
             Key::TranslateTo => "Tradúceo ao {}",
             Key::SavedIn => "Gardada en {}",
@@ -804,6 +816,10 @@ pub enum Key {
     TextNoVisionNote,
     TextAiFailed,
     TextReadingAi,
+    TextActivate,
+    TextCopied,
+    TextCopyFailed,
+    TextAiIncomplete,
 }
 
 pub fn t_current(key: Key) -> &'static str {
@@ -946,7 +962,7 @@ mod tests {
             SettingsTitle, SettingsSave, SettingsCancel, Check, VisionHas, VisionNo, VisionUnconfirmedCard,
             CheckingCard, LanguageLabel, Unverified, CapturePrefix, CaptureNotSaved,
             ClipboardLockFailed, ComInitFailed, DialogFailed, ProviderStatus, SaveFailedGeneric, LanguageEnglish, LanguageSpanish, LanguageGalician,
-            NewCapture, Preparing, CaptureGone, ImageCopied, CopyImageFailed, QuestionPlaceholder, AskAboutThis, NoText, NoModelConfigured, SelectAreaRow, HistoryTitle, NoConversations, SettingsEllipsis, Autostart, ClearHistoryEllipsis, Exit, SaveAsDialogDefault, DestinationNotAbsolute, DestinationReadFailed, SaveFailedShort, EndpointUrlInvalid, ServerRedirect, ServerNeedsApiKey, ServerResponded, VisionCheckStopped, VisionCheckFailed, VisionCheckEmpty, SearchEmptyQuery, ProviderUnrecognized, ProviderNoResults, FirecrawlError, CamofoxDeadline, CamofoxNeedsKey, CamofoxNoTab, CamofoxNavFailed, CamofoxBlockedPage, CamofoxNoResults, CamofoxUnconfigured, NoSearchProvider, NavModel, NavCapture, NavSearch, ModelHelp, EndpointLabel, ApiKeyLabel, RefreshList, HotkeyHelp, HotkeyLabel, HotkeyExample, SendImageOn, VisionOcrHelp, BrowserSearchLabel, BrowserSearchHelp, WebHelp, OnlyQueryHelp, WebOn, OrderHelp, Ready, Disabled, MissingKey, MissingAddress, ProviderGeneric, MoveUp, MoveDown, KeyLabel, AddressLabel, AccessKeyOptional, CamofoxExample, EncryptApiKeyFailed, EncryptSearchKeyFailed, ActivateAtLeastOne, MissingKeyOrAddress, InvalidBrowserSearch, InvalidHotkeyNote, FetchingModels, EnterEndpointModelFirst, ConnectedModels, ModelsListFailed, VisionCheckNotSaved, SystemOption, SendImageSubtitle, ReadOcrSubtitle, PressCheckSubtitle, FirstCaptureSubtitle, ConsultingSubtitle, CheckedOrigin, DeclaredOrigin, ServerTextOnlyOrigin, SelectText, TextBack, TextCopyAll, TextOcrLabel, TextAiLabel, TextAiNote, TextNoText, TextNoVisionNote, TextAiFailed, TextReadingAi,
+            NewCapture, Preparing, CaptureGone, ImageCopied, CopyImageFailed, QuestionPlaceholder, AskAboutThis, NoText, NoModelConfigured, SelectAreaRow, HistoryTitle, NoConversations, SettingsEllipsis, Autostart, ClearHistoryEllipsis, Exit, SaveAsDialogDefault, DestinationNotAbsolute, DestinationReadFailed, SaveFailedShort, EndpointUrlInvalid, ServerRedirect, ServerNeedsApiKey, ServerResponded, VisionCheckStopped, VisionCheckFailed, VisionCheckEmpty, SearchEmptyQuery, ProviderUnrecognized, ProviderNoResults, FirecrawlError, CamofoxDeadline, CamofoxNeedsKey, CamofoxNoTab, CamofoxNavFailed, CamofoxBlockedPage, CamofoxNoResults, CamofoxUnconfigured, NoSearchProvider, NavModel, NavCapture, NavSearch, ModelHelp, EndpointLabel, ApiKeyLabel, RefreshList, HotkeyHelp, HotkeyLabel, HotkeyExample, SendImageOn, VisionOcrHelp, BrowserSearchLabel, BrowserSearchHelp, WebHelp, OnlyQueryHelp, WebOn, OrderHelp, Ready, Disabled, MissingKey, MissingAddress, ProviderGeneric, MoveUp, MoveDown, KeyLabel, AddressLabel, AccessKeyOptional, CamofoxExample, EncryptApiKeyFailed, EncryptSearchKeyFailed, ActivateAtLeastOne, MissingKeyOrAddress, InvalidBrowserSearch, InvalidHotkeyNote, FetchingModels, EnterEndpointModelFirst, ConnectedModels, ModelsListFailed, VisionCheckNotSaved, SystemOption, SendImageSubtitle, ReadOcrSubtitle, PressCheckSubtitle, FirstCaptureSubtitle, ConsultingSubtitle, CheckedOrigin, DeclaredOrigin, ServerTextOnlyOrigin, SelectText, TextBack, TextCopyAll, TextOcrLabel, TextAiLabel, TextAiNote, TextNoText, TextNoVisionNote, TextAiFailed, TextReadingAi, TextActivate, TextCopied, TextCopyFailed, TextAiIncomplete,
         ];
         for lang in [LanguageCode::En, LanguageCode::Es, LanguageCode::Gl] {
             for k in keys {

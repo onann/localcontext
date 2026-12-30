@@ -20,6 +20,8 @@ pub const WM_APP_CAPTURE_RESULT: u32 = WM_APP + 9;
 pub const WM_APP_TEXT_EVENT: u32 = WM_APP + 10;
 /// OCR de fondo de la vista de texto (LPARAM: `Box<(usize, Result<String, String>)>`).
 pub const WM_APP_TEXT_OCR: u32 = WM_APP + 11;
+/// Sonda de visión de la vista de texto (LPARAM: `Box<(usize, Option<bool>)>`).
+pub const WM_APP_TEXT_VISION: u32 = WM_APP + 12;
 
 // COLORREF es 0x00BBGGRR.
 pub const BG: COLORREF = COLORREF(0x201c1b);

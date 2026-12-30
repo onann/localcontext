@@ -52,6 +52,8 @@ pub enum TextEvent {
     Done(String),
     /// `SIN_TEXTO`: la IA no vio texto legible.
     NoText,
+    /// Lectura completa pero cortada por `finish_reason == "length"`.
+    Truncated(String),
     // El mensaje se conserva para diagnóstico y pruebas; la vista muestra
     // un aviso genérico sin borrar el OCR.
     #[allow(dead_code)]
@@ -61,12 +63,18 @@ pub enum TextEvent {
 /// Prompt medido: a ×2 bicúbico, «M SZ 320» salió bien en las 5 lecturas.
 const TRANSCRIBE_PROMPT: &str = "Transcribe todo el texto visible en la imagen, tal cual, una línea por elemento, incluidos rótulos, matrículas y texto pequeño. No describas ni traduzcas. Marca con ? cada carácter ilegible. Si no hay texto, responde solo: SIN_TEXTO";
 
+/// ¿Lo acumulado (ya recortado) es un prefijo de `SIN_TEXTO`, incluida la
+/// cadena completa? Mientras lo sea no se emite nada de la lectura.
+fn is_sin_texto_prefix(acc: &str) -> bool {
+    "SIN_TEXTO".starts_with(acc)
+}
+
 fn transcribe_body(cfg: &Config, image_url: &str) -> Value {
     json!({
         "model": cfg.model,
         "stream": true,
         "temperature": 0,
-        "max_tokens": 1024,
+        "max_tokens": 4096,
         "chat_template_kwargs": {"enable_thinking": false},
         "messages": [{"role": "user", "content": [
             {"type": "image_url", "image_url": {"url": image_url}},
@@ -85,6 +93,10 @@ pub fn transcribe_text(cfg: &Config, png: &[u8], cancel: &AtomicBool, emit: &dyn
     let body = transcribe_body(cfg, &url).to_string();
     let mut sse = Sse::default();
     let mut text = String::new();
+    // Fragmento retenido mientras lo acumulado sea un prefijo de
+    // `SIN_TEXTO`: se emite entero solo al dejar de serlo.
+    let mut pending = String::new();
+    let mut truncated = false;
     let mut stream_err: Option<Vec<u8>> = None;
     let mut err = Vec::new();
     let res = request(&join(&cfg.endpoint, "chat/completions"), &cfg.api_key(), Some(body.as_bytes()), &mut |status, data| {
@@ -97,12 +109,16 @@ pub fn transcribe_text(cfg: &Config, png: &[u8], cancel: &AtomicBool, emit: &dyn
             if !v["error"].is_null() {
                 stream_err = Some(d.as_bytes().to_vec());
             }
+            if v["choices"][0]["finish_reason"].as_str() == Some("length") {
+                truncated = true;
+            }
             if let Some(t) = v["choices"][0]["delta"]["content"].as_str().filter(|t| !t.is_empty()) {
                 text.push_str(t);
-                // Nunca se emite `SIN_TEXTO` como fragmento: al final se
-                // convierte en `NoText`, sin que la vista lo vea.
-                if text.trim() != "SIN_TEXTO" {
-                    emit(TextEvent::Delta(t.to_string()));
+                pending.push_str(t);
+                let acc = text.trim();
+                if !acc.is_empty() && !is_sin_texto_prefix(acc) && !pending.is_empty() {
+                    let held = std::mem::take(&mut pending);
+                    emit(TextEvent::Delta(held));
                 }
             }
         });
@@ -122,10 +138,18 @@ pub fn transcribe_text(cfg: &Config, png: &[u8], cancel: &AtomicBool, emit: &dyn
     if text.trim() == "SIN_TEXTO" {
         return emit(TextEvent::NoText);
     }
+    if !pending.is_empty() {
+        let held = std::mem::take(&mut pending);
+        emit(TextEvent::Delta(held));
+    }
     if text.trim().is_empty() {
         return emit(TextEvent::Error(crate::i18n::t_current(crate::i18n::Key::NoTextReturned).into()));
     }
-    emit(TextEvent::Done(text));
+    if truncated {
+        emit(TextEvent::Truncated(text));
+    } else {
+        emit(TextEvent::Done(text));
+    }
 }
 
 /// Numera los resultados por URL a lo largo de todas las rondas (misma
@@ -190,7 +214,7 @@ fn vision_declared_set(key: &str, v: bool) {
     VISION_DECLARED.lock().unwrap().get_or_insert_with(HashMap::new).insert(key.into(), v);
 }
 
-fn probe_lock(key: &str) -> std::sync::Arc<Mutex<()>> {
+pub(crate) fn probe_lock(key: &str) -> std::sync::Arc<Mutex<()>> {
     PROBE_LOCKS
         .lock()
         .unwrap()
@@ -505,7 +529,7 @@ pub fn probe_vision(cfg: &Config) -> VisionCheck {
 /// puede estar cargándose (~1 min): la petición corre en un hilo y el
 /// hilo principal la corta al pulsar «Parar» sin esperar a la red.
 /// El hilo desacoplado termina solo cuando el servidor responde.
-fn probe_vision_with_cancel(cfg: &Config, cancel: &AtomicBool) -> VisionCheck {
+pub(crate) fn probe_vision_with_cancel(cfg: &Config, cancel: &AtomicBool) -> VisionCheck {
     if cancel.load(Ordering::Relaxed) {
         return VisionCheck::Cancelled;
     }
@@ -580,6 +604,53 @@ fn probe_vision_inner(cfg: &Config) -> VisionCheck {
         VisionCheck::Yes
     } else {
         VisionCheck::No
+    }
+}
+
+/// Sonda de visión para la vista de texto, como la primera captura de
+/// `answer_mode_search`: si ya está comprobado se devuelve eso; si el
+/// servidor declara solo texto se comprueba una vez, con cerrojo por
+/// `endpoint|modelo` y cancelación, y se guarda con
+/// `save_vision_checked`. `Some(true)`/`Some(false)` solo si está
+/// comprobado o se acaba de comprobar; `None` si es error o cancelada,
+/// o si lo declarado no es solo texto (el llamador intenta la IA).
+pub(crate) fn probe_vision_if_declared_text(cfg: &Config, cancel: &AtomicBool) -> Option<bool> {
+    let vkey = format!("{}|{}", cfg.endpoint, cfg.model);
+    if let Some(v) = checked_vision(cfg, &vkey) {
+        return Some(v);
+    }
+    if declared_vision_for(cfg, true) != Some(false) {
+        return None;
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return None;
+    }
+    let lock = probe_lock(&vkey);
+    let _guard = loop {
+        match lock.try_lock() {
+            Ok(guard) => break guard,
+            Err(std::sync::TryLockError::Poisoned(e)) => break e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                if cancel.load(Ordering::Relaxed) {
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+    };
+    if let Some(v) = checked_vision(cfg, &vkey) {
+        return Some(v);
+    }
+    match probe_vision_with_cancel(cfg, cancel) {
+        VisionCheck::Yes => {
+            save_vision_checked(&cfg.endpoint, &cfg.model, true);
+            Some(true)
+        }
+        VisionCheck::No => {
+            save_vision_checked(&cfg.endpoint, &cfg.model, false);
+            Some(false)
+        }
+        VisionCheck::Error(_) | VisionCheck::Cancelled => None,
     }
 }
 
@@ -1184,6 +1255,7 @@ mod tests {
                 TextEvent::Delta(t) => format!("delta:{t}"),
                 TextEvent::Done(t) => format!("done:{t}"),
                 TextEvent::NoText => "no_text".into(),
+                TextEvent::Truncated(t) => format!("truncated:{t}"),
                 TextEvent::Error(e) => format!("error:{e}"),
             };
             events.lock().unwrap().push(s);
@@ -1223,12 +1295,46 @@ mod tests {
     }
 
     #[test]
+    fn transcribe_sin_texto_partido_no_emite_prefijos() {
+        let png = crate::image::Image { w: 10, h: 10, px: vec![0; 100 * 4] }.to_png();
+        let chat = fake_server(vec![(200, sse(vec![content_delta("SIN"), content_delta("_TEX"), content_delta("TO")]))]);
+        let mut cfg = test_cfg(&format!("{}/v1", chat.base));
+        cfg.use_vision = true;
+        assert_eq!(run_transcribe(cfg, png), vec!["no_text"]);
+    }
+
+    #[test]
+    fn transcribe_sin_azucar_no_confunde_con_sin_texto() {
+        let png = crate::image::Image { w: 10, h: 10, px: vec![0; 100 * 4] }.to_png();
+        let chat = fake_server(vec![(200, sse(vec![content_delta("SIN"), content_delta(" AZÚCAR")]))]);
+        let mut cfg = test_cfg(&format!("{}/v1", chat.base));
+        cfg.use_vision = true;
+        assert_eq!(
+            run_transcribe(cfg, png),
+            vec!["delta:SIN AZÚCAR", "done:SIN AZÚCAR"]
+        );
+    }
+
+    #[test]
+    fn transcribe_finish_reason_length_es_truncated() {
+        let png = crate::image::Image { w: 10, h: 10, px: vec![0; 100 * 4] }.to_png();
+        let length = json!({"choices":[{"delta":{},"finish_reason":"length"}]});
+        let chat = fake_server(vec![(200, sse(vec![content_delta("Hola"), length]))]);
+        let mut cfg = test_cfg(&format!("{}/v1", chat.base));
+        cfg.use_vision = true;
+        let events = run_transcribe(cfg, png);
+        assert!(events.contains(&"truncated:Hola".to_string()), "{events:?}");
+        assert!(!events.iter().any(|e| e.starts_with("done:")));
+    }
+
+    #[test]
     fn transcribe_body_has_no_thinking_and_temperature_zero() {
         let cfg = Config { model: "m".into(), ..Default::default() };
         let body = transcribe_body(&cfg, "data:image/png;base64,AAA");
         assert_eq!(body["temperature"], json!(0));
         assert_eq!(body["chat_template_kwargs"]["enable_thinking"], json!(false));
         assert!(body.get("tools").is_none());
+        assert_eq!(body["max_tokens"], json!(4096));
         assert!(body["messages"][0]["content"][1]["text"].as_str().unwrap().contains("SIN_TEXTO"));
     }
 

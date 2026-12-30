@@ -25,9 +25,12 @@ pub enum OcrState {
 pub enum AiState {
     /// Sin lectura de IA (sin visión o `use_vision` apagado).
     Idle,
+    /// Comprobando si el modelo ve (declarado solo texto).
+    Checking,
     Pending,
     Streaming(String),
     Done(String),
+    DoneIncomplete(String),
     NoText,
     Failed,
 }
@@ -47,13 +50,48 @@ pub struct State {
 
 impl State {
     pub fn new(gen: usize, ai_requested: bool, vision_off_model: Option<String>, no_vision_note: bool) -> Self {
-        Self {
+        Self::new_with_ai(
             gen,
-            ocr: OcrState::Pending,
-            ai: if ai_requested { AiState::Pending } else { AiState::Idle },
+            if ai_requested { AiState::Pending } else { AiState::Idle },
             vision_off_model,
             no_vision_note,
+        )
+    }
+
+    pub fn new_with_ai(gen: usize, ai: AiState, vision_off_model: Option<String>, no_vision_note: bool) -> Self {
+        Self { gen, ocr: OcrState::Pending, ai, vision_off_model, no_vision_note }
+    }
+
+    /// Resultado de la sonda de visión de la vista de texto:
+    /// `Some(true)`/`Some(false)` si está comprobado, `None` si error o
+    /// cancelada (entonces se intenta la IA). `false` solo se descarta.
+    pub fn apply_vision_probe(&mut self, gen: usize, result: Option<bool>) -> bool {
+        if gen != self.gen {
+            return false;
         }
+        match result {
+            Some(true) | None => {
+                self.ai = AiState::Pending;
+                self.vision_off_model = None;
+                self.no_vision_note = false;
+            }
+            Some(false) => {
+                self.ai = AiState::Idle;
+                self.vision_off_model = None;
+                self.no_vision_note = true;
+            }
+        }
+        true
+    }
+
+    pub fn ai_is_pending(&self) -> bool {
+        matches!(self.ai, AiState::Pending)
+    }
+
+    /// Botón «Activar»: envío apagado y modelo que se sabe que ve,
+    /// sin lectura de IA en curso.
+    pub fn show_activate(&self) -> bool {
+        self.vision_off_model.is_some() && matches!(self.ai, AiState::Idle)
     }
 
     /// Aplica el OCR de la captura. `false` si es de otra generación.
@@ -85,6 +123,7 @@ impl State {
                 _ => {}
             },
             TextEvent::Done(t) => self.ai = AiState::Done(t),
+            TextEvent::Truncated(t) => self.ai = AiState::DoneIncomplete(t),
             TextEvent::NoText => self.ai = AiState::NoText,
             TextEvent::Error(_) => self.ai = AiState::Failed,
         }
@@ -94,7 +133,7 @@ impl State {
     /// Si la lectura de la IA está terminada bien, su texto; si no, el
     /// OCR; si no, `None`. Sin rótulos ni notas.
     pub fn copy_all_text(&self) -> Option<String> {
-        if let AiState::Done(t) = &self.ai {
+        if let AiState::Done(t) | AiState::DoneIncomplete(t) = &self.ai {
             if !t.trim().is_empty() {
                 return Some(t.trim().to_string());
             }
@@ -116,7 +155,7 @@ impl State {
             _ => None,
         };
         let ai = match &self.ai {
-            AiState::Streaming(t) | AiState::Done(t) if !t.trim().is_empty() => Some(t.trim().to_string()),
+            AiState::Streaming(t) | AiState::Done(t) | AiState::DoneIncomplete(t) if !t.trim().is_empty() => Some(t.trim().to_string()),
             _ => None,
         };
         let ai_duplicate = matches!(&ai, Some(a) if ocr.as_deref().is_some_and(|o| same_text(o, a)));
@@ -131,12 +170,16 @@ impl State {
         }
         if self.ai_requested() && !ai_duplicate {
             match &self.ai {
+                AiState::Checking => out.push(i18n::t_current(i18n::Key::CheckingVision).to_string()),
                 AiState::Pending => out.push(i18n::t_current(i18n::Key::TextReadingAi).to_string()),
-                AiState::Streaming(_) | AiState::Done(_) => {
+                AiState::Streaming(_) | AiState::Done(_) | AiState::DoneIncomplete(_) => {
                     if let Some(a) = &ai {
                         out.push(i18n::t_current(i18n::Key::TextAiLabel).to_string());
                         out.push(a.clone());
                         out.push(i18n::t_current(i18n::Key::TextAiNote).to_string());
+                        if matches!(self.ai, AiState::DoneIncomplete(_)) {
+                            out.push(i18n::t_current(i18n::Key::TextAiIncomplete).to_string());
+                        }
                     }
                 }
                 AiState::Failed => out.push(i18n::t_current(i18n::Key::TextAiFailed).to_string()),
@@ -145,7 +188,9 @@ impl State {
         }
         if out.is_empty() && matches!(self.ocr, OcrState::Pending) {
             // Aún no hay nada: si la IA ya va, su aviso; si no, vacío.
-            if matches!(self.ai, AiState::Pending) {
+            if matches!(self.ai, AiState::Checking) {
+                out.push(i18n::t_current(i18n::Key::CheckingVision).to_string());
+            } else if matches!(self.ai, AiState::Pending) {
                 out.push(i18n::t_current(i18n::Key::TextReadingAi).to_string());
             }
         }
@@ -163,14 +208,14 @@ impl State {
 
     fn ai_text(&self) -> Option<String> {
         match &self.ai {
-            AiState::Streaming(t) | AiState::Done(t) if !t.trim().is_empty() => Some(t.clone()),
+            AiState::Streaming(t) | AiState::Done(t) | AiState::DoneIncomplete(t) if !t.trim().is_empty() => Some(t.clone()),
             _ => None,
         }
     }
 
     fn ai_is_terminal(&self) -> bool {
         matches!(self.ai, AiState::Idle | AiState::NoText | AiState::Failed)
-            || self.ai_text().is_some_and(|_| matches!(self.ai, AiState::Done(_)))
+            || self.ai_text().is_some_and(|_| matches!(self.ai, AiState::Done(_) | AiState::DoneIncomplete(_)))
     }
 }
 
@@ -202,20 +247,15 @@ pub fn button_width(text: &str, dpi: u32) -> i32 {
     }
 }
 
-/// «Seleccionar texto» en su propia fila bajo la de Guardar…/Copiar:
-/// los cuatro no caben en 360 px a ningún DPI ni idioma.
-pub fn select_text_rect(l: i32, dpi: u32) -> RECT {
-    RECT {
-        left: l,
-        top: scale(46, dpi),
-        right: l + button_width(i18n::t_current(i18n::Key::SelectText), dpi),
-        bottom: scale(74, dpi),
-    }
-}
-
-/// Vista de texto, «Volver» a la izquierda y «Copiar todo» a la
-/// derecha, en la fila de arriba; la vista ocupa el resto.
-pub fn text_layout(client: RECT, dpi: u32, back_w: i32, copy_w: i32) -> (RECT, RECT, RECT) {
+/// Vista de texto: «Volver» a la izquierda, «Activar» junto a ella
+/// si hay, «Copiar todo» a la derecha; la vista ocupa el resto.
+pub fn text_layout(
+    client: RECT,
+    dpi: u32,
+    back_w: i32,
+    copy_w: i32,
+    activate_w: Option<i32>,
+) -> (RECT, RECT, RECT, Option<RECT>) {
     let s = |v| scale(v, dpi);
     let (l, r) = (s(14), client.right - s(14));
     let row = RECT { left: l, top: s(10), right: r, bottom: s(38) };
@@ -227,13 +267,19 @@ pub fn text_layout(client: RECT, dpi: u32, back_w: i32, copy_w: i32) -> (RECT, R
     };
     let back = RECT { left: l, top: row.top, right: l + back_w.max(1), bottom: row.bottom };
     let copy = RECT { left: (r - copy_w.max(1)).max(back.right + s(8)), top: row.top, right: r, bottom: row.bottom };
-    (view, back, copy)
+    let activate = activate_w.and_then(|w| {
+        let left = back.right + s(8);
+        let right = left + w.max(1);
+        (right + s(8) <= copy.left).then_some(RECT { left, top: row.top, right, bottom: row.bottom })
+    });
+    (view, back, copy, activate)
 }
 
-pub fn text_layout_measured(client: RECT, dpi: u32) -> (RECT, RECT, RECT) {
+pub fn text_layout_measured(client: RECT, dpi: u32, activate: bool) -> (RECT, RECT, RECT, Option<RECT>) {
     let back_w = button_width(i18n::t_current(i18n::Key::TextBack), dpi);
     let copy_w = button_width(i18n::t_current(i18n::Key::TextCopyAll), dpi);
-    text_layout(client, dpi, back_w, copy_w)
+    let activate_w = activate.then(|| button_width(i18n::t_current(i18n::Key::TextActivate), dpi));
+    text_layout(client, dpi, back_w, copy_w, activate_w)
 }
 
 // ---------- RichEdit plano ----------
@@ -281,24 +327,32 @@ pub fn set_plain_text_preserving(view: HWND, text: &str) {
 }
 
 /// Pone el texto en el portapapeles como `CF_UNICODETEXT`.
-pub fn set_clipboard_text(text: &str) {
+/// `Err` con el mensaje del sistema si el portapapeles no se abre
+/// o el bloque no se puede asignar, bloquear o entregar.
+pub fn set_clipboard_text(text: &str) -> Result<(), String> {
     let w = wide(text);
     unsafe {
         use windows::Win32::System::DataExchange::*;
         use windows::Win32::System::Memory::*;
-        if OpenClipboard(HWND::default()).is_err() {
-            return;
+        if let Err(e) = OpenClipboard(HWND::default()) {
+            return Err(e.message());
         }
         let _ = EmptyClipboard();
-        if let Ok(handle) = GlobalAlloc(GMEM_MOVEABLE, (w.len() * 2).max(2)) {
-            let ptr = GlobalLock(handle).cast::<u16>();
-            if !ptr.is_null() {
-                std::ptr::copy_nonoverlapping(w.as_ptr(), ptr, w.len());
-                let _ = GlobalUnlock(handle);
-                let _ = SetClipboardData(13, HANDLE(handle.0));
+        let result = match GlobalAlloc(GMEM_MOVEABLE, (w.len() * 2).max(2)) {
+            Ok(handle) => {
+                let ptr = GlobalLock(handle).cast::<u16>();
+                if ptr.is_null() {
+                    Err("GlobalLock".into())
+                } else {
+                    std::ptr::copy_nonoverlapping(w.as_ptr(), ptr, w.len());
+                    let _ = GlobalUnlock(handle);
+                    SetClipboardData(13, HANDLE(handle.0)).map_err(|e| e.message()).map(|_| ())
+                }
             }
-        }
+            Err(e) => Err(e.message()),
+        };
         let _ = CloseClipboard();
+        result
     }
 }
 
@@ -380,16 +434,47 @@ mod tests {
         for dpi in [96u32, 144, 192] {
             for w in [360, 480] {
                 let client = RECT { left: 0, top: 0, right: scale(w, dpi), bottom: scale(420, dpi) };
-                let (view, back, copy) = text_layout_measured(client, dpi);
-                assert!(back.right < copy.left, "dpi {dpi} w {w}: {back:?} {copy:?}");
-                assert!(view.top >= back.bottom, "dpi {dpi}: {view:?} {back:?}");
-                assert!(view.right <= client.right - scale(14, dpi));
+                for activate in [false, true] {
+                    let (view, back, copy, act) = text_layout_measured(client, dpi, activate);
+                    assert!(back.right < copy.left, "dpi {dpi} w {w} act {activate}: {back:?} {copy:?}");
+                    if let Some(a) = act {
+                        assert!(back.right < a.left && a.right < copy.left, "dpi {dpi} w {w}: {back:?} {a:?} {copy:?}");
+                    }
+                    assert!(view.top >= back.bottom, "dpi {dpi}: {view:?} {back:?}");
+                    assert!(view.right <= client.right - scale(14, dpi));
+                }
             }
-            let l = scale(14, dpi);
-            let r = select_text_rect(l, dpi);
-            assert!(r.right <= l + scale(316, dpi), "dpi {dpi}: {r:?}");
-            assert_eq!((r.top, r.bottom), (scale(46, dpi), scale(74, dpi)));
         }
+    }
+
+    #[test]
+    fn truncated_avisos_y_copia() {
+        let mut s = state(true);
+        s.apply_ocr(1, Ok("OCR".into()));
+        s.apply_event(1, TextEvent::Truncated("Texto cortado".into()));
+        let txt = s.render_text();
+        assert!(txt.contains("Texto cortado"));
+        assert!(txt.contains("cortada") || txt.contains("cut") || txt.contains("cortada"));
+        assert_eq!(s.copy_all_text().as_deref(), Some("Texto cortado"));
+    }
+
+    #[test]
+    fn sonda_vision_descarta_solo_si_comprobado_no() {
+        let mut s = State::new_with_ai(1, AiState::Checking, None, false);
+        assert!(s.apply_vision_probe(1, Some(false)));
+        assert_eq!(s.ai, AiState::Idle);
+        assert!(!s.show_activate());
+        assert!(s.render_text().contains("pequeño") || s.render_text().contains("Small") || s.render_text().contains("pequeno"));
+        let mut s2 = State::new_with_ai(1, AiState::Checking, None, false);
+        assert!(s2.apply_vision_probe(1, None));
+        assert_eq!(s2.ai, AiState::Pending);
+        assert!(!s2.apply_vision_probe(2, Some(false)));
+    }
+
+    #[test]
+    fn activar_visible_con_envio_apagado_y_modelo_con_vision() {
+        let s = State::new(1, false, Some("mi-modelo".into()), false);
+        assert!(s.show_activate());
     }
 
     /// RichEdit oculto con datos ficticios: al añadir la lectura de la

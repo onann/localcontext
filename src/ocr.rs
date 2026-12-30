@@ -23,21 +23,36 @@ pub fn recognize(img: &Image) -> Result<String> {
     Ok(out.trim().to_string())
 }
 
-/// OCR de la captura a tamaño completo si aún se conserva; si se liberó,
-/// decodifica el PNG guardado. La primera respuesta, con la imagen
-/// presente, usa siempre la captura completa.
+/// OCR sobre la mejor imagen (`with_best`: BGRA vivo, `-full.png` y
+/// por último el PNG reducido), para no perder el texto pequeño al
+/// leer una captura que se abrió unos segundos antes.
 pub fn recognize_shot(shot: &Shot) -> Result<String> {
-    if let Some(r) = shot.with_img(recognize) {
-        return r;
-    }
-    let img = Image::from_png(shot.png())
-        .map_err(|_| windows::core::Error::new(windows::core::HRESULT::from_win32(87), "El PNG de la captura no se pudo decodificar"))?;
-    recognize(&img)
+    shot.with_best(recognize).unwrap_or_else(|| {
+        Err(windows::core::Error::new(windows::core::HRESULT::from_win32(87), "El PNG de la captura no se pudo decodificar"))
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn recognize_shot_usa_el_full_guardado_tras_soltar_el_bgra() {
+        // Tras `preserve_full_async` + `wait_preserve` el BGRA ya se
+        // soltó: la imagen que recibe el OCR debe ser el `-full.png`
+        // a tamaño original, no el PNG reducido de `png()`.
+        let d = std::env::temp_dir().join(format!("lc-ocr-full-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let shot = Shot::new(Image { w: 2000, h: 100, px: vec![9; 2000 * 100 * 4] });
+        let dest = d.join("ocr-full.png");
+        assert!(!shot.preserve_full_async(&dest), "queda en curso");
+        shot.wait_preserve();
+        assert!(shot.with_img(|_| ()).is_none(), "el BGRA ya se soltó");
+        assert_eq!(shot.with_best(|i| (i.w, i.h)), Some((2000, 100)), "el OCR lee el original guardado");
+        assert!(recognize_shot(&shot).is_ok(), "el OCR funciona desde el `-full.png`");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn recognize_shot_decodes_png_after_release() {
         // Sin la imagen a tamaño completo, el OCR debe seguir funcionando

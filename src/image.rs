@@ -1,4 +1,4 @@
-use std::{borrow::Cow, fs, io, path::Path, sync::{Arc, Mutex, OnceLock}};
+use std::{borrow::Cow, fs, io, path::{Path, PathBuf}, sync::{Arc, Mutex, OnceLock}};
 
 /// Lado máximo de la imagen que se envía al modelo y se guarda.
 const MAX_SEND: u32 = 1568;
@@ -187,11 +187,17 @@ pub struct Shot {
     /// imagen (deje `None`) en cuanto el `-full.png` está escrito, sin
     /// esperar a la respuesta del modelo.
     img: Arc<Mutex<Option<Arc<Image>>>>,
-    png: OnceLock<Vec<u8>>,
+    /// En `Arc` para que el hilo de `preserve_full_async` calcule el
+    /// reducido antes de soltar el BGRA, sin tocar el `Shot`.
+    png: Arc<OnceLock<Vec<u8>>>,
     /// Si el original a tamaño completo ya quedó en disco (`-full.png`)
     /// o si no hizo falta porque cabe en `MAX_SEND`. En `Arc` para que el
     /// hilo de `preserve_full_async` actualice el estado sin el `Shot`.
     full: Arc<Mutex<FullState>>,
+    /// Destino que se le pidió a `preserve_full`/`preserve_full_async`
+    /// para el original, si lo hubo. `with_best` lo lee desde ahí sin
+    /// depender de quien guarde ni de la conversación.
+    full_path: Mutex<Option<PathBuf>>,
     /// Guardado en curso lanzado por `preserve_full_async`; `None` si no
     /// hay ninguno. Solo se une una vez, desde `wait_preserve`.
     pending: Mutex<Option<std::thread::JoinHandle<()>>>,
@@ -214,8 +220,9 @@ impl Shot {
     pub fn new_with_capture(img: Image, capture: CaptureInfo) -> Self {
         Self {
             img: Arc::new(Mutex::new(Some(Arc::new(img)))),
-            png: OnceLock::new(),
+            png: Arc::new(OnceLock::new()),
             full: Arc::new(Mutex::new(FullState::Unknown)),
+            full_path: Mutex::new(None),
             pending: Mutex::new(None),
             capture,
         }
@@ -238,6 +245,38 @@ impl Shot {
         if let Ok(mut g) = self.full.lock() {
             *g = state;
         }
+    }
+
+    fn remember_full_path(&self, dest: &Path) {
+        if let Ok(mut g) = self.full_path.lock() {
+            *g = Some(dest.to_path_buf());
+        }
+    }
+
+    /// Ruta pedida para el `-full.png`, si se le pidió alguna vez.
+    pub fn full_path(&self) -> Option<PathBuf> {
+        self.full_path.lock().ok().and_then(|g| g.clone())
+    }
+
+    /// Ejecuta `f` sobre la mejor imagen disponible, en este orden:
+    /// el BGRA vivo, el `-full.png` guardado y, por último, el PNG
+    /// reducido. El `Arc` del BGRA se clona antes de trabajar, así que
+    /// soltarlo en otro hilo a mitad de camino no cambia la imagen;
+    /// la leída de disco se suelta al volver de `f`. Si el fichero
+    /// falta o no decodifica, cae al reducido sin error. Devuelve
+    /// `None` solo si ni el reducido decodifica.
+    pub fn with_best<R>(&self, f: impl FnOnce(&Image) -> R) -> Option<R> {
+        if let Some(img) = self.img_arc() {
+            return Some(f(&img));
+        }
+        if let Some(path) = self.full_path() {
+            if let Ok(bytes) = fs::read(&path) {
+                if let Ok(img) = Image::from_png(&bytes) {
+                    return Some(f(&img));
+                }
+            }
+        }
+        Image::from_png(self.png()).ok().map(|img| f(&img))
     }
 
     /// El `Arc` de la captura sin comprimir, sin clonar los píxeles.
@@ -268,6 +307,7 @@ impl Shot {
 
     pub fn preserve_full(&self, dest: &Path) -> bool {
         self.wait_preserve();
+        self.remember_full_path(dest);
         if matches!(self.full_state(), FullState::Saved | FullState::NotNeeded) {
             return true;
         }
@@ -286,12 +326,14 @@ impl Shot {
     /// Como `preserve_full`, pero en un hilo propio: la petición no espera
     /// a codificar ni a escribir el original. Devuelve `true` si ya está
     /// guardado o no hizo falta; `false` si queda guardado en curso (o si
-    /// ya había uno y no se lanza otro). El PNG reducido se calcula antes
-    /// de lanzar el hilo, y el propio hilo suelta el BGRA en cuanto el
-    /// `-full.png` está escrito (si la escritura falla, se conserva).
+    /// ya había uno y no se lanza otro). El PNG reducido lo calcula el
+    /// propio hilo, siempre antes de soltar el BGRA, y el propio hilo
+    /// suelta el BGRA en cuanto el `-full.png` está escrito (si la
+    /// escritura falla, se conserva).
     /// Quien lo lance debe llamar a `wait_preserve` antes de soltar el
     /// BGRA por su cuenta (`release_img` también lo hace).
     pub fn preserve_full_async(&self, dest: &Path) -> bool {
+        self.remember_full_path(dest);
         if matches!(self.full_state(), FullState::Saved | FullState::NotNeeded) {
             return true;
         }
@@ -303,14 +345,17 @@ impl Shot {
             self.set_full(FullState::NotNeeded);
             return true;
         }
-        // El reducido debe existir antes de que el hilo pueda soltar
-        // el BGRA: Guardar/Copiar ya pueden trabajar desde el PNG o
-        // desde el `-full.png` en cuanto se libera la imagen viva.
-        let _ = self.png();
         let dest = dest.to_path_buf();
         let full = Arc::clone(&self.full);
         let img_slot = Arc::clone(&self.img);
+        let png_slot = Arc::clone(&self.png);
         let handle = std::thread::spawn(move || {
+            // El reducido debe existir antes de que este hilo pueda
+            // soltar el BGRA: Guardar/Copiar ya pueden trabajar desde
+            // el PNG o desde el `-full.png` en cuanto se libera la
+            // imagen viva. `get_or_init` lo calcula una sola vez: si
+            // otro hilo ya lo está haciendo, espera a que acabe.
+            let _ = png_slot.get_or_init(|| img.fit(MAX_SEND, MAX_SEND).to_png());
             let bytes = img.to_png();
             let ok = crate::config::write_atomic(&dest, &bytes).is_ok();
             drop(bytes);
@@ -341,14 +386,12 @@ impl Shot {
         Some(f(&img))
     }
     pub fn png(&self) -> &[u8] {
-        if let Some(p) = self.png.get() {
-            return p;
-        }
-        let computed = self.with_img(|i| i.fit(MAX_SEND, MAX_SEND).to_png());
-        // Sin imagen a tamaño completo solo puede ser que el PNG ya se
-        // calculó antes de liberarla; si no, no hay de dónde generarlo.
-        let _ = self.png.set(computed.unwrap_or_default());
-        self.png.get().expect("PNG calculado")
+        // `get_or_init` lo calcula una sola vez y hace esperar a un
+        // llamante concurrente (p. ej. el hilo de `preserve_full_async`)
+        // en vez de calcularlo dos veces. Sin imagen viva solo puede
+        // ser que el PNG ya se calculó antes de liberarla; si no, no
+        // hay de dónde generarlo y se deja vacío.
+        self.png.get_or_init(|| self.with_img(|i| i.fit(MAX_SEND, MAX_SEND).to_png()).unwrap_or_default())
     }
     /// Libera la captura sin comprimir. Si el PNG aún no existe, se
     /// calcula primero desde la imagen completa.
@@ -375,25 +418,13 @@ impl Shot {
         }
         self.clear_img();
     }
-    /// PNG ampliado bicúbicamente para leer el texto con el modelo: la
-    /// captura completa si aún se conserva en memoria, el `-full.png` de
-    /// disco si ya se liberó, y como último recurso el PNG reducido. Solo
-    /// amplía las pequeñas (`text_upscale_factor`); las grandes se
+    /// PNG ampliado bicúbicamente para leer el texto con el modelo:
+    /// la mejor imagen (`with_best`: BGRA vivo, `-full.png`, reducido).
+    /// Solo amplía las pequeñas (`text_upscale_factor`); las grandes se
     /// ajustan a `MAX_SEND` igual que `png()`, sin ampliación bicúbica.
     #[cfg(test)]
-    pub fn text_png(&self, id: &str) -> Vec<u8> {
-        if let Some(img) = self.img_arc() {
-            return self.upscaled_from(&img);
-        }
-        if let Ok(bytes) = fs::read(crate::history::full_path(id)) {
-            if let Ok(img) = Image::from_png(&bytes) {
-                return self.upscaled_from(&img);
-            }
-        }
-        if let Ok(img) = Image::from_png(self.png()) {
-            return self.upscaled_from(&img);
-        }
-        self.png().to_vec()
+    pub fn text_png(&self) -> Vec<u8> {
+        self.with_best(|img| self.upscaled_from(img)).unwrap_or_else(|| self.png().to_vec())
     }
 
     fn upscaled_from(&self, img: &Image) -> Vec<u8> {
@@ -406,7 +437,7 @@ impl Shot {
 
     /// Como `text_png`, pero devuelve también el tamaño resultante y si
     /// se amplió, para el registro de diagnóstico.
-    pub fn text_png_info(&self, id: &str) -> (Vec<u8>, u32, u32, bool) {
+    pub fn text_png_info(&self) -> (Vec<u8>, u32, u32, bool) {
         let from = |img: &Image| {
             let f = text_upscale_factor(img.w, img.h);
             let (w, h) = if f <= 1 {
@@ -417,20 +448,11 @@ impl Shot {
             };
             (self.upscaled_from(img), w, h, f > 1)
         };
-        if let Some(img) = self.img_arc() {
-            return from(&img);
-        }
-        if let Ok(bytes) = fs::read(crate::history::full_path(id)) {
-            if let Ok(img) = Image::from_png(&bytes) {
-                return from(&img);
-            }
-        }
-        if let Ok(img) = Image::from_png(self.png()) {
-            return from(&img);
-        }
-        let png = self.png().to_vec();
-        let (w, h) = Image::from_png(&png).map(|i| (i.w, i.h)).unwrap_or((0, 0));
-        (png, w, h, false)
+        self.with_best(from).unwrap_or_else(|| {
+            let png = self.png().to_vec();
+            let (w, h) = Image::from_png(&png).map(|i| (i.w, i.h)).unwrap_or((0, 0));
+            (png, w, h, false)
+        })
     }
 
     /// Imagen ajustada para miniatura: desde la captura si existe, desde
@@ -599,6 +621,36 @@ mod tests {
     }
 
     #[test]
+    fn with_best_devuelve_el_original_guardado_tras_soltar_el_bgra() {
+        let d = std::env::temp_dir().join(format!("lc-best-full-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let orig = Image { w: 2000, h: 100, px: [9, 9, 9, 255].repeat(2000 * 100) };
+        let shot = Shot::new(orig.clone());
+        let dest = d.join("best-full.png");
+        assert!(!shot.preserve_full_async(&dest), "queda en curso");
+        shot.wait_preserve();
+        assert!(shot.with_img(|_| ()).is_none(), "el BGRA ya se soltó");
+        assert_eq!(shot.with_best(|i| (i.w, i.h, i.px == orig.px)), Some((2000, 100, true)), "la mejor imagen es el `-full.png`, no el reducido");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn with_best_cae_al_reducido_si_se_borra_el_full_guardado() {
+        let d = std::env::temp_dir().join(format!("lc-best-borrado-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let shot = Shot::new(Image { w: 2000, h: 100, px: vec![9; 2000 * 100 * 4] });
+        let dest = d.join("best-borrado-full.png");
+        assert!(!shot.preserve_full_async(&dest), "queda en curso");
+        shot.wait_preserve();
+        assert!(dest.is_file());
+        fs::remove_file(&dest).unwrap();
+        assert_eq!(shot.with_best(|i| i.w), Some(MAX_SEND), "sin fichero cae al PNG reducido, sin error");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn preserve_full_async_conserva_si_la_escritura_falla() {
         let d = std::env::temp_dir().join(format!("lc-full-fallo-{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
@@ -653,11 +705,11 @@ mod tests {
     #[test]
     fn text_png_upscales_a_small_shot_and_keeps_a_large_one() {
         let small = Shot::new(Image { w: 100, h: 50, px: [128, 128, 128, 255].repeat(100 * 50) });
-        let back = Image::from_png(&small.text_png("texto-pequeno")).unwrap();
+        let back = Image::from_png(&small.text_png()).unwrap();
         assert_eq!((back.w, back.h), (800, 400));
         let large = Shot::new(Image { w: 1600, h: 900, px: vec![9; 1600 * 900 * 4] });
         // El PNG reducido de `png()` ya está en MAX_SEND: sin ampliación.
-        let back = Image::from_png(&large.text_png("texto-grande")).unwrap();
+        let back = Image::from_png(&large.text_png()).unwrap();
         assert_eq!((back.w, back.h), (1568, 882));
     }
 

@@ -1866,11 +1866,11 @@ fn refresh_text_copy_button(hwnd: HWND) {
     }
 }
 
-fn launch_text_ai(hwnd: HWND, shot: Arc<Shot>, id: String, cfg: Config, gen: usize, window_id: WindowId, cancel: Arc<llm::Stop>) {
+fn launch_text_ai(hwnd: HWND, shot: Arc<Shot>, cfg: Config, gen: usize, window_id: WindowId, cancel: Arc<llm::Stop>) {
     let target = hwnd.0 as isize;
     std::thread::spawn(move || {
         let capture = shot.capture();
-        let (png, w, h, upscaled) = shot.text_png_info(&id);
+        let (png, w, h, upscaled) = shot.text_png_info();
         let emit = |e: TextEvent| unsafe {
             let p = Box::into_raw(Box::new((window_id, gen, e)));
             if PostMessageW(HWND(target as *mut _), WM_APP_TEXT_EVENT, WPARAM(0), LPARAM(p as isize)).is_err() {
@@ -1976,7 +1976,7 @@ fn open_text_view(hwnd: HWND) {
             }
         });
     } else if ai_requested && !cached_ai_terminal {
-        launch_text_ai(hwnd, shot, id, cfg, gen, window_id, cancel);
+        launch_text_ai(hwnd, shot, cfg, gen, window_id, cancel);
     }
 }
 
@@ -2030,8 +2030,8 @@ fn on_text_activate_click(hwnd: HWND) {
         Ok(()) => {
             crate::settings::vision_enabled_from_chat();
             // Sin salir de la vista: se relanza la IA con el envío on.
-            let Some((shot, id, gen, cancel, window_id)) = with(hwnd, |c| {
-                c.text_state.as_ref().map(|_| (c.shot.clone(), c.conv.id.clone(), c.text_gen, c.text_cancel.clone(), c.id))
+            let Some((shot, gen, cancel, window_id)) = with(hwnd, |c| {
+                c.text_state.as_ref().map(|_| (c.shot.clone(), c.text_gen, c.text_cancel.clone(), c.id))
             }).flatten() else { return };
             let Some(shot) = shot else { return };
             let Some(cancel) = cancel else { return };
@@ -2045,7 +2045,7 @@ fn on_text_activate_click(hwnd: HWND) {
             layout(hwnd);
             render_text_view(hwnd);
             let cfg = Config::load();
-            launch_text_ai(hwnd, shot, id, cfg, gen, window_id, cancel);
+            launch_text_ai(hwnd, shot, cfg, gen, window_id, cancel);
         }
         Err(e) => {
             // Sin fingir que se activó: error en una línea fuera del
@@ -2894,14 +2894,14 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     false
                 }).unwrap_or(false);
                 if should_launch {
-                    if let Some((shot, id, cancel, window_id)) = with(hwnd, |c| {
+                    if let Some((shot, cancel, window_id)) = with(hwnd, |c| {
                         c.shot.as_ref().and_then(|shot| {
-                            c.text_cancel.as_ref().map(|cancel| (shot.clone(), c.conv.id.clone(), cancel.clone(), c.id))
+                            c.text_cancel.as_ref().map(|cancel| (shot.clone(), cancel.clone(), c.id))
                         })
                     }).flatten() {
                         layout(hwnd);
                         render_text_view(hwnd);
-                        launch_text_ai(hwnd, shot, id, Config::load(), gen, window_id, cancel);
+                        launch_text_ai(hwnd, shot, Config::load(), gen, window_id, cancel);
                         return LRESULT(0);
                     }
                 }
@@ -3916,6 +3916,28 @@ mod tests {
         }
     }
 
+    /// Espera a todos los guardados asíncronos de las ventanas vivas:
+    /// sin esto la muestra vería los BGRA y PNG en curso.
+    fn wait_all_preserve() {
+        let shots: Vec<Arc<Shot>> = all_hwnds().into_iter().filter_map(|h| with(h, |c| c.shot.clone()).flatten()).collect();
+        for shot in &shots {
+            shot.wait_preserve();
+        }
+    }
+
+    /// Caducidad de la reutilizable acortada solo en el test.
+    fn expire_reusable() {
+        let last = all_hwnds()[0];
+        unsafe {
+            let _ = SetTimer(last, TIMER_HIDE, 50, None);
+        }
+        pump_until(std::time::Duration::from_secs(2), || all_hwnds().is_empty());
+        // Los hilos de OCR lanzados en `open` son ajenos a la ventana:
+        // dejan de retener la captura al terminar, no al destruirla.
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        drain_queue();
+    }
+
     #[test]
     #[ignore = "medición de memoria/handles: solo a mano con --ignored -- --nocapture"]
     fn memoria_con_1_4_y_8_ventanas_y_50_aperturas() {
@@ -3926,15 +3948,18 @@ mod tests {
         let rest = mem_sample("reposo, sin ventanas");
         let mut hwnds = Vec::new();
         hwnds.push(open_memory_window());
+        wait_all_preserve();
         let one = mem_sample("1 ventana 1920x1080");
         for _ in 0..3 {
             hwnds.push(open_memory_window());
         }
+        wait_all_preserve();
         let four = mem_sample("4 ventanas 1920x1080");
         for _ in 0..4 {
             hwnds.push(open_memory_window());
         }
         assert_eq!(hwnds.len(), 8, "ocho ventanas abiertas");
+        wait_all_preserve();
         let eight = mem_sample("8 ventanas 1920x1080");
         println!(
             "memoria: coste por ventana (reposo->1) {} MiB; (4->8) {:.1} MiB/ventana",
@@ -3945,31 +3970,32 @@ mod tests {
         for h in hwnds.clone() {
             close_window(h);
         }
+        wait_all_preserve();
         let _after_close = mem_sample("tras cerrar todas");
         assert_eq!(all_hwnds().len(), 1, "una cerrada reutilizable");
-        // Caducidad de 60 s acortada solo en el test: TIMER_HIDE a 50 ms.
-        let last = all_hwnds()[0];
-        unsafe {
-            let _ = SetTimer(last, TIMER_HIDE, 50, None);
-        }
-        pump_until(std::time::Duration::from_secs(2), || all_hwnds().is_empty());
+        expire_reusable();
+        wait_all_preserve();
         let after_expiry = mem_sample("tras vencer el plazo de 60 s (acortado)");
         assert!(all_hwnds().is_empty(), "sin ventanas tras la caducidad");
         // 50 aperturas y cierres seguidos: sin crecimiento sostenido.
         // El heap compromete páginas en las primeras aperturas y las
         // reutiliza después: se compara tras un calentamiento de 10,
         // no contra el reposo sin ventanas.
+        wait_all_preserve();
         let _antes_loop = mem_sample("antes de 50 aperturas/cierres");
         for _ in 0..10 {
             let h = open_memory_window();
             close_window(h);
         }
+        wait_all_preserve();
         let warm = mem_sample("tras 10 aperturas/cierres (calentamiento)");
         for _ in 0..40 {
             let h = open_memory_window();
             close_window(h);
         }
-        let after_loop = mem_sample("tras 50 aperturas/cierres");
+        expire_reusable();
+        wait_all_preserve();
+        let after_loop = mem_sample("tras 50 aperturas/cierres y caducidad");
         assert!(
             after_loop.private_mib <= warm.private_mib + 16,
             "privada crece sin parar: {} -> {} MiB",
@@ -3977,14 +4003,15 @@ mod tests {
         );
         assert!(after_loop.gdi <= warm.gdi + 4, "GDI: {} -> {}", warm.gdi, after_loop.gdi);
         assert!(after_loop.user <= warm.user + 4, "USER: {} -> {}", warm.user, after_loop.user);
-        // `PrivateUsage` en debug retiene las arenas del heap tras
-        // codificar los PNG: no vuelve al reposo aunque no haya datos
-        // vivos. Lo que se exige es que no crezca respecto al pico
-        // con 8 ventanas (y que GDI/USER queden cerca del reposo).
         assert!(
-            after_expiry.private_mib <= eight.private_mib + 16,
-            "tras la caducidad crece respecto al pico: {} -> {} MiB",
-            eight.private_mib, after_expiry.private_mib
+            after_expiry.private_mib < rest.private_mib + 16,
+            "tras la caducidad no vuelve a menos de 16 MiB del reposo: {} -> {} MiB",
+            rest.private_mib, after_expiry.private_mib
+        );
+        assert!(
+            after_loop.private_mib < rest.private_mib + 16,
+            "tras las 50 aperturas y caducidad no queda a menos de 16 MiB del reposo: {} -> {} MiB",
+            rest.private_mib, after_loop.private_mib
         );
         assert!(after_expiry.gdi <= rest.gdi + 32, "GDI tras caducidad: {} -> {}", rest.gdi, after_expiry.gdi);
         assert!(after_expiry.user <= rest.user + 32, "USER tras caducidad: {} -> {}", rest.user, after_expiry.user);

@@ -47,6 +47,9 @@ pub fn resolve_original_in(shot: &Shot, id: &str, dir: &Path) -> io::Result<Orig
     if let Some(img) = shot.img_arc() {
         return Ok(Original::Live(img));
     }
+    if let Some(full) = shot.full_path().filter(|p| p.is_file()) {
+        return Ok(Original::Stored(full));
+    }
     let full = dir.join(format!("{id}-full.png"));
     if full.is_file() {
         return Ok(Original::Stored(full));

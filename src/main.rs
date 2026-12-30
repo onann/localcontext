@@ -2,6 +2,7 @@
 
 mod capture_io;
 mod chat;
+mod chat_windows;
 mod config;
 mod diag;
 #[cfg(test)]

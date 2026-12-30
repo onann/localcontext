@@ -1,6 +1,7 @@
 //! Ventana de conversación.
 use crate::{
     capture_io,
+    chat_windows::{FontPair, SharedFonts, WindowId, WindowRegistry},
     config::Config,
     history::{image_path, Conversation, Message},
     image::{Image, Shot},
@@ -90,8 +91,10 @@ struct Chat {
     input: HWND,
     send: HWND,
     again: HWND,
-    font: HFONT,
-    small: HFONT,
+    /// Identificador único de esta ventana (nunca reutilizado).
+    id: WindowId,
+    /// DPI de las fuentes compartidas que aplica esta ventana (0: ninguna).
+    font_dpi: u32,
     conv: Conversation,
     shot: Option<Arc<Shot>>,
     thumb: Option<Image>,
@@ -165,7 +168,11 @@ thread_local! {
 }
 
 thread_local! {
-    static CHAT: RefCell<Option<Chat>> = const { RefCell::new(None) };
+    /// Estados por ventana, por `HWND`: con una sola ventana en uso, el
+    /// llamante resuelve su `HWND` con `current_hwnd()`.
+    static CHATS: RefCell<WindowRegistry<Chat>> = RefCell::new(WindowRegistry::new());
+    /// Fuentes compartidas por DPI, fuera del estado de cada ventana.
+    static SHARED_FONTS: RefCell<SharedFonts> = RefCell::new(SharedFonts::new());
     /// Rectángulo de la ventana al destruirla, para reaplicarlo al crearla.
     static SAVED_RECT: RefCell<Option<RECT>> = const { RefCell::new(None) };
 }
@@ -182,7 +189,7 @@ fn set_test_dpi(dpi: Option<u32>) {
 }
 
 /// PPP de la ventana, siempre el actual: así `WM_DPICHANGED` (que solo
-/// recrea las fuentes y reposiciona) ya ve la escala nueva en `fonts()`
+/// recrea las fuentes y reposiciona) ya ve la escala nueva en `fonts(hwnd)`
 /// y `areas()` sin tener que guardar nada al crearla.
 fn dpi_of(hwnd: HWND) -> u32 {
     #[cfg(test)]
@@ -238,41 +245,70 @@ fn ensure_richedit() {
     });
 }
 
-/// Acceso breve al estado. Dentro no se debe llamar a nada que envíe mensajes a esta ventana.
-fn with<R>(f: impl FnOnce(&mut Chat) -> R) -> Option<R> {
-    CHAT.with(|c| c.try_borrow_mut().ok()?.as_mut().map(f))
+/// Acceso breve al estado de la ventana `hwnd`. Dentro no se debe
+/// llamar a nada que envíe mensajes a una ventana.
+fn with<R>(hwnd: HWND, f: impl FnOnce(&mut Chat) -> R) -> Option<R> {
+    CHATS.with(|c| c.borrow_mut().get_mut(hwnd).map(f))
 }
 
-pub fn is_visible() -> bool {
-    with(|c| c.hwnd).is_some_and(|h| unsafe { IsWindowVisible(h).as_bool() })
+/// La primera ventana registrada: con una sola ventana en uso, esa.
+/// Solo lo usan los puntos de entrada públicos (atajo, bandeja,
+/// ajustes), que de momento operan sobre la única ventana.
+fn current_hwnd() -> Option<HWND> {
+    CHATS.with(|c| c.borrow().current_hwnd())
 }
 
-pub fn show(visible: bool) {
-    if visible {
-        show_chat()
-    } else {
-        hide_chat()
+/// ¿Sigue registrada la ventana `id` en `hwnd`? Descarta avisos de
+/// una ventana ya cerrada aunque el sistema reutilice su `HWND`.
+fn is_current(hwnd: HWND, id: WindowId) -> bool {
+    CHATS.with(|c| c.borrow().matches(hwnd, id))
+}
+
+/// Ventana raíz (de nivel superior) de un control hijo: la de chat
+/// de la que forma parte, sin pasar por «la ventana actual».
+fn root(hwnd: HWND) -> HWND {
+    unsafe {
+        let r = GetAncestor(hwnd, GA_ROOT);
+        if r.0.is_null() { hwnd } else { r }
     }
 }
 
-fn show_chat() {
-    if let Some(h) = with(|c| c.hwnd) {
+/// Par de fuentes compartidas de la escala `dpi`, sin adquirirlas.
+fn shared_pair(dpi: u32) -> FontPair {
+    SHARED_FONTS.with(|f| f.borrow().pair(dpi)).unwrap_or_default()
+}
+
+pub fn is_visible() -> bool {
+    current_hwnd().is_some_and(|h| unsafe { IsWindowVisible(h).as_bool() })
+}
+
+pub fn show(visible: bool) {
+    let Some(hwnd) = current_hwnd() else { return };
+    if visible {
+        show_chat(hwnd);
+    } else {
+        hide_chat(hwnd);
+    }
+}
+
+fn show_chat(hwnd: HWND) {
+    if let Some(h) = with(hwnd, |c| c.hwnd) {
         unsafe {
             let _ = KillTimer(h, TIMER_HIDE);
             let _ = KillTimer(h, TIMER_TRIM);
             let _ = ShowWindow(h, SW_SHOW);
         }
-        make_thumb();
+        make_thumb(hwnd);
     }
     // Sin ventana (destruida tras 60 s oculta) no hay nada que mostrar:
     // la próxima captura o historial abrirá una nueva con `open`.
 }
 
-fn hide_chat() {
-    cancel_text_reading();
-    with(|c| c.text_active = false);
-    hide_selection_button();
-    let Some((hwnd, input, shot, busy)) = with(|c| (c.hwnd, c.input, c.shot.clone(), c.cancel.is_some())) else { return };
+fn hide_chat(hwnd: HWND) {
+    cancel_text_reading(hwnd);
+    with(hwnd, |c| c.text_active = false);
+    hide_selection_button(hwnd);
+    let Some((hwnd, input, shot, busy)) = with(hwnd, |c| (c.hwnd, c.input, c.shot.clone(), c.cancel.is_some())) else { return };
     let draft = window_text(input);
     unsafe {
         let _ = ShowWindow(hwnd, SW_HIDE);
@@ -287,7 +323,7 @@ fn hide_chat() {
     if let Some(s) = shot {
         s.release_img();
     }
-    with(|c| c.thumb = None);
+    with(hwnd, |c| c.thumb = None);
     if !draft.is_empty() {
         return;
     }
@@ -298,8 +334,8 @@ fn hide_chat() {
 
 /// Si la ventana está oculta y no hay respuesta ni texto sin enviar,
 /// programa su destrucción.
-fn schedule_destroy_if_idle() {
-    let Some((hwnd, busy, input)) = with(|c| (c.hwnd, c.cancel.is_some(), c.input)) else { return };
+fn schedule_destroy_if_idle(hwnd: HWND) {
+    let Some((hwnd, busy, input)) = with(hwnd, |c| (c.hwnd, c.cancel.is_some(), c.input)) else { return };
     if unsafe { IsWindowVisible(hwnd).as_bool() } || busy || !window_text(input).is_empty() {
         return;
     }
@@ -308,17 +344,17 @@ fn schedule_destroy_if_idle() {
     }
 }
 
-fn hide_still_idle() -> bool {
-    let Some((hwnd, busy, input)) = with(|c| (c.hwnd, c.cancel.is_some(), c.input)) else { return false };
+fn hide_still_idle(hwnd: HWND) -> bool {
+    let Some((hwnd, busy, input)) = with(hwnd, |c| (c.hwnd, c.cancel.is_some(), c.input)) else { return false };
     !unsafe { IsWindowVisible(hwnd).as_bool() } && !busy && window_text(input).is_empty()
 }
 
-fn destroy_chat() {
-    let Some(chat) = CHAT.with(|c| c.try_borrow_mut().ok()?.take()) else { return };
+fn destroy_chat(hwnd: HWND) {
+    let Some((_id, chat)) = CHATS.with(|c| c.borrow_mut().remove(hwnd)) else { return };
     if let Some(f) = &chat.text_cancel {
         f.request();
     }
-    let (hwnd, fonts) = (chat.hwnd, [chat.font, chat.small]);
+    let font_dpi = chat.font_dpi;
     unsafe {
         let mut rect = RECT::default();
         if GetWindowRect(hwnd, &mut rect).is_ok() && rect.right > rect.left && rect.bottom > rect.top {
@@ -328,17 +364,25 @@ fn destroy_chat() {
         let _ = KillTimer(hwnd, TIMER_TRIM);
         let _ = KillTimer(hwnd, TIMER_FLUSH);
         let _ = KillTimer(hwnd, TIMER_STATUS);
-        // Vaciar los WM_APP_EVENT en cola, liberando sus Box.
+        // Vaciar todos los WM_APP_* en cola, liberando sus Box: cada
+        // uno lleva su tipo de aviso en el LPARAM.
         let mut m = MSG::default();
-        while PeekMessageW(&mut m, hwnd, WM_APP_EVENT, WM_APP_EVENT, PM_REMOVE).as_bool() {
-            drop(Box::from_raw(m.lParam.0 as *mut Event));
-        }
-        let _ = DestroyWindow(hwnd);
-        for f in fonts {
-            if !f.0.is_null() {
-                let _ = DeleteObject(f);
+        for msg in [WM_APP_EVENT, WM_APP_OCR_DETECTED, WM_APP_CAPTURE_RESULT, WM_APP_TEXT_EVENT, WM_APP_TEXT_OCR, WM_APP_TEXT_VISION] {
+            while PeekMessageW(&mut m, hwnd, msg, msg, PM_REMOVE).as_bool() {
+                match m.message {
+                    WM_APP_EVENT => drop(Box::from_raw(m.lParam.0 as *mut (WindowId, usize, Event))),
+                    WM_APP_OCR_DETECTED => drop(Box::from_raw(m.lParam.0 as *mut (WindowId, String, String))),
+                    WM_APP_CAPTURE_RESULT => drop(Box::from_raw(m.lParam.0 as *mut (WindowId, String))),
+                    WM_APP_TEXT_EVENT => drop(Box::from_raw(m.lParam.0 as *mut (WindowId, usize, TextEvent))),
+                    WM_APP_TEXT_OCR => drop(Box::from_raw(m.lParam.0 as *mut (WindowId, usize, Result<String, String>))),
+                    _ => drop(Box::from_raw(m.lParam.0 as *mut (WindowId, usize, Option<bool>))),
+                }
             }
         }
+        let _ = DestroyWindow(hwnd);
+    }
+    if font_dpi != 0 {
+        SHARED_FONTS.with(|f| f.borrow_mut().release(font_dpi));
     }
     trim_working_set();
 }
@@ -346,10 +390,10 @@ fn destroy_chat() {
 /// Conversación nueva a partir de una captura, colocada junto a la selección.
 pub fn start(owner: HWND, img: Image, rect: RECT, capture: crate::image::CaptureInfo) {
     let cfg = Config::load();
-    open(owner, Conversation::new(), Arc::new(Shot::new_with_capture(img, capture)), Some(rect));
+    let Some(hwnd) = open(owner, Conversation::new(), Arc::new(Shot::new_with_capture(img, capture)), Some(rect)) else { return };
     let auto = crate::i18n::effective_auto_prompt(&cfg);
     if !auto.trim().is_empty() {
-        ask(auto, true);
+        ask(hwnd, auto, true);
     }
 }
 
@@ -357,39 +401,43 @@ pub fn resume(owner: HWND, conv: Conversation) {
     let img = std::fs::read(image_path(&conv.id)).ok().and_then(|b| Image::from_png(&b).ok());
     // Sin imagen (borrada a mano) la conversación se puede leer, pero no continuar.
     match img {
-        Some(i) => open(owner, conv, Arc::new(Shot::new(i)), None),
+        Some(i) => {
+            let _ = open(owner, conv, Arc::new(Shot::new(i)), None);
+        }
         None => {
             let blank = Image { w: 1, h: 1, px: vec![0, 0, 0, 255] };
-            open(owner, conv, Arc::new(Shot::new(blank)), None);
-            with(|c| {
+            let Some(hwnd) = open(owner, conv, Arc::new(Shot::new(blank)), None) else { return };
+            with(hwnd, |c| {
                 c.shot = None;
                 c.thumb = None;
             });
             // Sin imagen ni miniatura: botones y menú contextual fuera
             // (open() ya los había habilitado con el blanco).
-            refresh_capture_buttons();
+            refresh_capture_buttons(hwnd);
         }
     }
 }
 
-fn open(owner: HWND, conv: Conversation, shot: Arc<Shot>, near: Option<RECT>) {
-    cancel_text_reading();
-    // La caché de texto es de la captura anterior: al cambiar de
-    // captura se borra, aunque se vuelva a la misma con `open`.
-    with(|c| {
-        c.text_active = false;
-        c.text_cache = None;
-    });
-    stop();
-    if with(|_| ()).is_none() && create(owner, &conv).is_none() {
-        return;
+fn open(owner: HWND, conv: Conversation, shot: Arc<Shot>, near: Option<RECT>) -> Option<HWND> {
+    let existing = current_hwnd();
+    if let Some(hwnd) = existing {
+        cancel_text_reading(hwnd);
+        // La caché de texto es de la captura anterior: al cambiar de
+        // captura se borra, aunque se vuelva a la misma con `open`.
+        with(hwnd, |c| {
+            c.text_active = false;
+            c.text_cache = None;
+        });
+        stop(hwnd);
     }
-    if let Some(h) = with(|c| c.hwnd) {
-        unsafe {
-            let _ = KillTimer(h, TIMER_HIDE);
-            let _ = KillTimer(h, TIMER_TRIM);
-            let _ = KillTimer(h, TIMER_STATUS);
-        }
+    let hwnd = match existing {
+        Some(h) => h,
+        None => create(owner, &conv)?,
+    };
+    unsafe {
+        let _ = KillTimer(hwnd, TIMER_HIDE);
+        let _ = KillTimer(hwnd, TIMER_TRIM);
+        let _ = KillTimer(hwnd, TIMER_STATUS);
     }
     let cfg = Config::load();
     let template = cfg.browser_search_url.clone();
@@ -398,7 +446,7 @@ fn open(owner: HWND, conv: Conversation, shot: Arc<Shot>, near: Option<RECT>) {
         body += &message_rtf(m, &template, true);
     }
     let conv_id = conv.id.clone();
-    let Some((hwnd, view, input)) = with(|c| {
+    let (view, input) = with(hwnd, |c| {
         c.conv = conv;
         c.shot = Some(shot.clone());
         c.status = idle_status();
@@ -411,22 +459,21 @@ fn open(owner: HWND, conv: Conversation, shot: Arc<Shot>, near: Option<RECT>) {
         c.pending_vision_off_suggestion = None;
         c.last_forced = None;
         c.stashed_prev = None;
-        (c.hwnd, c.view, c.input)
-    }) else {
-        return;
-    };
+        (c.view, c.input)
+    })?;
     // El botón «Traducir» no debe esperar al OCR ni retrasar la primera
     // petición. Con un modelo sin visión el OCR lo hace la petición y
     // llega por `Event::Ocr`: un solo OCR por captura. Con visión, se
     // hace en otro hilo y sin retrasar la primera respuesta.
-    if let Some(t) = with(|c| c.conv.ocr.clone()).flatten().filter(|t| !t.trim().is_empty()) {
-        refresh_translate_button(&t);
+    if let Some(t) = with(hwnd, |c| c.conv.ocr.clone()).flatten().filter(|t| !t.trim().is_empty()) {
+        refresh_translate_button(hwnd, &t);
     } else if crate::llm::vision_initial(&cfg, false) {
+        let window_id = with(hwnd, |c| c.id).unwrap_or(WindowId::UNASSIGNED);
         let target = hwnd.0 as isize;
         std::thread::spawn(move || {
             if let Ok(t) = crate::ocr::recognize_shot(&shot) {
                 if !t.trim().is_empty() {
-                    let p = Box::into_raw(Box::new((conv_id, t)));
+                    let p = Box::into_raw(Box::new((window_id, conv_id, t)));
                     unsafe {
                         if PostMessageW(HWND(target as *mut _), WM_APP_OCR_DETECTED, WPARAM(0), LPARAM(p as isize)).is_err() {
                             drop(Box::from_raw(p));
@@ -436,21 +483,22 @@ fn open(owner: HWND, conv: Conversation, shot: Arc<Shot>, near: Option<RECT>) {
             }
         });
     }
-    refresh_capture_buttons();
-    make_thumb();
+    refresh_capture_buttons(hwnd);
+    make_thumb(hwnd);
     set_text(input, "");
     set_text(view, "");
-    replace_from(view, 0, &body, true);
+    replace_from(hwnd, view, 0, &body, true);
     unsafe {
         if let Some(r) = near {
             place(hwnd, r);
         }
-        layout();
+        layout(hwnd);
         let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
         let _ = SetForegroundWindow(hwnd);
         let _ = SetFocus(input);
         let _ = InvalidateRect(hwnd, None, true);
     }
+    Some(hwnd)
 }
 
 fn idle_status() -> String {
@@ -472,7 +520,7 @@ fn message_rtf(m: &Message, template: &str, final_text: bool) -> String {
     }
 }
 
-fn create(owner: HWND, conv: &Conversation) -> Option<()> {
+fn create(owner: HWND, conv: &Conversation) -> Option<HWND> {
     unsafe {
         ensure_richedit();
         let dpi = create_dpi();
@@ -491,7 +539,7 @@ fn create(owner: HWND, conv: &Conversation) -> Option<()> {
         };
         let view = child(w!("RICHEDIT50W"), w!(""), WS_VSCROLL.0 | (ES_MULTILINE | ES_READONLY) as u32, 0).ok()?;
         let input = child(w!("EDIT"), w!(""), WS_TABSTOP.0 | (ES_MULTILINE | ES_AUTOVSCROLL) as u32, ID_INPUT).ok()?;
-        // Títulos iniciales en el idioma actual; `retext_buttons()` los
+        // Títulos iniciales en el idioma actual; `retext_buttons(hwnd)` los
         // vuelve a fijar (y los actualiza al cambiar el idioma).
         let send_w = crate::util::wide(crate::i18n::t_current(crate::i18n::Key::Send));
         let again_w = crate::util::wide(crate::i18n::t_current(crate::i18n::Key::NewCapture));
@@ -568,22 +616,29 @@ fn create(owner: HWND, conv: &Conversation) -> Option<()> {
         // defecto del RichEdit: `render_text_view` lo reaplica.
         text_view::apply_default_charformat(text_view);
 
-        CHAT.set(Some(Chat {
-            hwnd, owner, view, input, send: send_b, again, sel_btn, translate_btn, enable_btn,
-            save_btn, save_as_btn, copy_btn, select_text_btn, text_view, text_back_btn, text_copy_btn, text_activate_btn, text_stop_btn,
-            text_state: None, text_gen: 0, text_cancel: None, text_active: false,
-            text_cache: None, text_copied: false, text_error: None, dialog_open: false,
-            translate_visible: false, translate_used: false, translate_text: String::new(),
-            enable_visible: false, pending_vision_off: None, pending_vision_off_suggestion: None,
-            font: HFONT::default(), small: HFONT::default(),
-            conv: conv.clone(), shot: None, thumb: None, status: String::new(),
-            gen: next_gen(), cancel: None, partial: String::new(), pending_sources: Vec::new(), pending_direct: false,
-            last_forced: None, stashed_prev: None, start: 0, dirty: false,
-            search_template: Config::load().browser_search_url,
-            sel_range: CHARRANGE::default(), sel_text: String::new(),
-        }));
-        retext_buttons();
-        fonts();
+        let window_id = CHATS.with(|c| c.borrow_mut().allocate_id());
+        CHATS.with(|c| {
+            c.borrow_mut().insert(
+                hwnd,
+                window_id,
+                Chat {
+                    hwnd, owner, view, input, send: send_b, again, sel_btn, translate_btn, enable_btn,
+                    save_btn, save_as_btn, copy_btn, select_text_btn, text_view, text_back_btn, text_copy_btn, text_activate_btn, text_stop_btn,
+                    text_state: None, text_gen: 0, text_cancel: None, text_active: false,
+                    text_cache: None, text_copied: false, text_error: None, dialog_open: false,
+                    translate_visible: false, translate_used: false, translate_text: String::new(),
+                    enable_visible: false, pending_vision_off: None, pending_vision_off_suggestion: None,
+                    id: window_id, font_dpi: 0,
+                    conv: conv.clone(), shot: None, thumb: None, status: String::new(),
+                    gen: next_gen(), cancel: None, partial: String::new(), pending_sources: Vec::new(), pending_direct: false,
+                    last_forced: None, stashed_prev: None, start: 0, dirty: false,
+                    search_template: Config::load().browser_search_url,
+                    sel_range: CHARRANGE::default(), sel_text: String::new(),
+                },
+            );
+        });
+        retext_buttons(hwnd);
+        fonts(hwnd);
         if let Some(r) = SAVED_RECT.with(|s| s.borrow_mut().take()) {
             let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
             if GetMonitorInfoW(MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool()
@@ -593,30 +648,33 @@ fn create(owner: HWND, conv: &Conversation) -> Option<()> {
                 let _ = SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
             }
         }
-        Some(())
+        Some(hwnd)
     }
 }
 
-fn fonts() {
-    let Some((hwnd, input, text_view, text_active, old)) =
-        with(|c| (c.hwnd, c.input, c.text_view, c.text_active, [c.font, c.small]))
+fn fonts(hwnd: HWND) {
+    let Some((input, text_view, text_active, old_dpi)) =
+        with(hwnd, |c| (c.input, c.text_view, c.text_active, c.font_dpi))
     else { return };
     let dpi = dpi_of(hwnd);
-    let (font, small) = (make_font(14, dpi, false), make_font(12, dpi, false));
-    with(|c| (c.font, c.small) = (font, small));
-    send(input, WM_SETFONT, font.0 as usize, 1);
-    if text_active {
-        send(text_view, WM_SETFONT, font.0 as usize, 1);
+    if old_dpi == dpi && old_dpi != 0 {
+        return;
     }
-    for f in old {
-        unsafe {
-            let _ = DeleteObject(f);
-        }
+    // Se adquiere el nuevo par antes de soltar el anterior: si la
+    // escala no cambia de fondo, las dos ventanas comparten el par.
+    let pair = SHARED_FONTS.with(|f| f.borrow_mut().acquire(dpi));
+    with(hwnd, |c| c.font_dpi = dpi);
+    send(input, WM_SETFONT, pair.main.0 as usize, 1);
+    if text_active {
+        send(text_view, WM_SETFONT, pair.main.0 as usize, 1);
+    }
+    if old_dpi != 0 {
+        SHARED_FONTS.with(|f| f.borrow_mut().release(old_dpi));
     }
     // Tras un cambio de escala, el formato de la vista se reaplica
     // (con el texto intacto, `set_segments_preserving` no reescribe).
     if text_active {
-        render_text_view();
+        render_text_view(hwnd);
     }
 }
 
@@ -753,8 +811,8 @@ fn drawn_thumb_rect(area: RECT, w: i32, h: i32) -> RECT {
     RECT { left: area.left, top: y, right: area.left + w, bottom: y + h }
 }
 
-fn layout() {
-    let Some((hwnd, kids, visible, enable_visible, text_active)) = with(|c| {
+fn layout(hwnd: HWND) {
+    let Some((hwnd, kids, visible, enable_visible, text_active)) = with(hwnd, |c| {
         (
             c.hwnd,
             [c.view, c.input, c.send, c.again, c.translate_btn, c.save_btn, c.save_as_btn, c.copy_btn, c.enable_btn, c.select_text_btn],
@@ -764,11 +822,11 @@ fn layout() {
         )
     }) else { return };
     if text_active {
-        let Some((tv, back, copy, activate, stop_btn)) = with(|c| (c.text_view, c.text_back_btn, c.text_copy_btn, c.text_activate_btn, c.text_stop_btn)) else { return };
-        let (show_activate, has_copy, busy) = with(|c| c.text_state.as_ref().map(|s| (s.show_activate(), s.copy_all_text().is_some(), s.is_busy()))).flatten().unwrap_or((false, false, false));
+        let Some((tv, back, copy, activate, stop_btn)) = with(hwnd, |c| (c.text_view, c.text_back_btn, c.text_copy_btn, c.text_activate_btn, c.text_stop_btn)) else { return };
+        let (show_activate, has_copy, busy) = with(hwnd, |c| c.text_state.as_ref().map(|s| (s.show_activate(), s.copy_all_text().is_some(), s.is_busy()))).flatten().unwrap_or((false, false, false));
         let mut c = RECT::default();
         unsafe { let _ = GetClientRect(hwnd, &mut c); }
-        let show_error = with(|c| c.text_error.is_some()).unwrap_or(false);
+        let show_error = with(hwnd, |c| c.text_error.is_some()).unwrap_or(false);
         let (v, b, cp, act, _error) = text_view::text_layout_measured(c, dpi_of(hwnd), show_activate, show_error);
         for (h, r) in [(tv, v), (back, b), (copy, cp)] {
             unsafe {
@@ -800,7 +858,7 @@ fn layout() {
                 let _ = ShowWindow(h, SW_HIDE);
             }
         }
-        hide_selection_button();
+        hide_selection_button(hwnd);
         return;
     }
     let a = areas(hwnd);
@@ -813,19 +871,19 @@ fn layout() {
         let _ = ShowWindow(kids[4], if visible { SW_SHOWNORMAL } else { SW_HIDE });
         let _ = ShowWindow(kids[8], if enable_visible { SW_SHOWNORMAL } else { SW_HIDE });
     }
-    if let Some([tv, back, copy, activate, stop_btn]) = with(|c| [c.text_view, c.text_back_btn, c.text_copy_btn, c.text_activate_btn, c.text_stop_btn]) {
+    if let Some([tv, back, copy, activate, stop_btn]) = with(hwnd, |c| [c.text_view, c.text_back_btn, c.text_copy_btn, c.text_activate_btn, c.text_stop_btn]) {
         unsafe {
             for h in [tv, back, copy, activate, stop_btn] {
                 let _ = ShowWindow(h, SW_HIDE);
             }
         }
     }
-    hide_selection_button();
+    hide_selection_button(hwnd);
 }
 
 /// La miniatura se reescala una vez, no en cada repintado.
-fn make_thumb() {
-    with(|c| {
+fn make_thumb(hwnd: HWND) {
+    with(hwnd, |c| {
         let r = areas(c.hwnd).thumb;
         c.thumb = c.shot.as_ref().map(|s| s.fitted((r.right - r.left).max(1) as u32, (r.bottom - r.top) as u32));
     });
@@ -857,7 +915,7 @@ pub(crate) fn text_end_raw_pub(view: HWND) -> i32 { text_end_raw(view) }
 /// Sustituye lo que hay desde `start` por `body` (RTF), sin mover al usuario si ha subido a leer.
 /// La máscara de eventos se suspende durante la sustitución y el botón
 /// de selección se actualiza una sola vez, al final, según la selección real.
-fn replace_from(view: HWND, start: i32, body: &str, force_end: bool) {
+fn replace_from(hwnd: HWND, view: HWND, start: i32, body: &str, force_end: bool) {
     unsafe {
         let mask = send(view, EM_GETEVENTMASK, 0, 0);
         send(view, EM_SETEVENTMASK, 0, 0);
@@ -897,20 +955,20 @@ fn replace_from(view: HWND, start: i32, body: &str, force_end: bool) {
         send(view, EM_SETEVENTMASK, 0, mask);
         let _ = InvalidateRect(view, None, true);
     }
-    update_selection_button();
+    update_selection_button(hwnd);
 }
 
-fn append(view: HWND, body: &str, force_end: bool) {
+fn append(hwnd: HWND, view: HWND, body: &str, force_end: bool) {
     let end = text_end(view);
-    replace_from(view, end, body, force_end);
+    replace_from(hwnd, view, end, body, force_end);
 }
 
 /// Muestra «Traducir» solo si el texto OCR es otro idioma con claridad
 /// y no se está respondiendo ya.
-fn refresh_translate_button(text: &str) {
+fn refresh_translate_button(hwnd: HWND, text: &str) {
     // El texto se guarda siempre (aunque haya una respuesta en curso y
     // no se pueda mostrar): `finish` lo reevalúa al terminar.
-    let show = with(|c| {
+    let show = with(hwnd, |c| {
         c.translate_text = text.to_string();
         if c.cancel.is_some() || c.translate_used {
             false
@@ -922,31 +980,31 @@ fn refresh_translate_button(text: &str) {
             })
         }
     }) == Some(true);
-    with(|c| c.translate_visible = show);
-    layout();
+    with(hwnd, |c| c.translate_visible = show);
+    layout(hwnd);
 }
 
-fn hide_translate_button() {
-    with(|c| c.translate_visible = false);
-    if let Some(h) = with(|c| c.translate_btn) {
+fn hide_translate_button(hwnd: HWND) {
+    with(hwnd, |c| c.translate_visible = false);
+    if let Some(h) = with(hwnd, |c| c.translate_btn) {
         unsafe {
             let _ = ShowWindow(h, SW_HIDE);
         }
     }
 }
 
-fn hide_enable_vision_button() {
-    with(|c| c.enable_visible = false);
-    if let Some(h) = with(|c| c.enable_btn) {
+fn hide_enable_vision_button(hwnd: HWND) {
+    with(hwnd, |c| c.enable_visible = false);
+    if let Some(h) = with(hwnd, |c| c.enable_btn) {
         unsafe {
             let _ = ShowWindow(h, SW_HIDE);
         }
     }
 }
 
-fn show_enable_vision_button() {
-    with(|c| c.enable_visible = true);
-    layout();
+fn show_enable_vision_button(hwnd: HWND) {
+    with(hwnd, |c| c.enable_visible = true);
+    layout(hwnd);
 }
 
 fn vision_off_suggestion_text(model: &str, sees: Option<bool>) -> String {
@@ -959,42 +1017,42 @@ fn vision_off_suggestion_text(model: &str, sees: Option<bool>) -> String {
 
 // ---------- Conversación ----------
 
-fn ask(text: String, auto: bool) {
-    ask_mode(text, auto, None);
+fn ask(hwnd: HWND, text: String, auto: bool) {
+    ask_mode(hwnd, text, auto, None);
 }
 
-fn ask_mode(text: String, auto: bool, forced: Option<crate::harness::Mode>) {
-    ask_mode_inner(text, auto, forced, false);
+fn ask_mode(hwnd: HWND, text: String, auto: bool, forced: Option<crate::harness::Mode>) {
+    ask_mode_inner(hwnd, text, auto, forced, false);
 }
 
 /// Con `replace`, la pregunta ya está en la vista y en el historial:
 /// solo se repite la petición (con la imagen) y la respuesta anterior,
 /// solo con texto, se aparta para no arrastrarla como contexto.
-fn ask_mode_inner(text: String, auto: bool, forced: Option<crate::harness::Mode>, replace: bool) {
+fn ask_mode_inner(hwnd: HWND, text: String, auto: bool, forced: Option<crate::harness::Mode>, replace: bool) {
     // El modo se decide una sola vez aquí (forzado o `classify`): así
     // `pending_direct` y la petición usan el mismo, también cuando el
     // usuario escribe «tradúcelo» sin pulsar el botón.
     let mode = forced.unwrap_or_else(|| crate::harness::classify(&text, auto));
     // Mientras se responde no se ofrece «Traducir»: `finish` lo reevalúa.
-    hide_translate_button();
-    hide_enable_vision_button();
-    with(|c| {
+    hide_translate_button(hwnd);
+    hide_enable_vision_button(hwnd);
+    with(hwnd, |c| {
         c.pending_vision_off = None;
         c.pending_vision_off_suggestion = None;
         c.last_forced = forced;
         c.stashed_prev = None;
     });
-    let Some((hwnd, view, template)) = with(|c| (c.hwnd, c.view, c.search_template.clone())) else { return };
+    let Some((hwnd, view, template)) = with(hwnd, |c| (c.hwnd, c.view, c.search_template.clone())) else { return };
     if !replace && !auto {
         let msg = Message { role: "user".into(), text: text.clone(), auto, ..Default::default() };
-        append(view, &message_rtf(&msg, &template, true), true);
+        append(hwnd, view, &message_rtf(&msg, &template, true), true);
     }
     let start = if replace {
-        with(|c| c.start).unwrap_or(0)
+        with(hwnd, |c| c.start).unwrap_or(0)
     } else {
         text_end(view)
     };
-    let Some((conv, shot, gen, cancel)) = with(|c| {
+    let Some((conv, shot, gen, cancel)) = with(hwnd, |c| {
         let shot = c.shot.clone()?;
         if replace {
             // La respuesta anterior solo con texto sale del contexto;
@@ -1015,15 +1073,16 @@ fn ask_mode_inner(text: String, auto: bool, forced: Option<crate::harness::Mode>
         Some((c.conv.clone(), shot, c.gen, cancel))
     })
     .flatten() else {
-        return append(view, &md::plain(crate::i18n::t_current(crate::i18n::Key::CaptureGone), md::ERROR), true);
+        return append(hwnd, view, &md::plain(crate::i18n::t_current(crate::i18n::Key::CaptureGone), md::ERROR), true);
     };
-    set_status(crate::i18n::t_current(crate::i18n::Key::Preparing));
-    refresh_send();
+    set_status(hwnd, crate::i18n::t_current(crate::i18n::Key::Preparing));
+    refresh_send(hwnd);
+    let window_id = with(hwnd, |c| c.id).unwrap_or(WindowId::UNASSIGNED);
     let target = hwnd.0 as isize;
     std::thread::spawn(move || {
         let emit = |e: Event| unsafe {
-            let p = Box::into_raw(Box::new(e));
-            if PostMessageW(HWND(target as *mut _), WM_APP_EVENT, WPARAM(gen), LPARAM(p as isize)).is_err() {
+            let p = Box::into_raw(Box::new((window_id, gen, e)));
+            if PostMessageW(HWND(target as *mut _), WM_APP_EVENT, WPARAM(0), LPARAM(p as isize)).is_err() {
                 drop(Box::from_raw(p));
             }
         };
@@ -1031,24 +1090,27 @@ fn ask_mode_inner(text: String, auto: bool, forced: Option<crate::harness::Mode>
     });
 }
 
-fn on_event(gen: usize, e: Event) {
-    let Some((hwnd, view, current)) = with(|c| (c.hwnd, c.view, c.gen == gen && c.cancel.is_some())) else { return };
+fn on_event(hwnd: HWND, id: WindowId, gen: usize, e: Event) {
+    if !is_current(hwnd, id) {
+        return;
+    }
+    let Some((hwnd, view, current)) = with(hwnd, |c| (c.hwnd, c.view, c.gen == gen && c.cancel.is_some())) else { return };
     if !current {
         return;
     }
     match e {
-        Event::Status(s) => set_status(&s),
+        Event::Status(s) => set_status(hwnd, &s),
         Event::Ocr(t) => {
-            with(|c| c.conv.ocr = Some(t.clone()));
+            with(hwnd, |c| c.conv.ocr = Some(t.clone()));
             // El OCR de la petición (modelo sin visión) es el único: el
             // botón «Traducir» se decide a partir de él, sin otro OCR.
-            refresh_translate_button(&t);
+            refresh_translate_button(hwnd, &t);
         }
         Event::Sources(s) => {
-            with(|c| c.pending_sources = s);
+            with(hwnd, |c| c.pending_sources = s);
         }
         Event::Delta(t) => {
-            let first = with(|c| {
+            let first = with(hwnd, |c| {
                 c.partial += &t;
                 !std::mem::replace(&mut c.dirty, true)
             });
@@ -1064,20 +1126,20 @@ fn on_event(gen: usize, e: Event) {
             // saca del historial y el botón lo vuelve a lanzar con la
             // misma captura. Con la captura ya no disponible no se
             // ofrece nada.
-            let retry = with(|c| c.shot.is_some()).filter(|s| *s).and_then(|_| {
-                with(|c| c.conv.messages.last().filter(|m| m.role == "user").map(|m| VisionOffRetry { text: m.text.clone(), auto: m.auto, forced: c.last_forced, replace: false }))
+            let retry = with(hwnd, |c| c.shot.is_some()).filter(|s| *s).and_then(|_| {
+                with(hwnd, |c| c.conv.messages.last().filter(|m| m.role == "user").map(|m| VisionOffRetry { text: m.text.clone(), auto: m.auto, forced: c.last_forced, replace: false }))
             }).flatten();
-            with(|c| c.pending_vision_off_suggestion = None);
-            finish(false);
+            with(hwnd, |c| c.pending_vision_off_suggestion = None);
+            finish(hwnd, false);
             let text = if sees == Some(true) {
                 crate::i18n::t_current(crate::i18n::Key::VisionOffCanSee).replace("{}", &model)
             } else {
                 crate::i18n::t_current(crate::i18n::Key::VisionOffUnknownNoText).into()
             };
-            append(view, &md::plain(&text, md::MUTED), true);
+            append(hwnd, view, &md::plain(&text, md::MUTED), true);
             if let Some(retry) = retry {
-                with(|c| c.pending_vision_off = Some(retry));
-                show_enable_vision_button();
+                with(hwnd, |c| c.pending_vision_off = Some(retry));
+                show_enable_vision_button(hwnd);
             }
         }
         Event::VisionOffWithText { model, sees } => {
@@ -1085,9 +1147,9 @@ fn on_event(gen: usize, e: Event) {
             // `finish` añade la sugerencia y ofrece el botón. El
             // reintento se guarda ya, con el modo forzado original,
             // para sustituir esa respuesta al pulsar el botón.
-            with(|c| c.pending_vision_off_suggestion = Some((model, sees)));
-            if with(|c| c.shot.is_some()) == Some(true) {
-                let retry = with(|c| {
+            with(hwnd, |c| c.pending_vision_off_suggestion = Some((model, sees)));
+            if with(hwnd, |c| c.shot.is_some()) == Some(true) {
+                let retry = with(hwnd, |c| {
                     c.conv.messages.last().filter(|m| m.role == "user").map(|m| VisionOffRetry {
                         text: m.text.clone(),
                         auto: m.auto,
@@ -1096,22 +1158,22 @@ fn on_event(gen: usize, e: Event) {
                     })
                 }).flatten();
                 if let Some(retry) = retry {
-                    with(|c| c.pending_vision_off = Some(retry));
+                    with(hwnd, |c| c.pending_vision_off = Some(retry));
                 }
             }
         }
-        Event::Done => finish(false),
+        Event::Done => finish(hwnd, false),
         Event::Error(err) => {
-            with(|c| {
+            with(hwnd, |c| {
                 c.pending_vision_off_suggestion = None;
                 c.pending_vision_off = None;
             });
-            let partial = with(|c| !c.partial.trim().is_empty()) == Some(true);
-            let retry = if partial { None } else { with(|c| c.conv.messages.last().map(|m| m.text.clone())).flatten() };
-            finish(false);
-            append(view, &md::plain(&err, md::ERROR), true);
+            let partial = with(hwnd, |c| !c.partial.trim().is_empty()) == Some(true);
+            let retry = if partial { None } else { with(hwnd, |c| c.conv.messages.last().map(|m| m.text.clone())).flatten() };
+            finish(hwnd, false);
+            append(hwnd, view, &md::plain(&err, md::ERROR), true);
             // La pregunta vuelve a la caja para reintentar con Intro.
-            if let (Some(t), Some(input)) = (retry, with(|c| c.input)) {
+            if let (Some(t), Some(input)) = (retry, with(hwnd, |c| c.input)) {
                 if window_text(input).is_empty() {
                     set_text(input, &t);
                     send(input, EM_SETSEL, t.encode_utf16().count(), t.encode_utf16().count() as isize);
@@ -1121,8 +1183,8 @@ fn on_event(gen: usize, e: Event) {
     }
 }
 
-fn flush(final_text: bool) {
-    if let Some((hwnd, view, start, text, template, sources, direct)) = with(|c| {
+fn flush(hwnd: HWND, final_text: bool) {
+    if let Some((hwnd, view, start, text, template, sources, direct)) = with(hwnd, |c| {
         c.dirty = false;
         (c.hwnd, c.view, c.start, c.partial.clone(), c.search_template.clone(), c.pending_sources.clone(), c.pending_direct)
     }) {
@@ -1131,15 +1193,15 @@ fn flush(final_text: bool) {
         }
         if !text.is_empty() {
             let msg = Message { role: "assistant".into(), text, auto: false, sources, direct };
-            replace_from(view, start, &message_rtf(&msg, &template, final_text), false);
+            replace_from(hwnd, view, start, &message_rtf(&msg, &template, final_text), false);
         }
     }
 }
 
 /// Cierra la respuesta en curso guardando lo recibido. Con `stopped`
 /// (pulsó «Parar») no se pierde la pregunta aunque no haya texto.
-fn finish(stopped: bool) {
-    flush(true);
+fn finish(hwnd: HWND, stopped: bool) {
+    flush(hwnd, true);
     enum Outcome {
         /// Respuesta nueva guardada.
         New,
@@ -1150,7 +1212,7 @@ fn finish(stopped: bool) {
         /// Parado sin texto: la pregunta del usuario se conserva.
         StoppedEmpty,
     }
-    let outcome = with(|c| {
+    let outcome = with(hwnd, |c| {
         c.cancel = None;
         let text = std::mem::take(&mut c.partial);
         let sources = std::mem::take(&mut c.pending_sources);
@@ -1186,35 +1248,35 @@ fn finish(stopped: bool) {
         Outcome::New => {
             // Tras el `flush` (que reescribe desde `start`): la
             // sugerencia se añade aquí, no se borra.
-            if let Some((view, suggestion)) = with(|c| c.view).zip(with(|c| c.pending_vision_off_suggestion.take()).flatten()) {
-                append(view, &md::plain(&vision_off_suggestion_text(&suggestion.0, suggestion.1), md::MUTED), true);
+            if let Some((view, suggestion)) = with(hwnd, |c| c.view).zip(with(hwnd, |c| c.pending_vision_off_suggestion.take()).flatten()) {
+                append(hwnd, view, &md::plain(&vision_off_suggestion_text(&suggestion.0, suggestion.1), md::MUTED), true);
             }
             // Con texto legible y envío desactivado, el botón sale
             // al terminar, no durante la respuesta.
-            if with(|c| c.shot.is_some() && c.pending_vision_off.is_some()) == Some(true) {
-                show_enable_vision_button();
+            if with(hwnd, |c| c.shot.is_some() && c.pending_vision_off.is_some()) == Some(true) {
+                show_enable_vision_button(hwnd);
             }
         }
         Outcome::Restored => {}
         Outcome::None => {
-            with(|c| {
+            with(hwnd, |c| {
                 c.pending_vision_off_suggestion = None;
                 c.pending_vision_off = None;
             });
         }
         Outcome::StoppedEmpty => {
-            with(|c| {
+            with(hwnd, |c| {
                 c.pending_vision_off_suggestion = None;
                 c.pending_vision_off = None;
             });
         }
     }
     if stopped {
-        if let Some(view) = with(|c| c.view) {
-            append(view, &md::plain(crate::i18n::t_current(crate::i18n::Key::AnswerStopped), md::MUTED), true);
+        if let Some(view) = with(hwnd, |c| c.view) {
+            append(hwnd, view, &md::plain(crate::i18n::t_current(crate::i18n::Key::AnswerStopped), md::MUTED), true);
         }
         if matches!(outcome, Outcome::StoppedEmpty) {
-            if let (Some(t), Some(input)) = (with(|c| c.conv.messages.last().filter(|m| m.role == "user").map(|m| m.text.clone())).flatten(), with(|c| c.input)) {
+            if let (Some(t), Some(input)) = (with(hwnd, |c| c.conv.messages.last().filter(|m| m.role == "user").map(|m| m.text.clone())).flatten(), with(hwnd, |c| c.input)) {
                 if window_text(input).is_empty() {
                     set_text(input, &t);
                     send(input, EM_SETSEL, t.encode_utf16().count(), t.encode_utf16().count() as isize);
@@ -1225,22 +1287,22 @@ fn finish(stopped: bool) {
     // La petición terminó: si «Traducir» no se usó y ya se conoce el
     // texto de la captura, se vuelve a evaluar (por si llegó con otra
     // respuesta en curso y `refresh_translate_button` no lo mostró).
-    if let Some(text) = with(|c| {
+    if let Some(text) = with(hwnd, |c| {
         if c.translate_used || c.translate_text.trim().is_empty() {
             None
         } else {
             Some(c.translate_text.clone())
         }
     }).flatten() {
-        refresh_translate_button(&text);
+        refresh_translate_button(hwnd, &text);
     }
-    set_status(&idle_status());
-    refresh_send();
-    schedule_destroy_if_idle();
+    set_status(hwnd, &idle_status());
+    refresh_send(hwnd);
+    schedule_destroy_if_idle(hwnd);
 }
 
-fn stop() {
-    let running = with(|c| match &c.cancel {
+fn stop(hwnd: HWND) {
+    let running = with(hwnd, |c| match &c.cancel {
         Some(f) => {
             f.request();
             true
@@ -1248,12 +1310,12 @@ fn stop() {
         None => false,
     });
     if running == Some(true) {
-        finish(true);
+        finish(hwnd, true);
     }
 }
 
-fn set_status(s: &str) {
-    if let Some(hwnd) = with(|c| {
+fn set_status(hwnd: HWND, s: &str) {
+    if let Some(hwnd) = with(hwnd, |c| {
         c.status = s.into();
         c.hwnd
     }) {
@@ -1265,8 +1327,8 @@ fn set_status(s: &str) {
 
 /// Reescribe los textos de los botones con el idioma actual (al
 /// abrir y al cambiar el idioma en Ajustes, vía `config_changed`).
-fn retext_buttons() {
-    if let Some((hwnd, send, again, translate, enable, sel, save, save_as, copy, busy, select_text, text_back, text_copy, text_activate, text_stop)) = with(|c| (
+fn retext_buttons(hwnd: HWND) {
+    if let Some((hwnd, send, again, translate, enable, sel, save, save_as, copy, busy, select_text, text_back, text_copy, text_activate, text_stop)) = with(hwnd, |c| (
         c.hwnd, c.send, c.again, c.translate_btn, c.enable_btn, c.sel_btn, c.save_btn, c.save_as_btn, c.copy_btn, c.cancel.is_some(),
         c.select_text_btn, c.text_back_btn, c.text_copy_btn, c.text_activate_btn, c.text_stop_btn,
     )) {
@@ -1286,7 +1348,7 @@ fn retext_buttons() {
         // El ancho de los botones de captura se mide por texto
         // (`capture_button_rects`): sin relayout, un cambio de idioma
         // deja los botones con el ancho del idioma anterior y cortan.
-        layout();
+        layout(hwnd);
         unsafe {
             for h in [send, again, translate, enable, sel, save, save_as, copy, select_text, text_back, text_copy, text_activate, text_stop] {
                 let _ = InvalidateRect(h, None, true);
@@ -1296,31 +1358,31 @@ fn retext_buttons() {
     }
 }
 
-fn on_enable_vision_click() {
-    if with(|c| c.cancel.is_some()) == Some(true) {
+fn on_enable_vision_click(hwnd: HWND) {
+    if with(hwnd, |c| c.cancel.is_some()) == Some(true) {
         return;
     }
-    let Some(retry) = with(|c| c.pending_vision_off.take()).flatten() else { return };
-    hide_enable_vision_button();
+    let Some(retry) = with(hwnd, |c| c.pending_vision_off.take()).flatten() else { return };
+    hide_enable_vision_button(hwnd);
     match crate::llm::enable_vision() {
         Ok(()) => {
             crate::settings::vision_enabled_from_chat();
-            ask_mode_inner(retry.text, retry.auto, retry.forced, retry.replace);
+            ask_mode_inner(hwnd, retry.text, retry.auto, retry.forced, retry.replace);
         }
         Err(e) => {
             // Sin fingir que se activó: el botón vuelve para reintentar
             // y el error se muestra en la conversación.
-            with(|c| c.pending_vision_off = Some(retry));
-            show_enable_vision_button();
-            if let Some(view) = with(|c| c.view) {
-                append(view, &md::plain(&e, md::ERROR), true);
+            with(hwnd, |c| c.pending_vision_off = Some(retry));
+            show_enable_vision_button(hwnd);
+            if let Some(view) = with(hwnd, |c| c.view) {
+                append(hwnd, view, &md::plain(&e, md::ERROR), true);
             }
         }
     }
 }
 
-fn refresh_send() {
-    if let Some((b, busy)) = with(|c| (c.send, c.cancel.is_some())) {
+fn refresh_send(hwnd: HWND) {
+    if let Some((b, busy)) = with(hwnd, |c| (c.send, c.cancel.is_some())) {
         set_text(b, if busy { crate::i18n::t_current(crate::i18n::Key::Stop) } else { crate::i18n::t_current(crate::i18n::Key::Send) });
         unsafe {
             let _ = InvalidateRect(b, None, true);
@@ -1328,8 +1390,8 @@ fn refresh_send() {
     }
 }
 
-fn refresh_capture_buttons() {
-    if let Some((btns, has)) = with(|c| ([c.save_btn, c.save_as_btn, c.copy_btn, c.select_text_btn], c.shot.is_some())) {
+fn refresh_capture_buttons(hwnd: HWND) {
+    if let Some((btns, has)) = with(hwnd, |c| ([c.save_btn, c.save_as_btn, c.copy_btn, c.select_text_btn], c.shot.is_some())) {
         for b in btns {
             unsafe {
                 let _ = EnableWindow(b, if has { BOOL(1) } else { BOOL(0) });
@@ -1342,8 +1404,8 @@ fn refresh_capture_buttons() {
 
 /// Cancela la lectura en curso (si la hay) y descarta su estado: los
 /// resultados con la generación anterior no se aplican.
-fn cancel_text_reading() {
-    with(|c| {
+fn cancel_text_reading(hwnd: HWND) {
+    with(hwnd, |c| {
         if let Some(f) = &c.text_cancel {
             f.request();
         }
@@ -1356,8 +1418,8 @@ fn cancel_text_reading() {
 /// «Parar» de la vista de texto: corta la lectura de la IA y conserva
 /// el OCR y lo ya escrito, marcándolo como detenido. Los eventos de
 /// la generación anterior se descartan al subir `text_gen`.
-fn stop_text_reading() {
-    with(|c| {
+fn stop_text_reading(hwnd: HWND) {
+    with(hwnd, |c| {
         if let Some(f) = &c.text_cancel {
             f.request();
         }
@@ -1367,12 +1429,12 @@ fn stop_text_reading() {
             s.stop_ai();
         }
     });
-    render_text_view();
-    layout();
+    render_text_view(hwnd);
+    layout(hwnd);
 }
 
-fn store_text_cache_ocr(text: String) {
-    with(|c| {
+fn store_text_cache_ocr(hwnd: HWND, text: String) {
+    with(hwnd, |c| {
         let key = text_cache_key(&Config::load());
         let entry = c.text_cache.get_or_insert_with(|| TextCache { conv_id: c.conv.id.clone(), key: key.clone(), ocr: None, ai: None });
         if entry.conv_id != c.conv.id || entry.key != key {
@@ -1382,8 +1444,8 @@ fn store_text_cache_ocr(text: String) {
     });
 }
 
-fn store_text_cache_ai(ai: text_view::AiState) {
-    with(|c| {
+fn store_text_cache_ai(hwnd: HWND, ai: text_view::AiState) {
+    with(hwnd, |c| {
         let key = text_cache_key(&Config::load());
         let entry = c.text_cache.get_or_insert_with(|| TextCache { conv_id: c.conv.id.clone(), key: key.clone(), ocr: None, ai: None });
         if entry.conv_id != c.conv.id || entry.key != key {
@@ -1393,14 +1455,14 @@ fn store_text_cache_ai(ai: text_view::AiState) {
     });
 }
 
-fn render_text_view() {
-    let Some((view, segments)) = with(|c| {
+fn render_text_view(hwnd: HWND) {
+    let Some((view, segments)) = with(hwnd, |c| {
         c.text_state.as_ref().map(|s| (c.text_view, s.render_segments()))
     }).flatten() else { return };
     text_view::set_segments_preserving(view, &segments);
     // El botón «Copiar todo» se desactiva si no hay nada que copiar.
-    if let Some(copy) = with(|c| c.text_copy_btn) {
-        let enabled = with(|c| c.text_state.as_ref().is_some_and(|s| s.copy_all_text().is_some())).unwrap_or(false);
+    if let Some(copy) = with(hwnd, |c| c.text_copy_btn) {
+        let enabled = with(hwnd, |c| c.text_state.as_ref().is_some_and(|s| s.copy_all_text().is_some())).unwrap_or(false);
         unsafe {
             let _ = EnableWindow(copy, if enabled { BOOL(1) } else { BOOL(0) });
         }
@@ -1410,8 +1472,8 @@ fn render_text_view() {
 /// Solo cambia el texto del botón «Copiar todo» («Copiado» o su texto
 /// normal): el layout mide siempre el texto normal, así que el ancho
 /// no varía, y el RichEdit no se toca.
-fn refresh_text_copy_button() {
-    let Some((btn, copied)) = with(|c| (c.text_copy_btn, c.text_copied)) else { return };
+fn refresh_text_copy_button(hwnd: HWND) {
+    let Some((btn, copied)) = with(hwnd, |c| (c.text_copy_btn, c.text_copied)) else { return };
     let key = if copied { crate::i18n::Key::TextCopied } else { crate::i18n::Key::TextCopyAll };
     set_text(btn, crate::i18n::t_current(key));
     unsafe {
@@ -1419,12 +1481,13 @@ fn refresh_text_copy_button() {
     }
 }
 
-fn launch_text_ai(shot: Arc<Shot>, id: String, cfg: Config, gen: usize, cancel: Arc<llm::Stop>, target: isize) {
+fn launch_text_ai(hwnd: HWND, shot: Arc<Shot>, id: String, cfg: Config, gen: usize, window_id: WindowId, cancel: Arc<llm::Stop>) {
+    let target = hwnd.0 as isize;
     std::thread::spawn(move || {
         let capture = shot.capture();
         let (png, w, h, upscaled) = shot.text_png_info(&id);
         let emit = |e: TextEvent| unsafe {
-            let p = Box::into_raw(Box::new((gen, e)));
+            let p = Box::into_raw(Box::new((window_id, gen, e)));
             if PostMessageW(HWND(target as *mut _), WM_APP_TEXT_EVENT, WPARAM(0), LPARAM(p as isize)).is_err() {
                 drop(Box::from_raw(p));
             }
@@ -1437,14 +1500,14 @@ fn text_cache_key(cfg: &Config) -> String {
     format!("{}|{}", cfg.endpoint, cfg.model)
 }
 
-fn open_text_view() {
-    if with(|c| c.text_active).unwrap_or(false) {
+fn open_text_view(hwnd: HWND) {
+    if with(hwnd, |c| c.text_active).unwrap_or(false) {
         return;
     }
-    let Some((hwnd, shot, id, cached_ocr_conv)) = with(|c| c.shot.as_ref().map(|shot| (c.hwnd, shot.clone(), c.conv.id.clone(), c.conv.ocr.clone()))).flatten() else { return };
+    let Some((hwnd, shot, id, cached_ocr_conv)) = with(hwnd, |c| c.shot.as_ref().map(|shot| (c.hwnd, shot.clone(), c.conv.id.clone(), c.conv.ocr.clone()))).flatten() else { return };
     let cfg = Config::load();
     let key = text_cache_key(&cfg);
-    let cached_entry = with(|c| c.text_cache.clone().filter(|e| e.conv_id == id && e.key == key)).flatten();
+    let cached_entry = with(hwnd, |c| c.text_cache.clone().filter(|e| e.conv_id == id && e.key == key)).flatten();
     let cached_ocr = cached_entry.as_ref().and_then(|e| e.ocr.clone())
         .or_else(|| cached_ocr_conv.filter(|t| !t.trim().is_empty()));
     let cached_ai = cached_entry.as_ref().and_then(|e| e.ai.clone());
@@ -1468,10 +1531,11 @@ fn open_text_view() {
     } else {
         None
     };
-    let gen = with(|c| {
+    let gen = with(hwnd, |c| {
         c.text_gen = next_gen();
         c.text_gen
     }).unwrap_or(0);
+    let window_id = with(hwnd, |c| c.id).unwrap_or(WindowId::UNASSIGNED);
     let cancel = Arc::new(llm::Stop::new());
     let initial = if let Some(ai) = cached_ai.filter(|_| cached_ai_terminal) {
         text_view::State::new_with_ai(gen, ai, None, false)
@@ -1482,30 +1546,30 @@ fn open_text_view() {
     } else {
         text_view::State::new(gen, false, vision_off_model, true)
     };
-    with(|c| {
+    with(hwnd, |c| {
         c.text_state = Some(initial);
         c.text_cancel = Some(cancel.clone());
         c.text_active = true;
     });
     if let Some(t) = cached_ocr.as_ref().filter(|t| !t.trim().is_empty()) {
-        with(|c| {
+        with(hwnd, |c| {
             if let Some(s) = &mut c.text_state {
                 s.apply_ocr(gen, Ok(t.clone()));
             }
         });
     }
-    hide_selection_button();
-    layout();
-    render_text_view();
+    hide_selection_button(hwnd);
+    layout(hwnd);
+    render_text_view(hwnd);
     unsafe {
-        let _ = SetFocus(with(|c| c.text_view).unwrap_or_default());
+        let _ = SetFocus(with(hwnd, |c| c.text_view).unwrap_or_default());
     }
-    let target = hwnd.0 as isize;
     if cached_ocr.is_none() {
         let shot = shot.clone();
+        let target = hwnd.0 as isize;
         std::thread::spawn(move || {
             let result = crate::ocr::recognize_shot(&shot).map_err(|e| e.message().to_string());
-            let p = Box::into_raw(Box::new((gen, result)));
+            let p = Box::into_raw(Box::new((window_id, gen, result)));
             unsafe {
                 if PostMessageW(HWND(target as *mut _), WM_APP_TEXT_OCR, WPARAM(0), LPARAM(p as isize)).is_err() {
                     drop(Box::from_raw(p));
@@ -1516,9 +1580,10 @@ fn open_text_view() {
     if checking {
         let cfg = cfg.clone();
         let cancel = cancel.clone();
+        let target = hwnd.0 as isize;
         std::thread::spawn(move || {
             let result = crate::llm::probe_vision_if_declared_text(&cfg, &cancel);
-            let p = Box::into_raw(Box::new((gen, result)));
+            let p = Box::into_raw(Box::new((window_id, gen, result)));
             unsafe {
                 if PostMessageW(HWND(target as *mut _), WM_APP_TEXT_VISION, WPARAM(0), LPARAM(p as isize)).is_err() {
                     drop(Box::from_raw(p));
@@ -1526,21 +1591,21 @@ fn open_text_view() {
             }
         });
     } else if ai_requested && !cached_ai_terminal {
-        launch_text_ai(shot, id, cfg, gen, cancel, target);
+        launch_text_ai(hwnd, shot, id, cfg, gen, window_id, cancel);
     }
 }
 
-fn close_text_view() {
-    if with(|c| c.text_active).unwrap_or(false) {
-        cancel_text_reading();
+fn close_text_view(hwnd: HWND) {
+    if with(hwnd, |c| c.text_active).unwrap_or(false) {
+        cancel_text_reading(hwnd);
         // La caché se conserva: volver a abrir no repite OCR ni IA.
-        with(|c| {
+        with(hwnd, |c| {
             c.text_active = false;
             c.text_copied = false;
             c.text_error = None;
         });
-        layout();
-        if let Some(input) = with(|c| c.input) {
+        layout(hwnd);
+        if let Some(input) = with(hwnd, |c| c.input) {
             unsafe {
                 let _ = SetFocus(input);
             }
@@ -1548,67 +1613,67 @@ fn close_text_view() {
     }
 }
 
-fn on_text_copy_all_click() {
-    let Some(text) = with(|c| c.text_state.as_ref().and_then(|s| s.copy_all_text())).flatten() else { return };
+fn on_text_copy_all_click(hwnd: HWND) {
+    let Some(text) = with(hwnd, |c| c.text_state.as_ref().and_then(|s| s.copy_all_text())).flatten() else { return };
     match text_view::set_clipboard_text(&text) {
-        Ok(()) => { with(|c| c.text_copied = true); }
-        Err(e) => { with(|c| c.text_error = Some(crate::i18n::t_current(crate::i18n::Key::TextCopyFailed).replace("{}", &e))); }
+        Ok(()) => { with(hwnd, |c| c.text_copied = true); }
+        Err(e) => { with(hwnd, |c| c.text_error = Some(crate::i18n::t_current(crate::i18n::Key::TextCopyFailed).replace("{}", &e))); }
     }
-    if let Some(hwnd) = with(|c| c.hwnd) {
+    if let Some(hwnd) = with(hwnd, |c| c.hwnd) {
         unsafe {
             let _ = SetTimer(hwnd, TIMER_TEXT_COPY, 2_000, None);
         }
     }
     // Éxito: solo el botón. Error: línea fuera del texto, con hueco.
-    if with(|c| c.text_error.is_some()).unwrap_or(false) {
-        layout();
-        if let Some(hwnd) = with(|c| c.hwnd) {
+    if with(hwnd, |c| c.text_error.is_some()).unwrap_or(false) {
+        layout(hwnd);
+        if let Some(hwnd) = with(hwnd, |c| c.hwnd) {
             unsafe {
                 let _ = InvalidateRect(hwnd, None, true);
             }
         }
     } else {
-        refresh_text_copy_button();
+        refresh_text_copy_button(hwnd);
     }
 }
 
-fn on_text_activate_click() {
-    if with(|c| c.text_state.as_ref().is_some_and(|s| !s.show_activate())).unwrap_or(true) {
+fn on_text_activate_click(hwnd: HWND) {
+    if with(hwnd, |c| c.text_state.as_ref().is_some_and(|s| !s.show_activate())).unwrap_or(true) {
         return;
     }
     match crate::llm::enable_vision() {
         Ok(()) => {
             crate::settings::vision_enabled_from_chat();
             // Sin salir de la vista: se relanza la IA con el envío on.
-            let Some((shot, id, gen, cancel, target)) = with(|c| {
-                c.text_state.as_ref().map(|_| (c.shot.clone(), c.conv.id.clone(), c.text_gen, c.text_cancel.clone(), c.hwnd.0 as isize))
+            let Some((shot, id, gen, cancel, window_id)) = with(hwnd, |c| {
+                c.text_state.as_ref().map(|_| (c.shot.clone(), c.conv.id.clone(), c.text_gen, c.text_cancel.clone(), c.id))
             }).flatten() else { return };
             let Some(shot) = shot else { return };
             let Some(cancel) = cancel else { return };
             // Marcar Pending sin tocar el OCR ya aplicado: la sonda
             // `Some(true)` hace exactamente eso si la generación cuadra.
-            with(|c| {
+            with(hwnd, |c| {
                 if let Some(s) = &mut c.text_state {
                     s.apply_vision_probe(gen, Some(true));
                 }
             });
-            layout();
-            render_text_view();
+            layout(hwnd);
+            render_text_view(hwnd);
             let cfg = Config::load();
-            launch_text_ai(shot, id, cfg, gen, cancel, target);
+            launch_text_ai(hwnd, shot, id, cfg, gen, window_id, cancel);
         }
         Err(e) => {
             // Sin fingir que se activó: error en una línea fuera del
             // texto, durante 2 s, como en «Copiar todo».
-            with(|c| c.text_error = Some(e));
-            if let Some(hwnd) = with(|c| c.hwnd) {
+            with(hwnd, |c| c.text_error = Some(e));
+            if let Some(hwnd) = with(hwnd, |c| c.hwnd) {
                 unsafe {
                     let _ = SetTimer(hwnd, TIMER_TEXT_COPY, 2_000, None);
                 }
             }
-            layout();
+            layout(hwnd);
             unsafe {
-                if let Some(h) = with(|c| c.hwnd) {
+                if let Some(h) = with(hwnd, |c| c.hwnd) {
                     let _ = InvalidateRect(h, None, true);
                 }
             }
@@ -1616,50 +1681,51 @@ fn on_text_activate_click() {
     }
 }
 
-fn post_capture_result(hwnd: HWND, msg: String) {
-    let p = Box::into_raw(Box::new(msg));
+fn post_capture_result(target: isize, window_id: WindowId, msg: String) {
+    let p = Box::into_raw(Box::new((window_id, msg)));
     unsafe {
-        if PostMessageW(hwnd, WM_APP_CAPTURE_RESULT, WPARAM(0), LPARAM(p as isize)).is_err() {
+        if PostMessageW(HWND(target as *mut _), WM_APP_CAPTURE_RESULT, WPARAM(0), LPARAM(p as isize)).is_err() {
             drop(Box::from_raw(p));
         }
     }
 }
 
-fn on_save_click() {
-    let Some((target, shot, id)) = with(|c| (c.hwnd.0 as isize, c.shot.clone(), c.conv.id.clone())) else { return };
+fn on_save_click(hwnd: HWND) {
+    let Some((window_id, shot, id)) = with(hwnd, |c| (c.id, c.shot.clone(), c.conv.id.clone())) else { return };
     let Some(shot) = shot else { return };
     let dir = capture_io::effective_save_dir(&Config::load());
+    let target = hwnd.0 as isize;
     std::thread::spawn(move || {
         let msg = match capture_io::save_to_dir(&shot, &id, &dir) {
             Ok(p) => crate::i18n::t_current(crate::i18n::Key::SavedIn).replace("{}", &p.display().to_string()),
             Err(e) => crate::i18n::t_current(crate::i18n::Key::SaveFailed).replace("{}", &e.to_string()),
         };
-        post_capture_result(HWND(target as *mut _), msg);
+        post_capture_result(target, window_id, msg);
     });
 }
 
-fn on_save_as_click() {
-    if with(|c| c.dialog_open).unwrap_or(false) {
+fn on_save_as_click(hwnd: HWND) {
+    if with(hwnd, |c| c.dialog_open).unwrap_or(false) {
         return;
     }
-    let Some((hwnd, target, shot, id)) = with(|c| {
+    let Some((hwnd, window_id, shot, id)) = with(hwnd, |c| {
         c.dialog_open = true;
-        (c.hwnd, c.hwnd.0 as isize, c.shot.clone(), c.conv.id.clone())
+        (c.hwnd, c.id, c.shot.clone(), c.conv.id.clone())
     }) else { return };
     let Some(shot) = shot else {
-        with(|c| c.dialog_open = false);
+        with(hwnd, |c| c.dialog_open = false);
         return;
     };
     // Sin ningún préstamo activo: el diálogo bombea mensajes.
     let dir = capture_io::effective_save_dir(&Config::load());
     let _ = std::fs::create_dir_all(&dir);
     let outcome = capture_io::save_as_dialog(hwnd, &dir, &capture_io::capture_file_name());
-    with(|c| c.dialog_open = false);
+    with(hwnd, |c| c.dialog_open = false);
     match outcome {
         capture_io::SaveAsOutcome::Cancelled => {}
         capture_io::SaveAsOutcome::Error(e) => {
-            if with(|c| c.cancel.is_none()) == Some(true) {
-                set_status(&crate::i18n::t_current(crate::i18n::Key::SaveFailedShort).replace("{}", &e.to_string()));
+            if with(hwnd, |c| c.cancel.is_none()) == Some(true) {
+                set_status(hwnd, &crate::i18n::t_current(crate::i18n::Key::SaveFailedShort).replace("{}", &e.to_string()));
             }
         }
         capture_io::SaveAsOutcome::Chosen(choice) => {
@@ -1668,13 +1734,14 @@ fn on_save_as_click() {
             // haya en disco en ese momento (esta elección incluida).
             let persist_default = choice.use_as_default
                 && choice.path.parent().is_some_and(|p| !p.as_os_str().is_empty());
+            let target = hwnd.0 as isize;
             std::thread::spawn(move || {
                 let png = match capture_io::original_png(&shot, &id) {
                     Ok(p) => p,
-                    Err(e) => return post_capture_result(HWND(target as *mut _), crate::i18n::t_current(crate::i18n::Key::SaveFailed).replace("{}", &e.to_string())),
+                    Err(e) => return post_capture_result(target, window_id, crate::i18n::t_current(crate::i18n::Key::SaveFailed).replace("{}", &e.to_string())),
                 };
                 if let Err(e) = crate::config::write_atomic(&choice.path, &png) {
-                    return post_capture_result(HWND(target as *mut _), crate::i18n::t_current(crate::i18n::Key::SaveFailed).replace("{}", &e.to_string()));
+                    return post_capture_result(target, window_id, crate::i18n::t_current(crate::i18n::Key::SaveFailed).replace("{}", &e.to_string()));
                 }
                 if persist_default {
                     if let Some(dir) = choice.path.parent() {
@@ -1685,14 +1752,14 @@ fn on_save_as_click() {
                         }
                     }
                 }
-                post_capture_result(HWND(target as *mut _), crate::i18n::t_current(crate::i18n::Key::SavedIn).replace("{}", &choice.path.display().to_string()));
+                post_capture_result(target, window_id, crate::i18n::t_current(crate::i18n::Key::SavedIn).replace("{}", &choice.path.display().to_string()));
             });
         }
     }
 }
 
-fn on_copy_click() {
-    let Some((hwnd, shot, id)) = with(|c| (c.hwnd, c.shot.clone(), c.conv.id.clone())) else { return };
+fn on_copy_click(hwnd: HWND) {
+    let Some((window_id, shot, id)) = with(hwnd, |c| (c.id, c.shot.clone(), c.conv.id.clone())) else { return };
     let Some(shot) = shot else { return };
     let target = hwnd.0 as isize;
     std::thread::spawn(move || {
@@ -1700,7 +1767,7 @@ fn on_copy_click() {
             Ok(()) => crate::i18n::t_current(crate::i18n::Key::ImageCopied).into(),
             Err(e) => crate::i18n::t_current(crate::i18n::Key::CopyImageFailed).replace("{}", &e.to_string()),
         };
-        post_capture_result(HWND(target as *mut _), msg);
+        post_capture_result(target, window_id, msg);
     });
 }
 
@@ -1715,35 +1782,38 @@ fn show_capture_menu(hwnd: HWND, screen_pt: POINT) {
         let _ = DestroyMenu(menu);
     }
     if id == ID_MENU_COPY_CAPTURE as i32 {
-        on_copy_click();
+        on_copy_click(hwnd);
     }
 }
 
-fn submit() {
-    let Some((input, busy)) = with(|c| (c.input, c.cancel.is_some())) else { return };
+fn submit(hwnd: HWND) {
+    let Some((input, busy)) = with(hwnd, |c| (c.input, c.cancel.is_some())) else { return };
     let text = window_text(input).replace("\r\n", "\n").trim().to_string();
     if busy || text.is_empty() {
         return;
     }
     set_text(input, "");
-    ask(text, false);
+    ask(hwnd, text, false);
 }
 
 /// Recarga el estado visible tras cambiar los ajustes.
 pub fn config_changed() {
     crate::i18n::set_from_config_value(&Config::load().ui_language);
-    retext_buttons();
-    if with(|c| c.text_active).unwrap_or(false) {
-        render_text_view();
+    let Some(hwnd) = current_hwnd() else { return };
+    retext_buttons(hwnd);
+    if with(hwnd, |c| c.text_active).unwrap_or(false) {
+        render_text_view(hwnd);
     }
-    with(|c| c.search_template = Config::load().browser_search_url);
-    if with(|c| c.cancel.is_none()) == Some(true) {
-        set_status(&idle_status());
+    with(hwnd, |c| c.search_template = Config::load().browser_search_url);
+    if with(hwnd, |c| c.cancel.is_none()) == Some(true) {
+        set_status(hwnd, &idle_status());
     }
 }
 
 pub fn forget() {
-    stop();
+    if let Some(hwnd) = current_hwnd() {
+        stop(hwnd);
+    }
     show(false);
 }
 
@@ -1755,12 +1825,12 @@ extern "system" fn input_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _: usiz
         let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
         match msg {
             WM_KEYDOWN if key == VK_RETURN.0 && !shift => {
-                submit();
+                submit(root(h));
                 return LRESULT(0);
             }
             WM_CHAR if (key == 13 && !shift) || key == 27 || key == 9 => return LRESULT(0),
             WM_KEYDOWN if key == VK_ESCAPE.0 => {
-                show(false);
+                hide_chat(root(h));
                 return LRESULT(0);
             }
             WM_PAINT => {
@@ -1802,7 +1872,7 @@ extern "system" fn view_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _: usize
     unsafe {
         match msg {
             WM_KEYDOWN if wp.0 as u16 == VK_ESCAPE.0 => {
-                show(false);
+                hide_chat(root(h));
                 return LRESULT(0);
             }
             // Copiar sin el U+200B ni la parte oculta: Ctrl+C, Ctrl+Insert
@@ -1823,19 +1893,19 @@ extern "system" fn view_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _: usize
                 // selección. Mayús+F10 llega como `WM_SYSKEYDOWN`: no se
                 // maneja a mano para no abrir el menú dos veces.
                 if let Some(pt) = context_menu_point(lp.0) {
-                    show_view_menu(h, pt);
+                    show_view_menu(root(h), h, pt);
                 } else {
                     let mut range = CHARRANGE::default();
                     let _ = send(h, EM_EXGETSEL, 0, &mut range as *mut _ as isize);
                     let mut pt = POINT::default();
                     let _ = send(h, EM_POSFROMCHAR, range.cpMax as usize, &mut pt as *mut _ as isize);
                     let _ = ClientToScreen(h, &mut pt);
-                    show_view_menu(h, pt);
+                    show_view_menu(root(h), h, pt);
                 }
                 return LRESULT(0);
             }
             WM_VSCROLL | WM_MOUSEWHEEL => {
-                hide_selection_button();
+                hide_selection_button(root(h));
             }
             _ => {}
         }
@@ -1846,7 +1916,7 @@ extern "system" fn view_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _: usize
 extern "system" fn text_view_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _: usize, _: usize) -> LRESULT {
     unsafe {
         if msg == WM_KEYDOWN && wp.0 as u16 == VK_ESCAPE.0 {
-            close_text_view();
+            close_text_view(root(h));
             return LRESULT(0);
         }
         DefSubclassProc(h, msg, wp, lp)
@@ -1858,7 +1928,7 @@ extern "system" fn text_view_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _: 
 extern "system" fn text_button_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _: usize, _: usize) -> LRESULT {
     unsafe {
         if msg == WM_KEYDOWN && wp.0 as u16 == VK_ESCAPE.0 {
-            close_text_view();
+            close_text_view(root(h));
             return LRESULT(0);
         }
         DefSubclassProc(h, msg, wp, lp)
@@ -1881,19 +1951,20 @@ unsafe fn paint(hwnd: HWND) {
     let a = areas(hwnd);
     let dpi = dpi_of(hwnd);
     round_rect(dc, &a.panel, PANEL, scale(14, dpi));
+    let small = shared_pair(dpi).small;
     // Con la vista de texto abierta, la foto y el estado principal no
     // se pintan por debajo: solo queda la vista y sus botones.
-    with(|c| {
+    with(hwnd, |c| {
         if c.text_active {
             // Error de la vista de texto, fuera del RichEdit: su hueco
-            // lo reserva `layout()` y aquí se dibuja la línea.
+            // lo reserva `layout(hwnd)` y aquí se dibuja la línea.
             if let Some(e) = &c.text_error {
                 let mut client = RECT::default();
                 unsafe { let _ = GetClientRect(hwnd, &mut client); }
                 let show_activate = c.text_state.as_ref().is_some_and(|s| s.show_activate());
                 let (_, _, _, _, error) = text_view::text_layout_measured(client, dpi, show_activate, true);
                 if let Some(mut r) = error {
-                    let old = SelectObject(dc, c.small);
+                    let old = SelectObject(dc, small);
                     SetBkMode(dc, TRANSPARENT);
                     SetTextColor(dc, theme::WARN);
                     let mut t = wide(e);
@@ -1909,7 +1980,7 @@ unsafe fn paint(hwnd: HWND) {
             let r = drawn_thumb_rect(a.thumb, w, h);
             SetDIBitsToDevice(dc, r.left, r.top, t.w, t.h, 0, 0, 0, t.h, t.px.as_ptr() as _, &bitmap_info(w, h), DIB_RGB_COLORS);
         }
-        let old = SelectObject(dc, c.small);
+        let old = SelectObject(dc, small);
         SetBkMode(dc, TRANSPARENT);
         SetTextColor(dc, MUTED);
         let mut r = a.status;
@@ -1931,7 +2002,7 @@ unsafe fn draw_button(d: &DRAWITEMSTRUCT) {
     FillRect(d.hDC, &d.rcItem, back);
     let _ = DeleteObject(back);
     let pressed = d.itemState.0 & ODS_SELECTED.0 != 0;
-    let is_stop = d.CtlID as usize == ID_TEXT_STOP || (d.CtlID as usize == ID_SEND && with(|c| c.cancel.is_some()).unwrap_or(false));
+    let is_stop = d.CtlID as usize == ID_TEXT_STOP || (d.CtlID as usize == ID_SEND && with(root(d.hwndItem), |c| c.cancel.is_some()).unwrap_or(false));
     let color = match (is_stop, primary, pressed) {
         (true, _, false) => theme::STOP_RED,
         (true, _, true) => theme::STOP_RED_PRESSED,
@@ -1941,7 +2012,7 @@ unsafe fn draw_button(d: &DRAWITEMSTRUCT) {
         (_, false, true) => COLORREF(0x453c3a),
     };
     round_rect(d.hDC, &d.rcItem, color, scale(10, dpi));
-    let font = with(|c| c.small).unwrap_or_default();
+    let font = shared_pair(dpi).small;
     let old = SelectObject(d.hDC, font);
     SetBkMode(d.hDC, TRANSPARENT);
     let disabled = d.itemState.0 & ODS_DISABLED.0 != 0;
@@ -2099,12 +2170,12 @@ fn selection_text(view: HWND) -> Option<(CHARRANGE, String)> {
     (!text.trim().is_empty()).then_some((range, text))
 }
 
-fn hide_selection_button() {
-    let Some(btn) = with(|c| c.sel_btn) else { return };
+fn hide_selection_button(hwnd: HWND) {
+    let Some(btn) = with(hwnd, |c| c.sel_btn) else { return };
     unsafe {
         let _ = ShowWindow(btn, SW_HIDE);
     }
-    with(|c| {
+    with(hwnd, |c| {
         c.sel_text.clear();
         c.sel_range = CHARRANGE::default();
     });
@@ -2210,13 +2281,13 @@ fn quote_text(text: &str, draft: &str) -> String {
 
 /// Muestra u oculta el botón según la selección actual, sin enviar
 /// mensajes dentro de los préstamos de `with`.
-fn update_selection_button() {
-    let Some((hwnd, view)) = with(|c| (c.hwnd, c.view)) else { return };
+fn update_selection_button(hwnd: HWND) {
+    let Some((hwnd, view)) = with(hwnd, |c| (c.hwnd, c.view)) else { return };
     let Some((range, text)) = selection_text(view) else {
-        hide_selection_button();
+        hide_selection_button(hwnd);
         return;
     };
-    let Some(btn) = with(|c| {
+    let Some(btn) = with(hwnd, |c| {
         c.sel_range = range;
         c.sel_text = text;
         c.sel_btn
@@ -2225,13 +2296,13 @@ fn update_selection_button() {
     };
     if !unsafe { place_selection_button(hwnd, view, btn, range) } {
         // Ancla fuera de la zona visible: no se muestra el botón.
-        hide_selection_button();
+        hide_selection_button(hwnd);
     }
 }
 
-fn on_selection_button_click() {
+fn on_selection_button_click(hwnd: HWND) {
     let Some((view, range, text, template)) =
-        with(|c| (c.view, c.sel_range, c.sel_text.clone(), c.search_template.clone()))
+        with(hwnd, |c| (c.view, c.sel_range, c.sel_text.clone(), c.search_template.clone()))
     else {
         return;
     };
@@ -2245,8 +2316,8 @@ fn on_selection_button_click() {
     }
 }
 
-fn ask_about(text: &str) {
-    let Some(input) = with(|c| c.input) else { return };
+fn ask_about(hwnd: HWND, text: &str) {
+    let Some(input) = with(hwnd, |c| c.input) else { return };
     let new = quote_text(text, &window_text(input));
     set_text(input, &new);
     unsafe {
@@ -2263,10 +2334,10 @@ fn append_menu(menu: HMENU, flags: MENU_ITEM_FLAGS, id: usize, text: &str) {
     }
 }
 
-fn show_view_menu(view: HWND, screen_pt: POINT) {
+fn show_view_menu(hwnd: HWND, view: HWND, screen_pt: POINT) {
     let (sel, template) = (
         selection_text(view),
-        with(|c| c.search_template.clone()).unwrap_or_default(),
+        with(hwnd, |c| c.search_template.clone()).unwrap_or_default(),
     );
     let (range, text) = sel.unwrap_or((CHARRANGE::default(), String::new()));
     let has = !text.trim().is_empty();
@@ -2293,7 +2364,7 @@ fn show_view_menu(view: HWND, screen_pt: POINT) {
         i32 if i32 == ID_MENU_COPY as i32 && has => {
             let _ = send(view, WM_COPY, 0, 0);
         }
-        i32 if i32 == ID_MENU_ASK as i32 && has => ask_about(&text),
+        i32 if i32 == ID_MENU_ASK as i32 && has => ask_about(hwnd, &text),
         _ => {}
     }
 }
@@ -2331,33 +2402,40 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
     unsafe {
         match msg {
             WM_APP_EVENT => {
-                on_event(wp.0, *Box::from_raw(lp.0 as *mut Event));
+                let (id, gen, event) = *Box::from_raw(lp.0 as *mut (WindowId, usize, Event));
+                if is_current(hwnd, id) {
+                    on_event(hwnd, id, gen, event);
+                }
                 return LRESULT(0);
             }
             WM_APP_OCR_DETECTED => {
-                let (id, text) = *Box::from_raw(lp.0 as *mut (String, String));
+                let (window_id, ocr_id, text) = *Box::from_raw(lp.0 as *mut (WindowId, String, String));
                 // Solo vale para la captura que lo pidió: si el usuario ya
                 // hizo otra, el texto antiguo no contamina la nueva.
-                let current = with(|c| ocr_belongs(&id, &c.conv.id)).unwrap_or(false);
+                let current = is_current(hwnd, window_id)
+                    && with(hwnd, |c| ocr_belongs(&ocr_id, &c.conv.id)).unwrap_or(false);
                 if current && !text.trim().is_empty() {
-                    with(|c| {
+                    with(hwnd, |c| {
                         if c.conv.ocr.is_none() {
                             c.conv.ocr = Some(text.clone());
                         }
                     });
-                    refresh_translate_button(&text);
+                    refresh_translate_button(hwnd, &text);
                 }
                 return LRESULT(0);
             }
             WM_APP_TEXT_EVENT => {
-                let (gen, event) = *Box::from_raw(lp.0 as *mut (usize, TextEvent));
+                let (window_id, gen, event) = *Box::from_raw(lp.0 as *mut (WindowId, usize, TextEvent));
+                if !is_current(hwnd, window_id) {
+                    return LRESULT(0);
+                }
                 let cache_ai = match &event {
                     TextEvent::Done(t) => Some(text_view::AiState::Done(t.clone())),
                     TextEvent::Truncated(t) => Some(text_view::AiState::DoneIncomplete(t.clone())),
                     TextEvent::NoText => Some(text_view::AiState::NoText),
                     _ => None,
                 };
-                let applied = with(|c| {
+                let applied = with(hwnd, |c| {
                     if c.text_active && c.text_gen == gen {
                         c.text_state.as_mut().map(|s| s.apply_event(gen, event))
                     } else {
@@ -2366,17 +2444,20 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 }).flatten().unwrap_or(false);
                 if applied {
                     if let Some(ai) = cache_ai {
-                        store_text_cache_ai(ai);
+                        store_text_cache_ai(hwnd, ai);
                     }
-                    render_text_view();
-                    layout();
+                    render_text_view(hwnd);
+                    layout(hwnd);
                 }
                 return LRESULT(0);
             }
             WM_APP_TEXT_OCR => {
-                let (gen, result) = *Box::from_raw(lp.0 as *mut (usize, Result<String, String>));
+                let (window_id, gen, result) = *Box::from_raw(lp.0 as *mut (WindowId, usize, Result<String, String>));
+                if !is_current(hwnd, window_id) {
+                    return LRESULT(0);
+                }
                 let cache_ocr = result.as_ref().ok().cloned();
-                let applied = with(|c| {
+                let applied = with(hwnd, |c| {
                     if c.text_active && c.text_gen == gen {
                         c.text_state.as_mut().map(|s| s.apply_ocr(gen, result))
                     } else {
@@ -2385,16 +2466,19 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 }).flatten().unwrap_or(false);
                 if applied {
                     if let Some(t) = cache_ocr {
-                        store_text_cache_ocr(t);
+                        store_text_cache_ocr(hwnd, t);
                     }
-                    render_text_view();
-                    layout();
+                    render_text_view(hwnd);
+                    layout(hwnd);
                 }
                 return LRESULT(0);
             }
             WM_APP_TEXT_VISION => {
-                let (gen, result) = *Box::from_raw(lp.0 as *mut (usize, Option<bool>));
-                let should_launch = with(|c| {
+                let (window_id, gen, result) = *Box::from_raw(lp.0 as *mut (WindowId, usize, Option<bool>));
+                if !is_current(hwnd, window_id) {
+                    return LRESULT(0);
+                }
+                let should_launch = with(hwnd, |c| {
                     if c.text_active && c.text_gen == gen {
                         if let Some(s) = &mut c.text_state {
                             if s.apply_vision_probe(gen, result) {
@@ -2405,26 +2489,26 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     false
                 }).unwrap_or(false);
                 if should_launch {
-                    if let Some((shot, id, cancel, target)) = with(|c| {
+                    if let Some((shot, id, cancel, window_id)) = with(hwnd, |c| {
                         c.shot.as_ref().and_then(|shot| {
-                            c.text_cancel.as_ref().map(|cancel| (shot.clone(), c.conv.id.clone(), cancel.clone(), c.hwnd.0 as isize))
+                            c.text_cancel.as_ref().map(|cancel| (shot.clone(), c.conv.id.clone(), cancel.clone(), c.id))
                         })
                     }).flatten() {
-                        layout();
-                        render_text_view();
-                        launch_text_ai(shot, id, Config::load(), gen, cancel, target);
+                        layout(hwnd);
+                        render_text_view(hwnd);
+                        launch_text_ai(hwnd, shot, id, Config::load(), gen, window_id, cancel);
                         return LRESULT(0);
                     }
                 }
-                render_text_view();
-                layout();
+                render_text_view(hwnd);
+                layout(hwnd);
                 return LRESULT(0);
             }
             WM_APP_CAPTURE_RESULT => {
-                let msg = *Box::from_raw(lp.0 as *mut String);
+                let (window_id, msg) = *Box::from_raw(lp.0 as *mut (WindowId, String));
                 // Sin pisar el estado de una respuesta en curso.
-                if with(|c| c.cancel.is_none()) == Some(true) {
-                    set_status(&msg);
+                if is_current(hwnd, window_id) && with(hwnd, |c| c.cancel.is_none()) == Some(true) {
+                    set_status(hwnd, &msg);
                     // Vuelve al estado normal a los pocos segundos.
                     let _ = SetTimer(hwnd, TIMER_STATUS, 4_000, None);
                 }
@@ -2432,28 +2516,28 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             WM_TIMER if wp.0 == TIMER_STATUS => {
                 let _ = KillTimer(hwnd, TIMER_STATUS);
-                if with(|c| c.cancel.is_none()) == Some(true) {
-                    set_status(&idle_status());
+                if with(hwnd, |c| c.cancel.is_none()) == Some(true) {
+                    set_status(hwnd, &idle_status());
                 }
                 return LRESULT(0);
             }
             WM_TIMER if wp.0 == TIMER_TEXT_COPY => {
                 let _ = KillTimer(hwnd, TIMER_TEXT_COPY);
-                let had_error = with(|c| {
+                let had_error = with(hwnd, |c| {
                     let had = c.text_error.is_some();
                     c.text_copied = false;
                     c.text_error = None;
                     had
                 }).unwrap_or(false);
                 if had_error {
-                    layout();
+                    layout(hwnd);
                 }
-                refresh_text_copy_button();
+                refresh_text_copy_button(hwnd);
                 let _ = InvalidateRect(hwnd, None, true);
                 return LRESULT(0);
             }
             WM_TIMER if wp.0 == TIMER_FLUSH => {
-                flush(false);
+                flush(hwnd, false);
                 return LRESULT(0);
             }
             WM_TIMER if wp.0 == TIMER_HIDE => {
@@ -2461,14 +2545,14 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 if crate::overlay::is_open() {
                     // Con el selector abierto no se destruye: se reprograma.
                     let _ = SetTimer(hwnd, TIMER_HIDE, 60_000, None);
-                } else if hide_still_idle() {
-                    destroy_chat();
+                } else if hide_still_idle(hwnd) {
+                    destroy_chat(hwnd);
                 }
                 return LRESULT(0);
             }
             WM_TIMER if wp.0 == TIMER_TRIM => {
                 let _ = KillTimer(hwnd, TIMER_TRIM);
-                let hidden_idle = with(|c| (c.cancel.is_none(), c.hwnd)).is_some_and(|(idle, h)| {
+                let hidden_idle = with(hwnd, |c| (c.cancel.is_none(), c.hwnd)).is_some_and(|(idle, h)| {
                     idle && !IsWindowVisible(h).as_bool()
                 });
                 if hidden_idle && !crate::overlay::is_open() {
@@ -2483,7 +2567,7 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     if let Some(pt) = context_menu_point(lp.0) {
                         let mut pt = pt;
                         let _ = ScreenToClient(hwnd, &mut pt);
-                        let inside = with(|c| {
+                        let inside = with(hwnd, |c| {
                             c.shot.is_some()
                                 && c.thumb.as_ref().is_some_and(|th| {
                                     let r = drawn_thumb_rect(areas(hwnd).thumb, th.w as i32, th.h as i32);
@@ -2513,8 +2597,8 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 return LRESULT(1);
             }
             WM_SIZE => {
-                layout();
-                make_thumb();
+                layout(hwnd);
+                make_thumb(hwnd);
                 let _ = InvalidateRect(hwnd, None, true);
                 return LRESULT(0);
             }
@@ -2526,7 +2610,7 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             WM_DPICHANGED => {
                 let r = &*(lp.0 as *const RECT);
-                fonts();
+                fonts(hwnd);
                 let _ = SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
                 return LRESULT(0);
             }
@@ -2546,7 +2630,7 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 if h.code == EN_LINK {
                     open_link(h.hwndFrom, &*(lp.0 as *const ENLINK));
                 } else if h.code == EN_SELCHANGE {
-                    update_selection_button();
+                    update_selection_button(hwnd);
                 }
             }
             WM_COMMAND => {
@@ -2554,52 +2638,52 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 // Los desplazamientos llegan por `WM_COMMAND` con el
                 // identificador de la vista: `EN_HSCROLL` / `EN_VSCROLL`
                 // (no hay un `EN_SCROLL` por `WM_NOTIFY`).
-                if HWND(lp.0 as *mut _) == with(|c| c.view).unwrap_or_default() && matches!(code, EN_HSCROLL | EN_VSCROLL) {
-                    hide_selection_button();
+                if HWND(lp.0 as *mut _) == with(hwnd, |c| c.view).unwrap_or_default() && matches!(code, EN_HSCROLL | EN_VSCROLL) {
+                    hide_selection_button(hwnd);
                     return LRESULT(0);
                 }
                 match id {
                     ID_SEND if code == BN_CLICKED => {
-                        if with(|c| c.cancel.is_some()) == Some(true) {
-                            stop();
+                        if with(hwnd, |c| c.cancel.is_some()) == Some(true) {
+                            stop(hwnd);
                         } else {
-                            submit();
+                            submit(hwnd);
                         }
-                        if let Some(i) = with(|c| c.input) {
+                        if let Some(i) = with(hwnd, |c| c.input) {
                             let _ = SetFocus(i);
                         }
                     }
                     ID_NEW if code == BN_CLICKED => {
-                        if let Some(o) = with(|c| c.owner) {
+                        if let Some(o) = with(hwnd, |c| c.owner) {
                             let _ = PostMessageW(o, WM_APP_CAPTURE, WPARAM(0), LPARAM(0));
                         }
                     }
                     ID_SEL if code == BN_CLICKED => {
-                        on_selection_button_click();
+                        on_selection_button_click(hwnd);
                     }
-                    ID_SAVE if code == BN_CLICKED => on_save_click(),
-                    ID_SAVE_AS if code == BN_CLICKED => on_save_as_click(),
-                    ID_COPY_CAPTURE if code == BN_CLICKED => on_copy_click(),
-                    ID_SELECT_TEXT if code == BN_CLICKED => open_text_view(),
-                    ID_TEXT_BACK if code == BN_CLICKED => close_text_view(),
-                    ID_TEXT_COPY_ALL if code == BN_CLICKED => on_text_copy_all_click(),
-                    ID_TEXT_ACTIVATE if code == BN_CLICKED => on_text_activate_click(),
-                    ID_TEXT_STOP if code == BN_CLICKED => stop_text_reading(),
+                    ID_SAVE if code == BN_CLICKED => on_save_click(hwnd),
+                    ID_SAVE_AS if code == BN_CLICKED => on_save_as_click(hwnd),
+                    ID_COPY_CAPTURE if code == BN_CLICKED => on_copy_click(hwnd),
+                    ID_SELECT_TEXT if code == BN_CLICKED => open_text_view(hwnd),
+                    ID_TEXT_BACK if code == BN_CLICKED => close_text_view(hwnd),
+                    ID_TEXT_COPY_ALL if code == BN_CLICKED => on_text_copy_all_click(hwnd),
+                    ID_TEXT_ACTIVATE if code == BN_CLICKED => on_text_activate_click(hwnd),
+                    ID_TEXT_STOP if code == BN_CLICKED => stop_text_reading(hwnd),
                     ID_ENABLE_VISION if code == BN_CLICKED => {
-                        on_enable_vision_click();
+                        on_enable_vision_click(hwnd);
                     }
                     ID_TRANSLATE if code == BN_CLICKED => {
                         // Solo si no hay respuesta en curso: un clic lanza
                         // la acción directa y el botón no vuelve en esta captura.
-                        if with(|c| c.cancel.is_none()) == Some(true) {
-                            with(|c| c.translate_used = true);
-                            hide_translate_button();
+                        if with(hwnd, |c| c.cancel.is_none()) == Some(true) {
+                            with(hwnd, |c| c.translate_used = true);
+                            hide_translate_button(hwnd);
                             let target = crate::i18n::current().own_name();
-                            ask_mode(crate::i18n::t_current(crate::i18n::Key::TranslateTo).replace("{}", target), false, Some(crate::harness::Mode::AccionDirecta));
+                            ask_mode(hwnd, crate::i18n::t_current(crate::i18n::Key::TranslateTo).replace("{}", target), false, Some(crate::harness::Mode::AccionDirecta));
                         }
                     }
                     ID_INPUT if code == EN_CHANGE => {
-                        hide_selection_button();
+                        hide_selection_button(hwnd);
                         let _ = InvalidateRect(HWND(lp.0 as *mut _), None, true);
                     }
                     _ => {}
@@ -2607,14 +2691,14 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 return LRESULT(0);
             }
             WM_ACTIVATE if wp.0 & 0xffff != 0 => {
-                if let Some(i) = with(|c| c.input) {
+                if let Some(i) = with(hwnd, |c| c.input) {
                     let _ = SetFocus(i);
                 }
                 return LRESULT(0);
             }
             // Cerrar solo oculta: si hay una respuesta en curso, termina y se guarda.
             WM_CLOSE => {
-                show(false);
+                hide_chat(hwnd);
                 return LRESULT(0);
             }
             _ => {}
@@ -2632,6 +2716,24 @@ fn ocr_belongs(ocr_id: &str, conv_id: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Estado de «la» ventana de chat (la única en los tests).
+    fn test_with<R>(f: impl FnOnce(&mut Chat) -> R) -> Option<R> {
+        let hwnd = current_hwnd()?;
+        with(hwnd, f)
+    }
+
+    /// `HWND` de «la» ventana de chat (la única en los tests).
+    fn chat_hwnd() -> HWND {
+        current_hwnd().expect("ventana de chat")
+    }
+
+    /// Destruye «la» ventana de chat (la única en los tests).
+    fn destroy_current() {
+        if let Some(hwnd) = current_hwnd() {
+            destroy_chat(hwnd);
+        }
+    }
 
     #[test]
     fn capture_buttons_encima_de_la_foto_y_caben_en_360() {
@@ -2743,7 +2845,7 @@ mod tests {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
             while std::time::Instant::now() < deadline {
                 drain_queue();
-                let got = with(|c| c.text_state.as_ref().and_then(|s| s.copy_all_text())).flatten();
+                let got = test_with(|c| c.text_state.as_ref().and_then(|s| s.copy_all_text())).flatten();
                 if got.as_deref() == Some(expected) {
                     return;
                 }
@@ -2752,22 +2854,22 @@ mod tests {
             panic!("la IA no terminó con «{expected}»: peticiones={}", requests.load(Ordering::Relaxed));
         };
         open(HWND::default(), conv("cache-cap-1"), Arc::new(Shot::new(synthetic_image(480, 240))), None);
-        let hwnd = with(|c| c.hwnd).expect("ventana de chat");
+        let hwnd = test_with(|c| c.hwnd).expect("ventana de chat");
         unsafe {
             let _ = SetWindowPos(hwnd, None, -2000, -2000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         }
         drain_queue();
-        open_text_view();
+        open_text_view(chat_hwnd());
         wait_ai_text("Hola cache");
         assert_eq!(requests.load(Ordering::Relaxed), 1);
-        close_text_view();
+        close_text_view(chat_hwnd());
         drain_queue();
         // Volver a abrir sin cambiar de captura: la caché sirve el
         // resultado y no se repite la petición de IA.
-        open_text_view();
+        open_text_view(chat_hwnd());
         drain_queue();
         assert_eq!(
-            with(|c| c.text_state.as_ref().and_then(|s| s.copy_all_text())).flatten().as_deref(),
+            test_with(|c| c.text_state.as_ref().and_then(|s| s.copy_all_text())).flatten().as_deref(),
             Some("Hola cache")
         );
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(400);
@@ -2778,7 +2880,7 @@ mod tests {
         assert_eq!(requests.load(Ordering::Relaxed), 1, "abrir, volver y abrir debe hacer una sola petición");
         // Al cambiar de captura la caché se borra y la IA se repite.
         open(HWND::default(), conv("cache-cap-2"), Arc::new(Shot::new(synthetic_image(480, 240))), None);
-        open_text_view();
+        open_text_view(chat_hwnd());
         wait_ai_text("Hola cache");
         assert_eq!(requests.load(Ordering::Relaxed), 2);
         close_chat();
@@ -2889,7 +2991,7 @@ mod tests {
     fn field_destination_restores_previous_selection() {
         let hidden = hidden_view();
         let view = hidden.view;
-        replace_from(view, 0, &message_rtf(&Message { role: "assistant".into(), text: "**coche**".into(), auto: false, ..Default::default() }, "https://b.es/?q={q}", true), true);
+        replace_from(hidden.parent, view, 0, &message_rtf(&Message { role: "assistant".into(), text: "**coche**".into(), auto: false, ..Default::default() }, "https://b.es/?q={q}", true), true);
         let range = storage_range(view, "coche");
         let _ = send(view, EM_EXSETSEL, 0, &CHARRANGE { cpMin: 0, cpMax: 2 } as *const _ as isize);
         assert_eq!(field_destination(view, range).as_deref(), Some("https://b.es/?q=coche"));
@@ -2932,7 +3034,7 @@ mod tests {
             "https://b.es/?q={q}",
             true,
         );
-        replace_from(view, 0, &body, true);
+        replace_from(hidden.parent, view, 0, &body, true);
         let _ = send(view, EM_EXSETSEL, 0, &CHARRANGE { cpMin: 0, cpMax: -1 } as *const _ as isize);
         let (_range, text) = selection_text(view).expect("hay selección");
         let clip = clipboard_text(&text);
@@ -2962,6 +3064,7 @@ mod tests {
         let hidden = hidden_view();
         let view = hidden.view;
         replace_from(
+            hidden.parent,
             view,
             0,
             &message_rtf(&Message { role: "user".into(), text: "uno\ndos".into(), auto: false, ..Default::default() }, "https://b.es/?q={q}", true),
@@ -3059,7 +3162,7 @@ mod tests {
                 &Message { role: "assistant".into(), text: format!("**{term}**"), auto: false, ..Default::default() },
                 template, true,
             );
-            replace_from(view, 0, &body, true);
+            replace_from(hidden.parent, view, 0, &body, true);
             let expected = links::search_destination(template, term);
             let got = field_destination(view, storage_range(view, term));
             assert_eq!(got.as_deref(), Some(expected.as_str()), "término {term:?}");
@@ -3070,7 +3173,7 @@ mod tests {
             &Message { role: "assistant".into(), text: "Mira https://ejemplo.es/a%20b".into(), auto: false, ..Default::default() },
             template, true,
         );
-        replace_from(view, 0, &body, true);
+        replace_from(hidden.parent, view, 0, &body, true);
         assert_eq!(
             field_destination(view, storage_range(view, "https://ejemplo.es/a%20b")).as_deref(),
             Some("https://ejemplo.es/a%20b")
@@ -3093,7 +3196,7 @@ mod tests {
             "https://b.es/?q={q}",
             true,
         );
-        replace_from(view, 0, &body, true);
+        replace_from(hidden.parent, view, 0, &body, true);
         // Desde «El» (tras la etiqueta «Companion\r») hasta el final.
         let _ = send(view, EM_EXSETSEL, 0, &CHARRANGE { cpMin: 10, cpMax: -1 } as *const _ as isize);
         let (_range, text) = selection_text(view).expect("hay selección");
@@ -3114,7 +3217,7 @@ mod tests {
             template,
             true,
         );
-        replace_from(view, 0, &body, true);
+        replace_from(hidden.parent, view, 0, &body, true);
         let visible = {
             let end = text_end(view);
             let text = text_range(view, CHARRANGE { cpMin: 0, cpMax: end });
@@ -3146,11 +3249,11 @@ mod tests {
 
         // Streaming: la selección anterior al inicio de la respuesta queda
         // donde estaba al repintar la parcial.
-        replace_from(view, 0, &message_rtf(&Message { role: "user".into(), text: "pregunta".into(), auto: false, ..Default::default() }, template, true), true);
+        replace_from(hidden.parent, view, 0, &message_rtf(&Message { role: "user".into(), text: "pregunta".into(), auto: false, ..Default::default() }, template, true), true);
         let start = text_end(view);
-        replace_from(view, start, &message_rtf(&Message { role: "assistant".into(), text: "El **coche**".into(), auto: false, ..Default::default() }, template, false), false);
+        replace_from(hidden.parent, view, start, &message_rtf(&Message { role: "assistant".into(), text: "El **coche**".into(), auto: false, ..Default::default() }, template, false), false);
         let _ = send(view, EM_EXSETSEL, 0, &CHARRANGE { cpMin: 0, cpMax: 2 } as *const _ as isize);
-        replace_from(view, start, &message_rtf(&Message { role: "assistant".into(), text: "El **coche** y `Rust`".into(), auto: false, ..Default::default() }, template, false), false);
+        replace_from(hidden.parent, view, start, &message_rtf(&Message { role: "assistant".into(), text: "El **coche** y `Rust`".into(), auto: false, ..Default::default() }, template, false), false);
         let mut sel = CHARRANGE::default();
         let _ = send(view, EM_EXGETSEL, 0, &mut sel as *mut _ as isize);
         assert_eq!((sel.cpMin, sel.cpMax), (0, 2), "replace_from no debe mover la selección previa");
@@ -3174,7 +3277,7 @@ mod tests {
                         "https://b.es/?q={q}",
                         true,
                     );
-                    replace_from(view, 0, &body, true);
+                    replace_from(hidden.parent, view, 0, &body, true);
                     let end = text_end(view);
                     if end <= 0 {
                         fails.push(format!("iter {i}: text_end={end}"));
@@ -3304,7 +3407,7 @@ mod tests {
     fn close_chat() {
         // `destroy_chat` vacía `CHAT` y destruye la ventana: sin él,
         // `open` reutilizaría el `hwnd` muerto de la captura anterior.
-        destroy_chat();
+        destroy_current();
         drain_queue();
     }
 
@@ -3434,7 +3537,7 @@ mod tests {
             }
         };
         let assert_fit = |lang: LanguageCode, dpi: u32| {
-            let (send, again, translate, save, save_as, copy) = with(|c| (c.send, c.again, c.translate_btn, c.save_btn, c.save_as_btn, c.copy_btn)).expect("chat abierto");
+            let (send, again, translate, save, save_as, copy) = test_with(|c| (c.send, c.again, c.translate_btn, c.save_btn, c.save_as_btn, c.copy_btn)).expect("chat abierto");
             let cases: [(HWND, Key, bool); 6] = [
                 (send, Key::Send, false),
                 (again, Key::NewCapture, false),
@@ -3464,7 +3567,7 @@ mod tests {
             // Como en el arranque: el idioma del disco va al atómico.
             crate::i18n::set_from_config_value(&Config::load().ui_language);
             open(HWND::default(), simple_conv(), Arc::new(Shot::new(synthetic_image(480, 240))), None);
-            let hwnd = with(|c| c.hwnd).expect("ventana de chat");
+            let hwnd = test_with(|c| c.hwnd).expect("ventana de chat");
             unsafe { let _ = SetWindowPos(hwnd, None, -2000, -2000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE); }
             drain_queue();
             assert_fit(LanguageCode::En, dpi);
@@ -3483,7 +3586,7 @@ mod tests {
         write_lang("en");
         crate::i18n::set_from_config_value(&Config::load().ui_language);
         open(HWND::default(), simple_conv(), Arc::new(Shot::new(synthetic_image(480, 240))), None);
-        let hwnd = with(|c| c.hwnd).expect("ventana de chat de ancho mínimo");
+        let hwnd = test_with(|c| c.hwnd).expect("ventana de chat de ancho mínimo");
         unsafe { let _ = SetWindowPos(hwnd, None, -2000, -2000, scale(360, 96), scale(420, 96), SWP_NOZORDER | SWP_NOACTIVATE); }
         drain_queue();
         assert_fit(LanguageCode::En, 96);
@@ -3521,7 +3624,7 @@ mod tests {
         std::env::set_var("LOCALCOMPANION_DATA", &data_dir);
         let assert_buttons = |lang_code: crate::i18n::LanguageCode| {
             let (send, again, translate, save, save_as, copy) =
-                with(|c| (c.send, c.again, c.translate_btn, c.save_btn, c.save_as_btn, c.copy_btn)).expect("chat abierto");
+                test_with(|c| (c.send, c.again, c.translate_btn, c.save_btn, c.save_as_btn, c.copy_btn)).expect("chat abierto");
             for (h, key) in [
                 (send, crate::i18n::Key::Send),
                 (again, crate::i18n::Key::NewCapture),
@@ -3589,7 +3692,7 @@ mod tests {
             ];
             set_test_dpi(Some(dpi));
             open(HWND::default(), conv, Arc::new(Shot::new(synthetic_image(480, 240))), None);
-            let hwnd = with(|c| c.hwnd).expect("ventana de chat con cita");
+            let hwnd = test_with(|c| c.hwnd).expect("ventana de chat con cita");
             unsafe {
                 let _ = SetWindowPos(hwnd, None, -2000, -2000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
             }
@@ -3607,7 +3710,7 @@ mod tests {
             ];
             set_test_dpi(Some(dpi));
             open(HWND::default(), conv, Arc::new(Shot::new(synthetic_image(240, 480))), None);
-            let hwnd = with(|c| c.hwnd).expect("ventana de chat sin verificar");
+            let hwnd = test_with(|c| c.hwnd).expect("ventana de chat sin verificar");
             unsafe {
                 let _ = SetWindowPos(hwnd, None, -2000, -2000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
             }
@@ -3625,7 +3728,7 @@ mod tests {
             ];
             set_test_dpi(Some(dpi));
             open(HWND::default(), conv, Arc::new(Shot::new(synthetic_image(480, 240))), None);
-            let hwnd = with(|c| c.hwnd).expect("ventana de chat con botón Traducir");
+            let hwnd = test_with(|c| c.hwnd).expect("ventana de chat con botón Traducir");
             unsafe {
                 let _ = SetWindowPos(hwnd, None, -2000, -2000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
             }
@@ -3643,7 +3746,7 @@ mod tests {
             msg("assistant", asst_cita.trim_end_matches("[1]"), Vec::new()),
         ];
         open(HWND::default(), conv, Arc::new(Shot::new(synthetic_image(480, 240))), None);
-        let hwnd = with(|c| c.hwnd).expect("ventana de chat de ancho mínimo");
+        let hwnd = test_with(|c| c.hwnd).expect("ventana de chat de ancho mínimo");
         unsafe {
             let _ = SetWindowPos(hwnd, None, -2000, -2000, scale(360, 96), scale(420, 96), SWP_NOZORDER | SWP_NOACTIVATE);
         }
@@ -3659,16 +3762,16 @@ mod tests {
     /// Inyecta el estado de la vista de texto sin lanzar OCR ni IA:
     /// los renders del punto 8 deben ser deterministas.
     fn inject_text_view(ai: text_view::AiState, vision_off_model: Option<String>, no_vision_note: bool, ocr: &str) {
-        cancel_text_reading();
-        with(|c| {
+        cancel_text_reading(chat_hwnd());
+        test_with(|c| {
             let gen = c.text_gen;
             let mut s = text_view::State::new_with_ai(gen, ai, vision_off_model, no_vision_note);
             let _ = s.apply_ocr(gen, Ok(ocr.to_string()));
             c.text_state = Some(s);
             c.text_active = true;
         });
-        layout();
-        render_text_view();
+        layout(chat_hwnd());
+        render_text_view(chat_hwnd());
     }
 
     #[ignore = "genera PNG de la vista de texto en target/text-view"]
@@ -3701,7 +3804,7 @@ mod tests {
                 msg("assistant", "Es un texto en español.", Vec::new()),
             ];
             open(HWND::default(), conv, Arc::new(Shot::new(synthetic_image(480, 240))), None);
-            let hwnd = with(|c| c.hwnd).expect("ventana de chat");
+            let hwnd = test_with(|c| c.hwnd).expect("ventana de chat");
             unsafe {
                 let _ = SetWindowPos(hwnd, None, -2000, -2000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
             }
@@ -3710,15 +3813,15 @@ mod tests {
             // Vista de texto con OCR e IA terminada.
             inject_text_view(text_view::AiState::Done(ai_done.into()), None, false, ocr);
             drain_queue();
-            assert_eq!(with(|c| c.text_active), Some(true));
-            let rendered = with(|c| c.text_state.as_ref().map(|s| s.render_text())).flatten().unwrap_or_default();
+            assert_eq!(test_with(|c| c.text_active), Some(true));
+            let rendered = test_with(|c| c.text_state.as_ref().map(|s| s.render_text())).flatten().unwrap_or_default();
             assert!(rendered.contains(ocr) && rendered.contains(ai_done), "{rendered}");
             capture_png(hwnd, &dir.join(format!("text-ocr-ia-{name}dpi.png")));
             assert_bright_pixels(hwnd);
             // Vista con el envío apagado: aparece el botón «Activar».
             inject_text_view(text_view::AiState::Idle, Some("modelo-demo".into()), true, ocr);
             drain_queue();
-            let activate_visible = with(|c| c.text_activate_btn).is_some_and(|h| unsafe { IsWindowVisible(h).as_bool() });
+            let activate_visible = test_with(|c| c.text_activate_btn).is_some_and(|h| unsafe { IsWindowVisible(h).as_bool() });
             assert!(activate_visible, "con el envío apagado y un modelo que ve, «Activar» debe verse");
             capture_png(hwnd, &dir.join(format!("text-envio-apagado-{name}dpi.png")));
             // Mucho texto: muchas líneas de OCR y de IA, con
@@ -3729,7 +3832,7 @@ mod tests {
             drain_queue();
             capture_png(hwnd, &dir.join(format!("text-mucho-{name}dpi.png")));
             // Parte seleccionada en el primer párrafo.
-            if let Some(view) = with(|c| c.text_view) {
+            if let Some(view) = test_with(|c| c.text_view) {
                 let sel = CHARRANGE { cpMin: 0, cpMax: 60 };
                 unsafe {
                     let _ = SetFocus(view);
@@ -3779,20 +3882,20 @@ mod tests {
                 msg("assistant", "Es un texto en español.", Vec::new()),
             ];
             open(HWND::default(), conv, Arc::new(Shot::new(synthetic_image(480, 240))), None);
-            let hwnd = with(|c| c.hwnd).expect("ventana de chat de «Parar»");
+            let hwnd = test_with(|c| c.hwnd).expect("ventana de chat de «Parar»");
             unsafe {
                 let _ = SetWindowPos(hwnd, None, -2000, -2000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
             }
             // Ocupado: el botón de «Enviar» pasa a «Parar».
-            with(|c| c.cancel = Some(Arc::new(crate::llm::Stop::new())));
-            refresh_send();
+            test_with(|c| c.cancel = Some(Arc::new(crate::llm::Stop::new())));
+            refresh_send(chat_hwnd());
             drain_queue();
-            assert_eq!(window_text(with(|c| c.send).expect("botón de envío")), crate::i18n::t_current(crate::i18n::Key::Stop));
+            assert_eq!(window_text(test_with(|c| c.send).expect("botón de envío")), crate::i18n::t_current(crate::i18n::Key::Stop));
             capture_png(hwnd, &dir.join(format!("parar-chat-{name}dpi.png")));
             // Vista de texto con la lectura en curso: «Parar» junto a «Copiar todo».
             inject_text_view(text_view::AiState::Streaming("El precio es el mismo y no tienes que pagar por eso".into()), None, false, ocr);
             drain_queue();
-            assert!(with(|c| c.text_stop_btn).is_some_and(|h| unsafe { IsWindowVisible(h).as_bool() }), "«Parar» debe verse en la vista de texto en curso");
+            assert!(test_with(|c| c.text_stop_btn).is_some_and(|h| unsafe { IsWindowVisible(h).as_bool() }), "«Parar» debe verse en la vista de texto en curso");
             capture_png(hwnd, &dir.join(format!("parar-texto-{name}dpi.png")));
             // Detenida: se conserva lo escrito y se marca «Respuesta detenida».
             inject_text_view(text_view::AiState::Stopped("El precio es el mismo y no tienes que pagar por eso".into()), None, false, ocr);
@@ -3964,7 +4067,7 @@ mod tests {
             msg("assistant", &a2, Vec::new()),
         ];
         open(HWND::default(), conv, Arc::new(Shot::new(demo_crop_image(demo_lang()))), None);
-        let (hwnd, view) = with(|c| (c.hwnd, c.view)).expect("ventana de chat de la portada");
+        let (hwnd, view) = test_with(|c| (c.hwnd, c.view)).expect("ventana de chat de la portada");
         unsafe {
             let _ = SetWindowPos(hwnd, None, -2000, -2000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         }
@@ -4034,7 +4137,7 @@ mod tests {
             let mut conv = Conversation::new();
             conv.messages = messages;
             open(HWND::default(), conv, Arc::new(Shot::new(demo_crop_image(lang))), None);
-            let (hwnd, view) = with(|c| (c.hwnd, c.view)).expect("ventana de chat del demo");
+            let (hwnd, view) = test_with(|c| (c.hwnd, c.view)).expect("ventana de chat del demo");
             unsafe {
                 // Ventana más baja (480x566): en el GIF el chat ocupa 520 px
                 // de ancho y casi toda la altura, sin recortar el texto ni
@@ -4274,7 +4377,7 @@ mod tests {
             let mut conv = Conversation::new();
             conv.messages = messages;
             open(HWND::default(), conv, Arc::new(Shot::new(shot)), None);
-            let hwnd = with(|c| c.hwnd).expect("ventana de chat de la galería");
+            let hwnd = test_with(|c| c.hwnd).expect("ventana de chat de la galería");
             unsafe {
                 // Ventana baja (480x440 en exterior, 464x400 de cliente):
                 // a 280 px en el README se lee mejor que con aire vacío.

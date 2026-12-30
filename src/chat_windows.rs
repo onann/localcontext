@@ -13,8 +13,9 @@ use windows::Win32::{
     Graphics::Gdi::{DeleteObject, HFONT, HGDIOBJ},
 };
 
-/// Máximo de ventanas de consulta visibles a la vez. La ventana oculta
-/// reutilizable no cuenta: no está visible.
+/// Máximo de ventanas de consulta abiertas a la vez. Las ocultas para
+/// capturar cuentan: siguen abiertas. La ventana cerrada en memoria
+/// (oculta reutilizable) no cuenta: está cerrada.
 pub const MAX_WINDOWS: usize = 8;
 
 /// ¿Cabe abrir otra ventana con `visible` ya visibles?
@@ -22,14 +23,32 @@ pub fn can_open_new(visible: usize) -> bool {
     visible < MAX_WINDOWS
 }
 
+/// Estado explícito de una ventana de consulta: no se deduce de si su
+/// `HWND` está visible, porque una ventana puede estar oculta para
+/// capturar y seguir abierta.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum WindowState {
+    Open,
+    HiddenForCapture,
+    Closed,
+}
+
+impl WindowState {
+    /// Cuenta como abierta para el límite y para las consultas abiertas.
+    pub fn counts_as_open(self) -> bool {
+        self != WindowState::Closed
+    }
+}
+
+/// Número de ventanas abiertas según su estado explícito.
+pub fn count_open(states: &[WindowState]) -> usize {
+    states.iter().filter(|s| s.counts_as_open()).count()
+}
+
 /// Título distinguible para Alt+Tab: inicio de la conversación y hora.
 /// El llamante elige la base («Captura» si aún no hay mensajes).
 pub fn make_title(base: &str, time: &str) -> String {
     format!("{base} · {time}")
-}
-
-fn overlaps(a: RECT, b: RECT) -> bool {
-    a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
 }
 
 fn clamp_into_work(r: RECT, work: RECT) -> RECT {
@@ -40,22 +59,84 @@ fn clamp_into_work(r: RECT, work: RECT) -> RECT {
     RECT { left, top, right: left + w, bottom: top + h }
 }
 
-/// Posición en cascada: sin solapar ninguna ventana de `existing` si se
-/// puede, desplazando en diagonal un paso a la vez y siempre dentro de
-/// `work`. Si no se despeja (área útil pequeña), se devuelve la última
-/// posición acotada: nunca sale del monitor.
+/// ¿La esquina superior izquierda de `r` queda a menos de un paso de
+/// la de alguna ventana de `existing`? A un paso exacto no hay choque.
+fn corner_too_close(r: RECT, existing: &[RECT], step: (i32, i32)) -> bool {
+    existing.iter().any(|e| (r.left - e.left).abs() < step.0 && (r.top - e.top).abs() < step.1)
+}
+
+/// Posición en cascada: respeta la posición junto a la zona capturada y
+/// solo desplaza si la esquina superior izquierda queda a menos de un
+/// paso de la de otra ventana abierta. Avanza un paso a la vez; si el
+/// paso no cabe en vertical, vuelve a empezar desde arriba con otro
+/// desplazamiento horizontal. Nunca dos ventanas en el mismo sitio y
+/// siempre dentro de `work`.
 pub fn cascade_position(candidate: RECT, work: RECT, existing: &[RECT], step: (i32, i32)) -> RECT {
-    let mut r = clamp_into_work(candidate, work);
-    for _ in 0..64 {
-        if !existing.iter().any(|&e| overlaps(r, e)) {
-            return r;
-        }
-        r = clamp_into_work(
-            RECT { left: r.left + step.0, top: r.top + step.1, right: r.right + step.0, bottom: r.bottom + step.1 },
-            work,
-        );
+    let (w, h) = {
+        let start = clamp_into_work(candidate, work);
+        ((start.right - start.left).max(1), (start.bottom - start.top).max(1))
+    };
+    if step.0 <= 0 || step.1 <= 0 {
+        return clamp_into_work(candidate, work);
     }
-    r
+    let mut x = clamp_into_work(candidate, work).left;
+    let mut y = clamp_into_work(candidate, work).top;
+    // Inicio horizontal de la pasada actual; al pasar a la siguiente
+    // fila baja un paso y al volver a empezar desde arriba se desplaza.
+    let mut pass_start_x = x;
+    let mut last = RECT { left: x, top: y, right: x + w, bottom: y + h };
+    for _ in 0..512 {
+        last = RECT { left: x, top: y, right: x + w, bottom: y + h };
+        if !corner_too_close(last, existing, step) {
+            return last;
+        }
+        let mut nx = x + step.0;
+        let mut ny = y;
+        if nx + w > work.right {
+            nx = work.left;
+            ny = y + step.1;
+        }
+        if ny + h > work.bottom {
+            // No cabe el paso en vertical: desde arriba, con otro
+            // desplazamiento horizontal.
+            ny = work.top;
+            pass_start_x += step.0;
+            if pass_start_x + w > work.right {
+                pass_start_x = work.left;
+            }
+            nx = pass_start_x;
+        }
+        x = nx;
+        y = ny;
+    }
+    last
+}
+
+/// Borradores sin enviar guardados en memoria al cerrar: `(id, texto)`,
+/// de más antiguo a más reciente.
+pub const MAX_DRAFTS: usize = 8;
+/// Tope de caracteres de un borrador guardado.
+pub const MAX_DRAFT_CHARS: usize = 2000;
+
+/// Recorta un borrador a `MAX_DRAFT_CHARS` caracteres.
+pub fn truncate_draft(text: &str) -> String {
+    text.chars().take(MAX_DRAFT_CHARS).collect()
+}
+
+/// Guarda el borrador de `id`, sustituyendo el anterior si lo había.
+/// Con más de `MAX_DRAFTS` se descarta el más antiguo.
+pub fn drafts_insert(drafts: &mut Vec<(String, String)>, id: &str, text: String) {
+    drafts.retain(|(k, _)| k != id);
+    drafts.push((id.to_string(), truncate_draft(&text)));
+    while drafts.len() > MAX_DRAFTS {
+        drafts.remove(0);
+    }
+}
+
+/// Recupera y quita el borrador de `id`, si lo había.
+pub fn drafts_take(drafts: &mut Vec<(String, String)>, id: &str) -> Option<String> {
+    let pos = drafts.iter().position(|(k, _)| k == id)?;
+    Some(drafts.remove(pos).1)
 }
 
 /// Identificador de ventana único en el proceso: empieza en 1 y nunca
@@ -325,6 +406,33 @@ mod tests {
     }
 
     #[test]
+    fn estado_explicito_cuenta_ocultas_para_capturar() {
+        use WindowState::{Closed, HiddenForCapture, Open};
+        assert_eq!(count_open(&[Open, HiddenForCapture, Closed, Open]), 3);
+        assert!(!can_open_new(count_open(&[HiddenForCapture; 8])));
+        assert!(can_open_new(count_open(&[Closed; 8])));
+        assert!(!WindowState::Closed.counts_as_open());
+        assert!(WindowState::HiddenForCapture.counts_as_open());
+    }
+
+    #[test]
+    fn borradores_maximo_ocho_y_recuperacion() {
+        let mut drafts: Vec<(String, String)> = Vec::new();
+        for i in 0..9 {
+            drafts_insert(&mut drafts, &format!("c{i}"), format!("texto {i}"));
+        }
+        assert_eq!(drafts.len(), MAX_DRAFTS);
+        assert_eq!(drafts.first().map(|(k, _)| k.as_str()), Some("c1"), "el más antiguo se descarta");
+        assert_eq!(drafts_take(&mut drafts, "c3").as_deref(), Some("texto 3"));
+        assert_eq!(drafts_take(&mut drafts, "c3"), None, "recuperado una sola vez");
+        drafts_insert(&mut drafts, "c4", "editado".into());
+        assert_eq!(drafts_take(&mut drafts, "c4").as_deref(), Some("editado"));
+        let long = "a".repeat(MAX_DRAFT_CHARS + 10);
+        drafts_insert(&mut drafts, "larga", long);
+        assert_eq!(drafts_take(&mut drafts, "larga").map(|t| t.chars().count()), Some(MAX_DRAFT_CHARS));
+    }
+
+    #[test]
     fn titulo_distinguible_con_hora() {
         assert_eq!(make_title("Captura", "28/12 19:40"), "Captura · 28/12 19:40");
         assert_eq!(make_title("Hola mundo", "29/12 09:05"), "Hola mundo · 29/12 09:05");
@@ -342,17 +450,53 @@ mod tests {
     fn cascada_desplaza_si_taparia_exactamente_otra() {
         let work = rect(0, 0, 1920, 1040);
         let cand = rect(100, 100, 580, 780);
-        // Solo un rectángulo vecino pequeño en la esquina: un paso basta.
+        // Misma esquina: un paso basta para quedar a un paso de distancia.
         let got = cascade_position(cand, work, &[rect(100, 100, 120, 120)], (28, 28));
-        assert_eq!(got, rect(128, 128, 608, 808));
+        assert_eq!(got, rect(128, 100, 608, 780));
+    }
+
+    #[test]
+    fn cascada_ocho_misma_zona_1920_esquinas_distintas_y_dentro() {
+        let work = rect(0, 0, 1920, 1040);
+        let cand = rect(100, 100, 580, 780);
+        let mut existing: Vec<RECT> = Vec::new();
+        for _ in 0..8 {
+            let got = cascade_position(cand, work, &existing, (28, 28));
+            assert!(got.left >= 0 && got.top >= 0 && got.right <= 1920 && got.bottom <= 1040, "fuera: {got:?}");
+            assert!(!existing.iter().any(|e| e.left == got.left && e.top == got.top), "esquina repetida: {got:?} en {existing:?}");
+            existing.push(got);
+        }
+    }
+
+    #[test]
+    fn cascada_ocho_misma_zona_1366_esquinas_distintas_y_dentro() {
+        let work = rect(0, 0, 1366, 728);
+        let cand = rect(100, 100, 580, 780);
+        let mut existing: Vec<RECT> = Vec::new();
+        for _ in 0..8 {
+            let got = cascade_position(cand, work, &existing, (28, 28));
+            assert!(got.left >= 0 && got.top >= 0 && got.right <= 1366 && got.bottom <= 728, "fuera: {got:?}");
+            assert!(!existing.iter().any(|e| e.left == got.left && e.top == got.top), "esquina repetida: {got:?} en {existing:?}");
+            existing.push(got);
+        }
+    }
+
+    #[test]
+    fn cascada_no_desplaza_si_la_esquina_esta_a_un_paso_o_mas() {
+        let work = rect(0, 0, 1920, 1040);
+        let cand = rect(100, 100, 580, 780);
+        // Esquina vecina a un paso exacto: no hay que moverse.
+        assert_eq!(cascade_position(cand, work, &[rect(128, 128, 608, 808)], (28, 28)), cand);
     }
 
     #[test]
     fn cascada_desplaza_varias_veces_si_sigue_solapando() {
         let work = rect(0, 0, 1920, 1040);
         let cand = rect(100, 100, 580, 780);
+        // Con la misma esquina ocupada, un paso deja la esquina a un
+        // paso de distancia: ya no hay choque de esquina.
         let got = cascade_position(cand, work, &[cand], (28, 28));
-        assert!(got.left > 580 || got.top > 780, "todavía solapa: {got:?}");
+        assert_eq!(got, rect(128, 100, 608, 780));
         assert!(got.right <= 1920 && got.bottom <= 1040);
     }
 

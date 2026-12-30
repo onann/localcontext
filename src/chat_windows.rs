@@ -148,10 +148,6 @@ impl<T> WindowRegistry<T> {
         self.mru.iter().map(|&k| HWND(k as *mut std::ffi::c_void)).collect()
     }
 
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
     pub fn get_mut(&mut self, hwnd: HWND) -> Option<&mut T> {
         self.entries.get_mut(&(hwnd.0 as usize)).map(|e| &mut e.value)
     }
@@ -166,13 +162,6 @@ impl<T> WindowRegistry<T> {
     /// para otra ventana, el id no coincide y el aviso se descarta.
     pub fn matches(&self, hwnd: HWND, id: WindowId) -> bool {
         self.id_of(hwnd) == Some(id)
-    }
-
-    /// La primera ventana registrada (con una sola ventana, esa). Con
-    /// varias, los llamantes públicos de momento usan esta; la
-    /// selección por ventana llega con el encargo de varias ventanas.
-    pub fn current_hwnd(&self) -> Option<HWND> {
-        self.order.first().map(|&k| HWND(k as *mut std::ffi::c_void))
     }
 }
 
@@ -276,7 +265,7 @@ mod tests {
         }
         assert_eq!(reg.get_mut(hwnd(1)).map(|s: &mut String| s.as_str()), Some("uno editado"));
         assert_eq!(reg.get_mut(hwnd(2)).map(|s: &mut String| s.as_str()), Some("dos"));
-        assert_eq!(reg.current_hwnd(), Some(hwnd(1)));
+        assert_eq!(reg.hwnds(), vec![hwnd(1), hwnd(2)]);
     }
 
     #[test]
@@ -388,7 +377,6 @@ mod tests {
         assert_eq!(reg.hwnds_mru(), vec![hwnd(3), hwnd(2), hwnd(1)]);
         reg.touch(hwnd(1));
         assert_eq!(reg.hwnds_mru(), vec![hwnd(1), hwnd(3), hwnd(2)]);
-        assert_eq!(reg.len(), 3);
         reg.touch(hwnd(99));
         assert_eq!(reg.hwnds_mru().first(), Some(&hwnd(1)));
         reg.remove(hwnd(1));

@@ -1070,17 +1070,22 @@ try:
     check('diagnóstico: diagnostico.log con una línea JSON',wait(lambda:bool(diag_last())),diag_path)
     rec=diag_last() or {}
     check('diagnóstico: línea con kind/end/http_status y sin contenido',rec.get('kind')=='answer' and rec.get('end')=='done' and rec.get('http_status')==200 and 'Seat Ibiza' not in open(diag_path,encoding='utf-8').read() and '/v1' not in rec.get('origin',''),str(rec))
-    # Parar en la vista de texto: con 'slow' la lectura tarda; el
-    # botón «Parar» cierra la conexión y conserva lo leído.
-    conf('slow');capture()
-    check('texto Parar: captura lista',wait(lambda:idle() and sel_text_btn() and u.IsWindowEnabled(sel_text_btn())))
+    # Parar en la vista de texto: la captura va con 'vis' y se espera
+    # a la respuesta terminada; 'slow' se escribe después, porque la
+    # vista de texto relee la configuración al abrirse
+    # (src/chat/textview.rs:109), así que la lectura usa 'slow'.
+    conf('vis');capture()
+    check('texto Parar: captura lista',wait(lambda:idle() and sel_text_btn() and u.IsWindowEnabled(sel_text_btn())),view())
     n=len(reqs);u.PostMessageW(chat(),WM_COMMAND,BN_CLICKED<<16|ID_SELECT_TEXT,sel_text_btn())
+    check('texto Parar: lectura lenta en curso',wait(lambda:len(reqs)>n and 'SIN_TEXTO' in json.dumps(reqs[-1]) and 'Seat Ibiza' in text_view_text()),f'reqs={reqs[n:] if len(reqs)>n else "sin petición"} texto={text_view_text()!r}')
     stop_btn=wait(lambda:next((c for c in children(chat(),'Button') if u.GetDlgCtrlID(c)==ID_TEXT_STOP and u.IsWindowVisible(c)),None))
-    check('texto Parar: botón Parar visible en lectura',bool(stop_btn))
+    check('texto Parar: botón Parar visible en lectura',bool(stop_btn),f'botones={[(u.GetDlgCtrlID(c),txt(c)) for c in children(chat(),"Button")]}' if chat() else 'sin chat')
     if stop_btn:
+        n2=len(reqs)
         u.PostMessageW(chat(),WM_COMMAND,BN_CLICKED<<16|ID_TEXT_STOP,stop_btn)
         check('texto Parar: marca «Respuesta detenida»',wait(lambda:'Respuesta detenida' in text_view_text()),text_view_text())
-        check('texto Parar: conexión cerrada',wait(lambda:reqs[-1:] == ['closed']))
+        check('texto Parar: conexión cerrada',wait(lambda:'closed' in reqs[n2:]),f'reqs[n2:]={reqs[n2:]!r} (n2={n2})')
+        check('texto Parar: lo leído sigue visible',wait(lambda:'Seat Ibiza' in text_view_text()),text_view_text())
     # Con diagnostics_log ausente (defecto), un turno no añade líneas.
     before=diag_last()
     conf('vis');capture();check('diagnóstico apagado: turno sin registro',wait(lambda:idle()) and diag_last()==before)

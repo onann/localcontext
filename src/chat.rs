@@ -59,6 +59,10 @@ const TIMER_STATUS: usize = 4;
 struct VisionOffRetry {
     text: String,
     auto: bool,
+    /// Modo forzado de la pregunta original (p. ej. «Traducir»).
+    forced: Option<crate::harness::Mode>,
+    /// Si hay una respuesta solo con texto que el reintento sustituye.
+    replace: bool,
 }
 
 struct Chat {
@@ -83,6 +87,11 @@ struct Chat {
     pending_sources: Vec<crate::history::Source>,
     /// Turno forzado a acción directa: sus `[n]` son texto literal.
     pending_direct: bool,
+    /// Modo forzado del turno en curso, para repetirlo al reintentar.
+    last_forced: Option<crate::harness::Mode>,
+    /// Respuesta solo con texto apartada mientras se reintenta con la
+    /// imagen: si el reintento no da texto, vuelve al historial.
+    stashed_prev: Option<Message>,
     start: i32,
     dirty: bool,
     /// Plantilla de búsqueda del navegador, de `Config::load()`.
@@ -351,6 +360,8 @@ fn open(owner: HWND, conv: Conversation, shot: Arc<Shot>, near: Option<RECT>) {
         c.enable_visible = false;
         c.pending_vision_off = None;
         c.pending_vision_off_suggestion = None;
+        c.last_forced = None;
+        c.stashed_prev = None;
         (c.hwnd, c.view, c.input)
     }) else {
         return;
@@ -476,7 +487,8 @@ fn create(owner: HWND, conv: &Conversation) -> Option<()> {
             enable_visible: false, pending_vision_off: None, pending_vision_off_suggestion: None,
             font: HFONT::default(), small: HFONT::default(),
             conv: conv.clone(), shot: None, thumb: None, status: String::new(),
-            gen: next_gen(), cancel: None, partial: String::new(), pending_sources: Vec::new(), pending_direct: false, start: 0, dirty: false,
+            gen: next_gen(), cancel: None, partial: String::new(), pending_sources: Vec::new(), pending_direct: false,
+            last_forced: None, stashed_prev: None, start: 0, dirty: false,
             search_template: Config::load().browser_search_url,
             sel_range: CHARRANGE::default(), sel_text: String::new(),
         }));
@@ -786,6 +798,13 @@ fn ask(text: String, auto: bool) {
 }
 
 fn ask_mode(text: String, auto: bool, forced: Option<crate::harness::Mode>) {
+    ask_mode_inner(text, auto, forced, false);
+}
+
+/// Con `replace`, la pregunta ya está en la vista y en el historial:
+/// solo se repite la petición (con la imagen) y la respuesta anterior,
+/// solo con texto, se aparta para no arrastrarla como contexto.
+fn ask_mode_inner(text: String, auto: bool, forced: Option<crate::harness::Mode>, replace: bool) {
     // El modo se decide una sola vez aquí (forzado o `classify`): así
     // `pending_direct` y la petición usan el mismo, también cuando el
     // usuario escribe «tradúcelo» sin pulsar el botón.
@@ -796,16 +815,30 @@ fn ask_mode(text: String, auto: bool, forced: Option<crate::harness::Mode>) {
     with(|c| {
         c.pending_vision_off = None;
         c.pending_vision_off_suggestion = None;
+        c.last_forced = forced;
+        c.stashed_prev = None;
     });
     let Some((hwnd, view, template)) = with(|c| (c.hwnd, c.view, c.search_template.clone())) else { return };
-    let msg = Message { role: "user".into(), text, auto, ..Default::default() };
-    if !auto {
+    if !replace && !auto {
+        let msg = Message { role: "user".into(), text: text.clone(), auto, ..Default::default() };
         append(view, &message_rtf(&msg, &template, true), true);
     }
-    let start = text_end(view);
+    let start = if replace {
+        with(|c| c.start).unwrap_or(0)
+    } else {
+        text_end(view)
+    };
     let Some((conv, shot, gen, cancel)) = with(|c| {
         let shot = c.shot.clone()?;
-        c.conv.messages.push(msg);
+        if replace {
+            // La respuesta anterior solo con texto sale del contexto;
+            // `finish` la restaura si el reintento no da texto.
+            if c.conv.messages.last().is_some_and(|m| m.role == "assistant") {
+                c.stashed_prev = c.conv.messages.pop();
+            }
+        } else {
+            c.conv.messages.push(Message { role: "user".into(), text, auto, ..Default::default() });
+        }
         c.gen = next_gen();
         let cancel = Arc::new(AtomicBool::new(false));
         c.cancel = Some(cancel.clone());
@@ -866,7 +899,7 @@ fn on_event(gen: usize, e: Event) {
             // misma captura. Con la captura ya no disponible no se
             // ofrece nada.
             let retry = with(|c| c.shot.is_some()).filter(|s| *s).and_then(|_| {
-                with(|c| c.conv.messages.last().filter(|m| m.role == "user").map(|m| VisionOffRetry { text: m.text.clone(), auto: m.auto }))
+                with(|c| c.conv.messages.last().filter(|m| m.role == "user").map(|m| VisionOffRetry { text: m.text.clone(), auto: m.auto, forced: c.last_forced, replace: false }))
             }).flatten();
             with(|c| c.pending_vision_off_suggestion = None);
             finish();
@@ -883,12 +916,30 @@ fn on_event(gen: usize, e: Event) {
         }
         Event::VisionOffWithText { model, sees } => {
             // No bloquea: la respuesta con el texto sigue su curso y
-            // `finish` añade la sugerencia al terminar.
+            // `finish` añade la sugerencia y ofrece el botón. El
+            // reintento se guarda ya, con el modo forzado original,
+            // para sustituir esa respuesta al pulsar el botón.
             with(|c| c.pending_vision_off_suggestion = Some((model, sees)));
+            if with(|c| c.shot.is_some()) == Some(true) {
+                let retry = with(|c| {
+                    c.conv.messages.last().filter(|m| m.role == "user").map(|m| VisionOffRetry {
+                        text: m.text.clone(),
+                        auto: m.auto,
+                        forced: c.last_forced,
+                        replace: true,
+                    })
+                }).flatten();
+                if let Some(retry) = retry {
+                    with(|c| c.pending_vision_off = Some(retry));
+                }
+            }
         }
         Event::Done => finish(),
         Event::Error(err) => {
-            with(|c| c.pending_vision_off_suggestion = None);
+            with(|c| {
+                c.pending_vision_off_suggestion = None;
+                c.pending_vision_off = None;
+            });
             let partial = with(|c| !c.partial.trim().is_empty()) == Some(true);
             let retry = if partial { None } else { with(|c| c.conv.messages.last().map(|m| m.text.clone())).flatten() };
             finish();
@@ -922,30 +973,61 @@ fn flush(final_text: bool) {
 /// Cierra la respuesta en curso guardando lo recibido.
 fn finish() {
     flush(true);
-    let had_text = with(|c| {
+    enum Outcome {
+        /// Respuesta nueva guardada.
+        New,
+        /// Reintento sin texto: la respuesta anterior vuelve.
+        Restored,
+        /// Sin texto y sin respuesta anterior que restaurar.
+        None,
+    }
+    let outcome = with(|c| {
         c.cancel = None;
         let text = std::mem::take(&mut c.partial);
         let sources = std::mem::take(&mut c.pending_sources);
         let direct = std::mem::take(&mut c.pending_direct);
         if text.trim().is_empty() {
-            c.conv.messages.pop();
-            false
+            if let Some(prev) = c.stashed_prev.take() {
+                // La vista no se ha tocado (sin deltas) y el historial
+                // recupera la respuesta anterior, solo con texto.
+                c.conv.messages.push(prev);
+                if let Err(e) = c.conv.save() {
+                    eprintln!("No se pudo guardar el historial: {e}");
+                }
+                Outcome::Restored
+            } else {
+                c.conv.messages.pop();
+                Outcome::None
+            }
         } else {
+            let _ = c.stashed_prev.take();
             c.conv.messages.push(Message { role: "assistant".into(), text, auto: false, sources, direct });
             if let Err(e) = c.conv.save() {
                 eprintln!("No se pudo guardar el historial: {e}");
             }
-            true
+            Outcome::New
         }
-    }) == Some(true);
-    if had_text {
-        // Tras el `flush` (que reescribe desde `start`): la sugerencia
-        // se añade aquí, no se borra.
-        if let Some((view, suggestion)) = with(|c| c.view).zip(with(|c| c.pending_vision_off_suggestion.take()).flatten()) {
-            append(view, &md::plain(&vision_off_suggestion_text(&suggestion.0, suggestion.1), md::MUTED), true);
+    }).unwrap_or(Outcome::None);
+    match outcome {
+        Outcome::New => {
+            // Tras el `flush` (que reescribe desde `start`): la
+            // sugerencia se añade aquí, no se borra.
+            if let Some((view, suggestion)) = with(|c| c.view).zip(with(|c| c.pending_vision_off_suggestion.take()).flatten()) {
+                append(view, &md::plain(&vision_off_suggestion_text(&suggestion.0, suggestion.1), md::MUTED), true);
+            }
+            // Con texto legible y envío desactivado, el botón sale
+            // al terminar, no durante la respuesta.
+            if with(|c| c.shot.is_some() && c.pending_vision_off.is_some()) == Some(true) {
+                show_enable_vision_button();
+            }
         }
-    } else {
-        with(|c| c.pending_vision_off_suggestion = None);
+        Outcome::Restored => {}
+        Outcome::None => {
+            with(|c| {
+                c.pending_vision_off_suggestion = None;
+                c.pending_vision_off = None;
+            });
+        }
     }
     // La petición terminó: si «Traducir» no se usó y ya se conoce el
     // texto de la captura, se vuelve a evaluar (por si llegó con otra
@@ -1024,7 +1106,7 @@ fn on_enable_vision_click() {
     match crate::llm::enable_vision() {
         Ok(()) => {
             crate::settings::vision_enabled_from_chat();
-            ask_mode(retry.text, retry.auto, None);
+            ask_mode_inner(retry.text, retry.auto, retry.forced, retry.replace);
         }
         Err(e) => {
             // Sin fingir que se activó: el botón vuelve para reintentar

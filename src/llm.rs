@@ -165,10 +165,12 @@ pub(crate) fn enable_vision() -> Result<(), String> {
 /// en caché: no hace red), `Some(true)`; en cualquier otro caso,
 /// incluido comprobado que no ve, `None`.
 pub(crate) fn vision_off_sees(cfg: &Config, vkey: &str) -> Option<bool> {
-    if checked_vision(cfg, vkey) == Some(true) || declared_known(vkey) == Some(true) {
-        Some(true)
-    } else {
-        None
+    // Lo comprobado manda sobre lo declarado: comprobado que no ve
+    // no se lee como que ve aunque lo declarado diga lo contrario.
+    match checked_vision(cfg, vkey) {
+        Some(true) => Some(true),
+        Some(false) => None,
+        None => declared_known(vkey).filter(|v| *v),
     }
 }
 
@@ -854,7 +856,8 @@ pub(crate) fn answer_mode_search<'a>(
             write_turn_trace(cfg, trace_started, mode, &[], "", &[], "cancelled");
             return;
         }
-        if !vision && !cfg.use_vision && !vision_off_announced {
+        // Comprobado que no ve: no se sugiere activar nada.
+        if !vision && !cfg.use_vision && !vision_off_announced && checked_vision(cfg, &vkey) != Some(false) {
             vision_off_announced = true;
             emit(Event::VisionOffWithText { model: cfg.model.clone(), sees: vision_off_sees(cfg, &vkey) });
         }
@@ -2072,6 +2075,29 @@ mod tests {
         assert!(events.iter().any(|e| e == "done"), "{events:?}");
         assert!(!chat.requests.lock().unwrap()[0].contains("image_url"));
         let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn vision_off_with_text_checked_no_does_not_suggest() {
+        // Comprobado que no ve y con texto: se responde con el texto
+        // sin sugerir activar el envío de la imagen.
+        let chat = fake_server(vec![(200, sse(vec![content_delta("hola")]))]);
+        let mut cfg = test_cfg(&format!("{}/v1", chat.base));
+        cfg.web_search = false;
+        cfg.vision_checked.insert(format!("{}|test", cfg.endpoint), false);
+        let (events, data) = run_in_unique_dir_ocr(cfg, &chat, None, "¿Qué es esto?", Some("captura".into()));
+        assert!(!events.iter().any(|e| e.starts_with("vision_off_with_text")), "{events:?}");
+        assert!(events.iter().any(|e| e == "done"), "{events:?}");
+        assert!(!chat.requests.lock().unwrap()[0].contains("image_url"));
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn vision_off_sees_checked_no_beats_declared_yes() {
+        let mut cfg = test_cfg("http://127.0.0.1:9999/v1");
+        cfg.vision_checked.insert("http://127.0.0.1:9999/v1|test".into(), false);
+        cache_declared_vision(&cfg.endpoint, &[ModelInfo { id: "test".into(), vision: Some(true), aliases: vec![] }]);
+        assert_eq!(vision_off_sees(&cfg, "http://127.0.0.1:9999/v1|test"), None);
     }
 
     #[test]

@@ -627,6 +627,50 @@ mod tests {
         let _ = std::fs::remove_dir_all(&data_dir);
     }
 
+    /// «Volver» tras recibir la lectura: la conversación y el borrador
+    /// quedan intactos y visibles, sin red ni portapapeles.
+    #[test]
+    fn volver_restaura_conversacion_y_borrador() {
+        let (data_dir, _lock) = test_data_dir("volver");
+        std::fs::write(data_dir.join("config.json"), r#"{"ui_language":"en","use_vision":false}"#).unwrap();
+        let mut conv = Conversation::new();
+        conv.messages = vec![
+            msg("user", "¿Qué pone?", Vec::new()),
+            msg("assistant", "Es un Seat Ibiza.", Vec::new()),
+        ];
+        open(HWND::default(), conv, Arc::new(Shot::new(synthetic_image(480, 240))), None);
+        let hwnd = chat_hwnd();
+        unsafe {
+            let _ = SetWindowPos(hwnd, None, -2000, -2000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        drain_queue();
+        let (view, input, send) = test_with(|c| (c.view, c.input, c.send)).expect("hijos del chat");
+        set_text(input, "borrador ficticio");
+        let view_before = window_text(view);
+        assert!(!view_before.is_empty(), "la conversación debe estar pintada antes de abrir la vista");
+        assert_eq!(window_text(input), "borrador ficticio");
+        inject_text_view(
+            text_view::AiState::Done("Lectura de la IA: Seat Ibiza.".into()),
+            None,
+            false,
+            "OCR de la captura",
+        );
+        drain_queue();
+        assert_eq!(test_with(|c| c.text_active), Some(true));
+        assert!(!unsafe { IsWindowVisible(input).as_bool() }, "la caja queda oculta en la vista de texto");
+        assert!(!unsafe { IsWindowVisible(view).as_bool() }, "la vista queda oculta en la vista de texto");
+        close_text_view(chat_hwnd());
+        drain_queue();
+        assert_eq!(test_with(|c| c.text_active), Some(false));
+        assert!(unsafe { IsWindowVisible(view).as_bool() }, "la vista debe volver visible al pulsar «Volver»");
+        assert!(unsafe { IsWindowVisible(input).as_bool() }, "la caja debe volver visible al pulsar «Volver»");
+        assert!(unsafe { IsWindowVisible(send).as_bool() }, "«Enviar» debe volver visible al pulsar «Volver»");
+        assert_eq!(window_text(view), view_before, "la conversación no debe cambiar al volver");
+        assert_eq!(window_text(input), "borrador ficticio", "el borrador no debe cambiar al volver");
+        close_chat();
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
     #[test]
     fn idle_no_model_cabe_en_el_estado() {
         use crate::i18n::{Key, LanguageCode};

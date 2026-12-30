@@ -216,7 +216,10 @@ pub(super) fn layout(hwnd: HWND) {
     let a = areas(hwnd);
     for (h, r) in kids.into_iter().zip([a.view, a.input, a.send, a.again, a.translate, a.save, a.save_as, a.copy, a.translate, a.select_text]) {
         unsafe {
-            let _ = SetWindowPos(h, None, r.left, r.top, (r.right - r.left).max(1), (r.bottom - r.top).max(1), SWP_NOZORDER | SWP_NOACTIVATE);
+            // SW_SHOWWINDOW: sin él, los hijos ocultados por la vista de
+            // texto seguirían ocultos al volver (solo «Traducir» y
+            // «Activar» se muestran aparte, según su estado).
+            let _ = SetWindowPos(h, None, r.left, r.top, (r.right - r.left).max(1), (r.bottom - r.top).max(1), SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
         }
     }
     unsafe {

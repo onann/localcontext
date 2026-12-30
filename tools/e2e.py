@@ -14,10 +14,10 @@ dimensiones y esquinas. Sin él, «Copiar» solo se comprueba presente y
 activado.
 
 Aviso: abre ventanas y toma el foco; dura menos de un minuto en la
-práctica (límite global de 150 s).
+práctica (límite global de 240 s).
 """
 
-import ctypes as C,ctypes.wintypes as W,json,os,sys,time,threading,subprocess,struct,zlib,shutil,base64,glob,re
+import atexit,ctypes as C,ctypes.wintypes as W,json,os,sys,time,threading,subprocess,struct,zlib,shutil,base64,glob,re
 from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 try:sys.stdout.reconfigure(encoding='utf-8',errors='replace')
 except Exception:pass # La consola heredada (cp1252) no codifica U+200B ni otros caracteres de view().
@@ -149,7 +149,7 @@ class _Tee:
     def __getattr__(self,k):return getattr(self.orig,k)
 sys.stdout=_Tee(sys.stdout);sys.stderr=_Tee(sys.stderr)
 check_fullscreen()
-CLIPBOARD='--portapapeles' in sys.argv[1:];_exe_args=[a for a in sys.argv[1:] if a!='--portapapeles'];exe=_exe_args[0] if _exe_args else os.path.join(os.path.dirname(here),'target','release','localcompanion.exe');data=os.path.join(out,'data');shutil.rmtree(data,ignore_errors=True);os.makedirs(data)
+CLIPBOARD='--portapapeles' in sys.argv[1:];_exe_args=[a for a in sys.argv[1:] if a!='--portapapeles'];exe=os.path.abspath(_exe_args[0] if _exe_args else os.path.join(os.path.dirname(here),'target','release','localcompanion.exe'));data=os.path.join(out,'data');shutil.rmtree(data,ignore_errors=True);os.makedirs(data)
 def grab(h):
     # Captura en memoria con PrintWindow (BGRA, arriba-abajo); no toca disco.
     r=W.RECT();u.GetWindowRect(h,C.byref(r));w,hh=r.right-r.left,r.bottom-r.top;s=u.GetDC(None);d=g.CreateCompatibleDC(s);b=g.CreateCompatibleBitmap(s,w,hh);g.SelectObject(d,b);u.PrintWindow(h,d,PW_RENDERFULLCONTENT)
@@ -212,14 +212,14 @@ def check(n,c,extra=''):
     global ok;ok&=bool(c)
     try:print('OK  ' if c else 'FAIL',n,extra if not c else '',flush=True)
     except UnicodeEncodeError:print('OK  ' if c else 'FAIL',n,extra.encode('ascii','backslashreplace').decode('ascii') if not c else '',flush=True)
-DEADLINE=time.time()+150 # Límite global de 150 s: cierra todo y falla con mensaje claro.
+DEADLINE=time.time()+240 # Límite global de 240 s: cierra todo y falla con mensaje claro.
 def wait(f,t=8):
     e=time.time()+t
     while time.time()<e:
         if time.time()>DEADLINE:
             for p in(globals().get('app'),globals().get('tk'),globals().get('tk2'),globals().get('tk3')):
                 if p is not None:p.kill()
-            sys.exit('TIEMPO AGOTADO: límite global de 150 s alcanzado; cerrando todo')
+            sys.exit('TIEMPO AGOTADO: límite global de 240 s alcanzado; cerrando todo')
         r=f()
         if r:return r
         time.sleep(.03)
@@ -305,6 +305,24 @@ def find_top(cls=None,title=None,pid=None):
     return out
 def find_one(cls=None,title=None,pid=None):
     r=find_top(cls,title,pid);return r[0] if r else None
+# Limpieza siempre: `atexit` también corre si el `Popen` de la app
+# falla (sin esto la ventana LCTestTarget quedaría abierta) o si una
+# excepción sale del bloque try principal.
+def _cleanup_test_processes():
+    try:
+        _tk=globals().get('tk')
+        if _tk is not None and _tk.poll() is None:
+            for _h in find_top(title='LCTestTarget',pid=_tk.pid):
+                try:u.PostMessageW(_h,WM_CLOSE,0,0)
+                except Exception:pass
+    except Exception:pass
+    for _p in(globals().get('app'),globals().get('tk'),globals().get('tk2'),globals().get('tk3')):
+        if _p is not None:
+            try:
+                if _p.poll() is None:_p.kill()
+            except Exception:pass
+    shutil.rmtree(data,ignore_errors=True)
+atexit.register(_cleanup_test_processes)
 if '--selftest-dialogo' not in sys.argv[1:]:
     tk=subprocess.Popen([sys.executable,'-c',"import ctypes;ctypes.windll.shcore.SetProcessDpiAwareness(2)\nimport tkinter as t;r=t.Tk();r.title('LCTestTarget');r.geometry('520x220+300+300');r.attributes('-topmost',1)\nt.Label(r,text='Error E0599: metodo no encontrado\\nFactura 48213  Total 129,95',font=('Segoe UI',16),bg='white').pack(expand=1,fill='both');r.mainloop()"])
     # save_dir dentro de los datos de prueba desde el arranque: sin él,
@@ -317,7 +335,12 @@ if '--selftest-dialogo' not in sys.argv[1:]:
     def mem(tag):
         m=MC();m.cb=C.sizeof(m);C.WinDLL('psapi').GetProcessMemoryInfo(C.c_void_p(int(app._handle)),C.byref(m),m.cb);print(f'memoria {tag}: WS {m.x1/1048576:.1f} MB, privada {m.priv/1048576:.1f} MB, pico privada {m.x7/1048576:.1f} MB (PeakPagefileUsage)')
     mem('reposo')
-ov=lambda:find_one('LocalCompanionOverlay');chat=lambda:find_one('LocalCompanionChat');vis=lambda:chat() and u.IsWindowVisible(chat())
+ov=lambda:find_one('LocalCompanionOverlay')
+def chat():
+    # La más alta visible en orden Z: una cerrada sin borrador queda
+    # oculta en memoria y `FindWindowExW` podría devolverla primero.
+    return next((h for h in find_top('LocalCompanionChat') if u.IsWindowVisible(h)),None)
+vis=lambda:chat() is not None
 L=lambda x,y:(y&0xffff)<<16|(x&0xffff)
 def norm(a,b):return (min(a[0],b[0]),min(a[1],b[1]),max(a[0],b[0]),max(a[1],b[1]))
 def outside_diff(before,after,sel,infl=3):
@@ -343,9 +366,23 @@ def outside_diff(before,after,sel,infl=3):
                     n+=1
                     if first is None:first=(x,y)
     return n,first
-def capture(cancel=False,drag=False,rect=None):
+def close_visible_chats():
+    # Cierra con WM_CLOSE las consultas visibles (cerrar para la
+    # respuesta en curso) y espera a que no quede ninguna visible: sin
+    # borrador quedan ocultas reutilizables y con borrador se destruyen;
+    # no se espera a la destrucción de 60 s de las ocultas.
+    for _ in range(3):
+        visible=[h for h in find_top('LocalCompanionChat') if u.IsWindowVisible(h)]
+        if not visible:return True
+        for h in visible:u.PostMessageW(h,WM_CLOSE,0,0)
+        if wait(lambda:not any(u.IsWindowVisible(h) for h in find_top('LocalCompanionChat')),t=3):return True
+    return not any(u.IsWindowVisible(h) for h in find_top('LocalCompanionChat'))
+def capture(cancel=False,drag=False,rect=None,close_prev=True):
     check_fullscreen()
-    if time.time()>DEADLINE:sys.exit('TIEMPO AGOTADO: límite global de 150 s alcanzado; cerrando todo')
+    if time.time()>DEADLINE:sys.exit('TIEMPO AGOTADO: límite global de 240 s alcanzado; cerrando todo')
+    # `cancel` no cierra: hay que comprobar que la anterior reaparece
+    # al cancelar. Los casos «varias: …» desactivan `close_prev`.
+    if close_prev and not cancel:close_visible_chats()
     t=time.time();u.PostMessageW(main,WM_APP_CAPTURE,0,0);o=wait(ov);ms=round((time.time()-t)*1000)
     if cancel:u.PostMessageW(o,WM_KEYDOWN,VK_ESCAPE,0);return wait(lambda:not ov())
     if rect is None:rect=R
@@ -652,7 +689,7 @@ if '--selftest-dialogo' in sys.argv[1:]:
         if _p is not None:_p.kill()
     sys.exit(0)
 try:
-    check('Esc cancela',capture(True) and not vis())
+    check('Esc cancela',capture(True,close_prev=False) and not vis())
     print('captura->overlay ms',capture(drag=True))
     check('respuesta con visión',wait(lambda:'para más datos' in view() and idle()),view());check('envía imagen',isinstance(reqs[-1]['messages'][1]['content'],list))
     check('markdown aplicado','**' not in view() and '##' not in view(),view());check('sin clave no hay cabecera',reqs[-1]['_auth'] is None)
@@ -846,7 +883,11 @@ try:
     conf('locked');capture();check('401 explica la API key',wait(lambda:'API key' in view() and idle()),view());check('la pregunta vuelve a la caja',txt(inp())!='');shot(chat(),'error.png')
     conf('slow');capture();check('streaming en curso',wait(lambda:len(view())>400) and not idle());u.PostMessageW(chat(),WM_COMMAND,ID_SEND,0);check('Parar',wait(idle));check('conexión cerrada',wait(lambda:reqs[-1]=='closed'));check('parcial guardado',len(convs()[-1]['messages'])==2)
     mem('con conversación')
-    u.PostMessageW(chat(),WM_CLOSE,0,0);wait(lambda:not vis());time.sleep(3.1);mem('oculta tras 3 s')
+    u.PostMessageW(chat(),WM_CLOSE,0,0);wait(lambda:not vis());time.sleep(3.1)
+    # `chat()` ya solo devuelve visibles: la cerrada sin borrador debe
+    # seguir en memoria oculta (no destruida hasta los 60 s).
+    check('memoria oculta tras 3 s: la ventana cerrada sigue en memoria',bool(find_top('LocalCompanionChat')) and not any(u.IsWindowVisible(h) for h in find_top('LocalCompanionChat')))
+    mem('oculta tras 3 s')
     u.PostMessageW(main,WM_APP_TRAY,0,0x205);time.sleep(.6)
     # Menú owner-draw sin cuentas ciegas: la ventana del menú (clase
     # #32768) responde a MN_GETHMENU y se enumeran sus ítems con
@@ -907,7 +948,9 @@ try:
     wins=wait(lambda:menu_windows() or None);mwin=wins[0] if wins else None
     check('idioma: menú de la bandeja abierto para Ajustes',bool(mwin))
     hmain_lang=u.SendMessageW(mwin,MN_GETHMENU,0,0) if mwin else 0
-    nav_lang=press_and_highlight(mwin,hmain_lang,4,u.GetMenuItemCount(hmain_lang)+2) if mwin and hmain_lang else False
+    # Ajustes es la fila 5: 0 cabecera, 1 captura, 2 historial,
+    # 3 «Consultas abiertas», 4 separador.
+    nav_lang=press_and_highlight(mwin,hmain_lang,5,u.GetMenuItemCount(hmain_lang)+2) if mwin and hmain_lang else False
     check('idioma: navegación a Ajustes por MFS_HILITE',nav_lang)
     if nav_lang:u.PostMessageW(mwin,WM_KEYDOWN,VK_RETURN,0)
     st_lang=wait(lambda:find_one('LocalCompanionSettings'))
@@ -1019,7 +1062,7 @@ try:
         u.SendMessageW(inp_h(h),WM_SETTEXT,0,C.create_unicode_buffer(t));u.PostMessageW(h,WM_KEYDOWN,VK_RETURN,0)
     def stop_h(h):u.PostMessageW(h,WM_COMMAND,ID_SEND,0)
     first=chat();view_first=view_h(first)
-    conf('vis');n=len(reqs);capture(rect=R)
+    conf('vis');n=len(reqs);capture(rect=R,close_prev=False)
     second=wait(lambda:next((h for h in chats_visible() if h!=first),None))
     check('varias: segunda captura abre otra ventana',bool(second),str(chats_visible()))
     check('varias: la primera queda intacta',bool(first) and u.IsWindowVisible(first) and view_h(first)==view_first,view_h(first) if first else 'sin primera')
@@ -1042,9 +1085,9 @@ try:
     # Límite de 8: se abren capturas hasta 8 visibles; la novena se
     # rechaza sin abrir ventana nueva ni tocar las existentes.
     while len(chats_visible())<8:
-        conf('vis');capture(rect=R)
+        conf('vis');capture(rect=R,close_prev=False)
     check('varias: límite de 8 consultas abiertas',len(chats_visible())==8,str(len(chats_visible())))
-    hwnds_before=set(chats_visible());conf('vis');capture(rect=R)
+    hwnds_before=set(chats_visible());conf('vis');capture(rect=R,close_prev=False)
     check('varias: la novena captura se rechaza',set(chats_visible())==hwnds_before,str(chats_visible()))
     # «Cerrar todas» desde el submenú «Consultas abiertas» del menú
     # de la bandeja: ninguna visible y el historial intacto.
@@ -1071,7 +1114,7 @@ try:
 finally:
     # También se llega aquí si capture() detecta la sesión bloqueada a
     # mitad de la prueba: ningún proceso de prueba debe quedar vivo.
-    for _p in(globals().get('app'),globals().get('tk'),globals().get('tk2')):
+    for _p in(globals().get('app'),globals().get('tk'),globals().get('tk2'),globals().get('tk3')):
         if _p is not None:
             try:_p.kill()
             except Exception:pass

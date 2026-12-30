@@ -86,7 +86,7 @@ pub fn open(owner: HWND) {
         let _ = DwmFlush();
         let (x, y) = (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN));
         let (w, h) = (GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN));
-        let Some(bright) = Dib::new(w, h) else {
+        let Some(mut bright) = Dib::new(w, h) else {
             let _ = PostMessageW(owner, WM_APP_SHOT, WPARAM(0), LPARAM(0));
             return;
         };
@@ -97,6 +97,11 @@ pub fn open(owner: HWND) {
             let _ = PostMessageW(owner, WM_APP_SHOT, WPARAM(0), LPARAM(0));
             return;
         }
+        // Con HDR activo el BitBlt llega tonemapeado a SDR (lavado):
+        // solo si una pantalla tiene el color avanzado encendido se
+        // intenta la captura DXGI en scRGB, que sobrescribe esas
+        // zonas; si falla o agota su presupuesto queda el BitBlt.
+        let _ = crate::hdr::capture_hdr(bright.bytes(), w, h, x, y);
         // El oscurecimiento y el texto se pintan sobre el búfer trasero,
         // solo en el rectángulo que cambia.
         let font = make_font(15, system_dpi(), true);

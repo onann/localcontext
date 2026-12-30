@@ -6,6 +6,7 @@ mod config;
 #[cfg(test)]
 mod eval;
 mod harness;
+mod hdr;
 mod history;
 mod hotkey;
 mod i18n;

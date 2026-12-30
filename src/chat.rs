@@ -567,12 +567,21 @@ fn close_window(hwnd: HWND) {
             with(h, |c| c.hidden_reusable = false);
         }
     }
+    // Sin borrador queda oculta reutilizable, pero como `hide_chat`:
+    // suelta la captura sin comprimir y la miniatura, y programa el
+    // trim a 2 s y la destrucción a 60 s si sigue oculta e inactiva.
+    if let Some(shot) = with(hwnd, |c| c.shot.clone()).flatten() {
+        shot.release_img();
+    }
     with(hwnd, |c| {
         c.window_state = WindowState::Closed;
         c.hidden_reusable = true;
+        c.thumb = None;
     });
     unsafe {
         let _ = ShowWindow(hwnd, SW_HIDE);
+        let _ = SetTimer(hwnd, TIMER_TRIM, 2000, None);
+        let _ = SetTimer(hwnd, TIMER_HIDE, 60_000, None);
     }
 }
 
@@ -3809,6 +3818,24 @@ mod tests {
         assert!(can_open_new());
         let reused = open(HWND::default(), Conversation::new(), Arc::new(Shot::new(synthetic_image(480, 240))), None).expect("reutiliza");
         assert_eq!(reused, first, "reutiliza la única cerrada");
+        destroy_current();
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn cerrar_sin_texto_suelta_imagen_y_miniatura() {
+        let (data_dir, _lock) = test_data_dir("close-release");
+        let hwnd = open(HWND::default(), Conversation::new(), Arc::new(Shot::new(synthetic_image(480, 240))), None).expect("chat abierto");
+        unsafe {
+            let _ = SetWindowPos(hwnd, None, -4000, -2000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        let shot = test_with(|c| c.shot.clone()).flatten().expect("captura antes de cerrar");
+        assert!(shot.with_img(|_| ()).is_some(), "la imagen vive antes de cerrar");
+        assert_eq!(test_with(|c| c.thumb.is_some()), Some(true), "la miniatura vive antes de cerrar");
+        close_window(hwnd);
+        assert_eq!(test_with(|c| c.window_state), Some(WindowState::Closed));
+        assert_eq!(test_with(|c| c.thumb.is_none()), Some(true), "la cerrada reutilizable no retiene la miniatura");
+        assert!(shot.with_img(|_| ()).is_none(), "la cerrada reutilizable suelta la captura sin comprimir");
         destroy_current();
         let _ = std::fs::remove_dir_all(&data_dir);
     }

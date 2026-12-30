@@ -353,8 +353,18 @@ mod tests {
     fn cascada_desplaza_si_taparia_exactamente_otra() {
         let work = rect(0, 0, 1920, 1040);
         let cand = rect(100, 100, 580, 780);
-        let got = cascade_position(cand, work, &[cand], (28, 28));
+        // Solo un rectángulo vecino pequeño en la esquina: un paso basta.
+        let got = cascade_position(cand, work, &[rect(100, 100, 120, 120)], (28, 28));
         assert_eq!(got, rect(128, 128, 608, 808));
+    }
+
+    #[test]
+    fn cascada_desplaza_varias_veces_si_sigue_solapando() {
+        let work = rect(0, 0, 1920, 1040);
+        let cand = rect(100, 100, 580, 780);
+        let got = cascade_position(cand, work, &[cand], (28, 28));
+        assert!(got.left > 580 || got.top > 780, "todavía solapa: {got:?}");
+        assert!(got.right <= 1920 && got.bottom <= 1040);
     }
 
     #[test]

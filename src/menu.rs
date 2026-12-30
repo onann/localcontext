@@ -26,7 +26,9 @@ pub const ID_SETTINGS: usize = 2;
 pub const ID_AUTOSTART: usize = 3;
 pub const ID_CLEAR: usize = 4;
 pub const ID_EXIT: usize = 5;
+pub const ID_CLOSE_ALL: usize = 6;
 pub const ID_HISTORY: usize = 100;
+pub const ID_OPEN: usize = 200;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum VisionState {
@@ -91,6 +93,10 @@ pub enum Row {
     HistoryPopup,
     History { title: String, time: String },
     HistoryEmpty,
+    OpenPopup,
+    Open { title: String, time: String },
+    OpenEmpty,
+    CloseAll,
     Separator,
     Settings,
     Autostart { on: bool },
@@ -109,6 +115,9 @@ thread_local! {
     /// Submenú de historial y su primer índice dentro de `ROWS`.
     static SUB_MENU: std::cell::Cell<HMENU> = const { std::cell::Cell::new(HMENU(std::ptr::null_mut())) };
     static SUB_BASE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Submenú de «Consultas abiertas» y su primer índice dentro de `ROWS`.
+    static OPEN_MENU: std::cell::Cell<HMENU> = const { std::cell::Cell::new(HMENU(std::ptr::null_mut())) };
+    static OPEN_BASE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn rows() -> Vec<Row> {
@@ -179,6 +188,7 @@ pub fn test_rows() -> Vec<Row> {
         Row::Header { model: "modelo-ficticio".into(), vision: VisionState::Yes },
         Row::Capture { hotkey: "Ctrl+Shift+Space".into() },
         Row::HistoryPopup,
+        Row::OpenPopup,
         Row::Separator,
         Row::Settings,
         Row::Autostart { on: true },
@@ -198,6 +208,17 @@ pub fn test_history_rows() -> Vec<Row> {
     ]
 }
 
+/// Submenú de «Consultas abiertas» para la captura de pruebas.
+#[cfg(test)]
+pub fn test_open_rows() -> Vec<Row> {
+    vec![
+        Row::Open { title: "Conversación ficticia con un título bastante largo".into(), time: "28/12 19:40".into() },
+        Row::Open { title: "Segunda captura de prueba".into(), time: "27/12 10:15".into() },
+        Row::Separator,
+        Row::CloseAll,
+    ]
+}
+
 fn row_id(row: &Row) -> usize {
     match row {
         Row::Capture { .. } => ID_CAPTURE,
@@ -205,13 +226,14 @@ fn row_id(row: &Row) -> usize {
         Row::Settings => ID_SETTINGS,
         Row::Autostart { .. } => ID_AUTOSTART,
         Row::Clear => ID_CLEAR,
+        Row::CloseAll => ID_CLOSE_ALL,
         Row::Exit => ID_EXIT,
         _ => 0,
     }
 }
 
 fn is_disabled(row: &Row) -> bool {
-    matches!(row, Row::Header { .. } | Row::HistoryEmpty)
+    matches!(row, Row::Header { .. } | Row::HistoryEmpty | Row::OpenEmpty)
 }
 
 unsafe fn insert(menu: HMENU, row: &Row, index: usize, id: usize, submenu: Option<HMENU>) {
@@ -258,8 +280,9 @@ fn apply_dark(menu: HMENU) {
     }
 }
 
-/// Construye los menús. `convs` ya está purgado y truncado por el llamante.
-pub fn build(owner: HWND, convs: &[Conversation], autostart: bool, hotkey: &str) -> (HMENU, HMENU) {
+/// Construye los menús. `convs` ya está purgado y truncado por el llamante;
+/// `open_convs` son las consultas visibles, de la más reciente a la menos.
+pub fn build(owner: HWND, convs: &[Conversation], open_convs: &[Conversation], autostart: bool, hotkey: &str) -> (HMENU, HMENU, HMENU) {
     unsafe {
         MENU_DPI.set(cursor_dpi());
         let cfg = Config::load();
@@ -267,6 +290,7 @@ pub fn build(owner: HWND, convs: &[Conversation], autostart: bool, hotkey: &str)
             Row::Header { model: cfg.model.clone(), vision: VisionState::from_config(&cfg) },
             Row::Capture { hotkey: hotkey.to_string() },
             Row::HistoryPopup,
+            Row::OpenPopup,
             Row::Separator,
             Row::Settings,
             Row::Autostart { on: autostart },
@@ -283,29 +307,52 @@ pub fn build(owner: HWND, convs: &[Conversation], autostart: bool, hotkey: &str)
             sub_rows.push(Row::Separator);
             sub_rows.push(Row::Clear);
         }
+        let mut open_rows: Vec<Row> = Vec::new();
+        for c in open_convs {
+            open_rows.push(Row::Open { title: c.title(), time: crate::main_time(c.updated) });
+        }
+        if open_convs.is_empty() {
+            open_rows.push(Row::OpenEmpty);
+        } else {
+            open_rows.push(Row::Separator);
+            open_rows.push(Row::CloseAll);
+        }
         ROWS.with_borrow_mut(|r| {
             *r = main_rows.clone();
             r.extend_from_slice(&sub_rows);
+            r.extend_from_slice(&open_rows);
         });
-        let (Ok(m), Ok(sub)) = (CreatePopupMenu(), CreatePopupMenu()) else {
+        let (Ok(m), Ok(sub), Ok(open)) = (CreatePopupMenu(), CreatePopupMenu(), CreatePopupMenu()) else {
             clear();
-            return (HMENU::default(), HMENU::default());
+            return (HMENU::default(), HMENU::default(), HMENU::default());
         };
         SUB_MENU.set(sub);
         SUB_BASE.set(main_rows.len());
+        OPEN_MENU.set(open);
+        OPEN_BASE.set(main_rows.len() + sub_rows.len());
         apply_dark(m);
         apply_dark(sub);
+        apply_dark(open);
         let base = main_rows.len();
         for (i, row) in main_rows.iter().enumerate() {
-            let sub_h = if matches!(row, Row::HistoryPopup) { Some(sub) } else { None };
+            let sub_h = match row {
+                Row::HistoryPopup => Some(sub),
+                Row::OpenPopup => Some(open),
+                _ => None,
+            };
             insert(m, row, i, row_id(row), sub_h);
         }
         for (j, row) in sub_rows.iter().enumerate() {
             let id = if matches!(row, Row::History { .. }) { ID_HISTORY + j } else { row_id(row) };
             insert(sub, row, base + j, id, None);
         }
+        let open_base = base + sub_rows.len();
+        for (j, row) in open_rows.iter().enumerate() {
+            let id = if matches!(row, Row::Open { .. }) { ID_OPEN + j } else { row_id(row) };
+            insert(open, row, open_base + j, id, None);
+        }
         let _ = owner;
-        (m, sub)
+        (m, sub, open)
     }
 }
 
@@ -315,6 +362,8 @@ pub fn clear() {
     MENU_DPI.set(0);
     SUB_MENU.set(HMENU::default());
     SUB_BASE.set(0);
+    OPEN_MENU.set(HMENU::default());
+    OPEN_BASE.set(0);
     clear_fonts();
     let b = BACK.get();
     if !b.0.is_null() {
@@ -326,9 +375,9 @@ pub fn clear() {
 }
 
 /// Muestra el menú y devuelve el id elegido (0 si se cierra sin elegir).
-pub fn show(owner: HWND, convs: &[Conversation], autostart: bool, hotkey: &str) -> usize {
+pub fn show(owner: HWND, convs: &[Conversation], open_convs: &[Conversation], autostart: bool, hotkey: &str) -> usize {
     unsafe {
-        let (m, sub) = build(owner, convs, autostart, hotkey);
+        let (m, sub, open) = build(owner, convs, open_convs, autostart, hotkey);
         if m.0.is_null() {
             return 0;
         }
@@ -338,6 +387,7 @@ pub fn show(owner: HWND, convs: &[Conversation], autostart: bool, hotkey: &str) 
         let id = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, 0, owner, None).0 as usize;
         let _ = DestroyMenu(m);
         let _ = DestroyMenu(sub);
+        let _ = DestroyMenu(open);
         clear();
         id
     }
@@ -387,6 +437,7 @@ pub fn measure(row: &Row, dpi: u32) -> (i32, i32) {
         Row::Header { .. } => s(58),
         Row::Separator => s(9),
         Row::History { .. } => s(34),
+        Row::Open { .. } => s(34),
         _ => s(38),
     };
     let dc = unsafe { CreateCompatibleDC(None) };
@@ -404,7 +455,10 @@ pub fn measure(row: &Row, dpi: u32) -> (i32, i32) {
         Row::HistoryPopup => {
             total = (s(36) + measure_text(dc, font, crate::i18n::t_current(crate::i18n::Key::HistoryTitle)) + s(34)).max(s(220));
         }
-        Row::History { title, time } => {
+        Row::OpenPopup => {
+            total = (s(36) + measure_text(dc, font, crate::i18n::t_current(crate::i18n::Key::OpenTitle)) + s(34)).max(s(220));
+        }
+        Row::History { title, time } | Row::Open { title, time } => {
             // Ancho total del historial limitado a ~420 px lógicos: el
             // título se recorta con elipsis en el dibujo.
             total = s(36) + measure_text(dc, font, title) + s(12) + measure_text(dc, small, time) + s(12);
@@ -412,6 +466,9 @@ pub fn measure(row: &Row, dpi: u32) -> (i32, i32) {
         }
         Row::HistoryEmpty => {
             total = (measure_text(dc, small, crate::i18n::t_current(crate::i18n::Key::NoConversations)) + s(24)).max(s(220));
+        }
+        Row::OpenEmpty => {
+            total = (measure_text(dc, small, crate::i18n::t_current(crate::i18n::Key::NoOpenConsultations)) + s(24)).max(s(220));
         }
         Row::Settings => {
             total = (s(36) + measure_text(dc, font, crate::i18n::t_current(crate::i18n::Key::SettingsEllipsis)) + s(12)).max(s(220));
@@ -421,6 +478,9 @@ pub fn measure(row: &Row, dpi: u32) -> (i32, i32) {
         }
         Row::Clear => {
             total = (s(36) + measure_text(dc, font, crate::i18n::t_current(crate::i18n::Key::ClearHistoryEllipsis)) + s(12)).max(s(220));
+        }
+        Row::CloseAll => {
+            total = (s(36) + measure_text(dc, font, crate::i18n::t_current(crate::i18n::Key::CloseAll)) + s(12)).max(s(220));
         }
         Row::Exit => {
             total = (s(36) + measure_text(dc, font, crate::i18n::t_current(crate::i18n::Key::Exit)) + s(12)).max(s(220));
@@ -437,9 +497,11 @@ fn icon_for(row: &Row) -> char {
     match row {
         Row::Capture { .. } => '\u{e722}',
         Row::HistoryPopup => '\u{e823}',
+        Row::OpenPopup => '\u{e916}',
         Row::Settings => '\u{e713}',
         Row::Autostart { .. } => '\u{e895}',
         Row::Clear => '\u{e74d}',
+        Row::CloseAll => '\u{e74d}',
         Row::Exit => '\u{e7e8}',
         // Filas del historial: conversación, no las tres barras.
         _ => '\u{e8bd}',
@@ -456,6 +518,8 @@ fn access_key(row: &Row) -> Option<char> {
     match row {
         Row::Capture { .. } => Some('S'),
         Row::HistoryPopup => Some('H'),
+        Row::OpenPopup => Some(if lang == LanguageCode::En { 'O' } else { 'C' }),
+        Row::CloseAll => Some(if lang == LanguageCode::Gl { 'P' } else { 'C' }),
         Row::Settings => Some(if lang == LanguageCode::En { 'T' } else { 'A' }),
         Row::Autostart { .. } => Some(if lang == LanguageCode::En { 'W' } else { 'I' }),
         Row::Clear => Some(if lang == LanguageCode::En { 'D' } else { 'B' }),
@@ -523,16 +587,23 @@ fn layout(dc: HDC, rc: &RECT, row: &Row, active: bool, dpi: u32, underline: bool
                 Spec { rc: label, text: format!("· {}", vision.label()), font: FontKind::Small12, color: vision.color(), right: false, underline: false, ellipsis: false },
             ]
         }
-        Row::HistoryEmpty => vec![Spec {
-            rc: RECT { left: rc.left + s(12), top: rc.top, right: rc.right - s(12), bottom: rc.bottom },
-            text: crate::i18n::t_current(crate::i18n::Key::NoConversations).into(),
-            font: FontKind::Small12,
-            color: theme::DISABLED,
-            right: false,
-            underline: false,
-            ellipsis: false,
-        }],
-        Row::History { title, time } => {
+        Row::HistoryEmpty | Row::OpenEmpty => {
+            let text = if matches!(row, Row::HistoryEmpty) {
+                crate::i18n::t_current(crate::i18n::Key::NoConversations)
+            } else {
+                crate::i18n::t_current(crate::i18n::Key::NoOpenConsultations)
+            };
+            vec![Spec {
+                rc: RECT { left: rc.left + s(12), top: rc.top, right: rc.right - s(12), bottom: rc.bottom },
+                text: text.into(),
+                font: FontKind::Small12,
+                color: theme::DISABLED,
+                right: false,
+                underline: false,
+                ellipsis: false,
+            }]
+        }
+        Row::History { title, time } | Row::Open { title, time } => {
             let rr = right_rect(rc, measure_text(dc, small, time), dpi);
             vec![
                 Spec { rc: left_rect(rc, &rr, dpi), text: title.clone(), font: FontKind::Bold13, color: theme::FG, right: false, underline: false, ellipsis: true },
@@ -549,13 +620,15 @@ fn layout(dc: HDC, rc: &RECT, row: &Row, active: bool, dpi: u32, underline: bool
         _ => {
             let label = match row {
                 Row::HistoryPopup => crate::i18n::t_current(crate::i18n::Key::HistoryTitle),
+                Row::OpenPopup => crate::i18n::t_current(crate::i18n::Key::OpenTitle),
                 Row::Settings => crate::i18n::t_current(crate::i18n::Key::SettingsEllipsis),
                 Row::Autostart { .. } => crate::i18n::t_current(crate::i18n::Key::Autostart),
                 Row::Clear => crate::i18n::t_current(crate::i18n::Key::ClearHistoryEllipsis),
+                Row::CloseAll => crate::i18n::t_current(crate::i18n::Key::CloseAll),
                 Row::Exit => crate::i18n::t_current(crate::i18n::Key::Exit),
                 _ => "",
             };
-            let right = if matches!(row, Row::HistoryPopup | Row::Autostart { .. }) {
+            let right = if matches!(row, Row::HistoryPopup | Row::OpenPopup | Row::Autostart { .. }) {
                 rc.right - s(34)
             } else {
                 rc.right - s(12)
@@ -596,7 +669,7 @@ pub unsafe fn draw(dc: HDC, rc: &RECT, row: &Row, active: bool, dpi: u32, underl
             let icon_r = RECT { left: rc.left + s(12), top: rc.top + s(6), right: rc.left + s(30), bottom: rc.top + s(26) };
             theme::glyph(dc, ifont, '\u{e8b4}', &icon_r, theme::ACCENT);
         }
-        Row::HistoryEmpty => {}
+        Row::HistoryEmpty | Row::OpenEmpty => {}
         _ => {
             let icon_r = RECT { left: rc.left + s(12), top: rc.top, right: rc.left + s(32), bottom: rc.bottom };
             theme::glyph(dc, ifont, icon_for(row), &icon_r, if active { theme::ACCENT } else { theme::MUTED });
@@ -617,7 +690,7 @@ pub unsafe fn draw(dc: HDC, rc: &RECT, row: &Row, active: bool, dpi: u32, underl
         }
         theme::text(dc, f, &spec.text, &spec.rc, spec.color, flags);
     }
-    if let Row::HistoryPopup = row {
+    if matches!(row, Row::HistoryPopup | Row::OpenPopup) {
         let tr = RECT { left: rc.right - s(22), top: rc.top, right: rc.right - s(10), bottom: rc.bottom };
         theme::text(dc, small, "▸", &tr, theme::MUTED, DT_SINGLELINE | DT_RIGHT | DT_VCENTER | DT_NOPREFIX);
         // Zona de la flecha: que nada más (ni la flecha del sistema) se
@@ -668,12 +741,20 @@ pub fn menu_char(wp: WPARAM, lp: LPARAM) -> LRESULT {
         'i' | 'I' => Some('I'),
         'b' | 'B' => Some('B'),
         'l' | 'L' => Some('L'),
+        'c' | 'C' => Some('C'),
+        'o' | 'O' => Some('O'),
+        'p' | 'P' => Some('P'),
         _ => None,
     };
     let Some(key) = key else { return LRESULT(0) };
-    let is_sub = !SUB_MENU.get().0.is_null() && lp.0 == SUB_MENU.get().0 as isize;
     let all = rows();
-    let (base, end) = if is_sub { (SUB_BASE.get(), all.len()) } else { (0, SUB_BASE.get()) };
+    let (base, end) = if !SUB_MENU.get().0.is_null() && lp.0 == SUB_MENU.get().0 as isize {
+        (SUB_BASE.get(), OPEN_BASE.get())
+    } else if !OPEN_MENU.get().0.is_null() && lp.0 == OPEN_MENU.get().0 as isize {
+        (OPEN_BASE.get(), all.len())
+    } else {
+        (0, SUB_BASE.get())
+    };
     for (offset, row) in all.iter().enumerate().skip(base).take(end.saturating_sub(base)) {
         if access_key(row) == Some(key) {
             return LRESULT(((MNC_EXECUTE << 16) | (offset - base) as u32) as isize);
@@ -768,6 +849,7 @@ mod tests {
             r.extend_from_slice(&test_history_rows());
         });
         SUB_BASE.set(test_rows().len());
+        OPEN_BASE.set(test_rows().len() + test_history_rows().len());
         let main = HMENU(0x1111 as *mut _);
         let sub = HMENU(0x2222 as *mut _);
         SUB_MENU.set(sub);
@@ -775,11 +857,13 @@ mod tests {
         assert_eq!(menu_char(WPARAM('s' as usize), LPARAM(main.0 as isize)), LRESULT(((MNC_EXECUTE << 16) | 1) as isize));
         // H = «Historial»: posición 2 del menú principal (su id es 0).
         assert_eq!(menu_char(WPARAM('h' as usize), LPARAM(main.0 as isize)), LRESULT(((MNC_EXECUTE << 16) | 2) as isize));
-        // A = «Ajustes…» (id 2) en la posición 4; I = «Iniciar con Windows» (id 3) en la 5.
-        assert_eq!(menu_char(WPARAM('a' as usize), LPARAM(main.0 as isize)), LRESULT(((MNC_EXECUTE << 16) | 4) as isize));
-        assert_eq!(menu_char(WPARAM('i' as usize), LPARAM(main.0 as isize)), LRESULT(((MNC_EXECUTE << 16) | 5) as isize));
-        // L = «Salir» (id 5) en la posición 7.
-        assert_eq!(menu_char(WPARAM('l' as usize), LPARAM(main.0 as isize)), LRESULT(((MNC_EXECUTE << 16) | 7) as isize));
+        // C = «Consultas abiertas»: posición 3 del menú principal.
+        assert_eq!(menu_char(WPARAM('c' as usize), LPARAM(main.0 as isize)), LRESULT(((MNC_EXECUTE << 16) | 3) as isize));
+        // A = «Ajustes…» (id 2) en la posición 5; I = «Iniciar con Windows» (id 3) en la 6.
+        assert_eq!(menu_char(WPARAM('a' as usize), LPARAM(main.0 as isize)), LRESULT(((MNC_EXECUTE << 16) | 5) as isize));
+        assert_eq!(menu_char(WPARAM('i' as usize), LPARAM(main.0 as isize)), LRESULT(((MNC_EXECUTE << 16) | 6) as isize));
+        // L = «Salir» (id 5) en la posición 8.
+        assert_eq!(menu_char(WPARAM('l' as usize), LPARAM(main.0 as isize)), LRESULT(((MNC_EXECUTE << 16) | 8) as isize));
         // B = «Borrar historial…» (id 4) en la posición 3 del submenú.
         assert_eq!(menu_char(WPARAM('b' as usize), LPARAM(sub.0 as isize)), LRESULT(((MNC_EXECUTE << 16) | 3) as isize));
         // Letra sin acceso o menú sin registrar: se deja a Windows.
@@ -886,14 +970,15 @@ mod tests {
         let _lock = crate::config::TEST_DATA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         use crate::i18n::Key;
         // (fila, etiqueta) de las filas fijas de cada menú.
-        let main: [(Row, Key); 5] = [
+        let main: [(Row, Key); 6] = [
             (Row::Capture { hotkey: String::new() }, Key::SelectAreaRow),
             (Row::HistoryPopup, Key::HistoryTitle),
+            (Row::OpenPopup, Key::OpenTitle),
             (Row::Settings, Key::SettingsEllipsis),
             (Row::Autostart { on: false }, Key::Autostart),
             (Row::Exit, Key::Exit),
         ];
-        let sub: [(Row, Key); 1] = [(Row::Clear, Key::ClearHistoryEllipsis)];
+        let sub: [(Row, Key); 2] = [(Row::Clear, Key::ClearHistoryEllipsis), (Row::CloseAll, Key::CloseAll)];
         for lang in ["es", "en", "gl"] {
             crate::i18n::set_from_config_value(lang);
             for menu in [&main[..], &sub[..]] {
@@ -925,6 +1010,7 @@ mod tests {
             for (name, dpi) in [("96", 96), ("144", 144)] {
                 render_png(&test_rows(), dpi, &dir.join(format!("menu-{name}dpi.png")), None);
                 render_png(&test_history_rows(), dpi, &dir.join(format!("menu-historial-{name}dpi.png")), None);
+                render_png(&test_open_rows(), dpi, &dir.join(format!("menu-abiertas-{name}dpi.png")), None);
                 render_png(&test_rows(), dpi, &dir.join(format!("menu-resaltado-{name}dpi.png")), Some(1));
             }
         }

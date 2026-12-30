@@ -178,6 +178,12 @@ unsafe fn register_hotkey(hwnd: HWND) {
 }
 
 unsafe fn capture(hwnd: HWND) {
+    // Límite antes de abrir el selector: no se pierde una captura
+    // ocultando ventanas que luego no se podrán reabrir.
+    if !chat::can_open_new() {
+        notify(hwnd, crate::i18n::t_current(crate::i18n::Key::MaxWindows));
+        return;
+    }
     // Si la conversación ya está oculta por una captura en curso, conserva lo anotado.
     if chat::is_visible() {
         CHAT_WAS_VISIBLE.set(true);
@@ -219,8 +225,9 @@ unsafe fn menu(hwnd: HWND) {
     history::purge();
     let mut convs = history::list();
     convs.truncate(MAX_HISTORY);
+    let open_convs = chat::open_consultations();
     let cfg = Config::load();
-    let id = menu::show(hwnd, &convs, autostart_enabled(), &cfg.hotkey);
+    let id = menu::show(hwnd, &convs, &open_convs, autostart_enabled(), &cfg.hotkey);
     match id {
         // Da tiempo a que el menú termine de desvanecerse y no salga en la captura.
         menu::ID_CAPTURE => {
@@ -240,6 +247,12 @@ unsafe fn menu(hwnd: HWND) {
         menu::ID_EXIT => {
             let _ = DestroyWindow(hwnd);
         }
+        menu::ID_CLOSE_ALL => chat::close_all(),
+        _ if id >= menu::ID_OPEN => {
+            if let Some(c) = open_convs.into_iter().nth(id - menu::ID_OPEN) {
+                chat::focus_conv(&c.id);
+            }
+        }
         _ if id >= menu::ID_HISTORY => {
             if let Some(c) = convs.into_iter().nth(id - menu::ID_HISTORY) {
                 chat::resume(hwnd, c);
@@ -254,7 +267,11 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
         match msg {
             WM_APP_TRAY => {
                 match lp.0 as u32 {
-                    WM_LBUTTONUP => capture(hwnd),
+                    WM_LBUTTONUP => {
+                        if !chat::focus_mru() {
+                            capture(hwnd);
+                        }
+                    }
                     WM_RBUTTONUP => menu(hwnd),
                     _ => {}
                 }
@@ -268,7 +285,15 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 let restore = CHAT_WAS_VISIBLE.replace(false);
                 if lp.0 != 0 {
                     let (img, rect, capture) = *Box::from_raw(lp.0 as *mut (image::Image, RECT, image::CaptureInfo));
-                    chat::start(hwnd, img, rect, capture);
+                    if chat::start(hwnd, img, rect, capture) {
+                        return LRESULT(0);
+                    }
+                    // No se abrió (límite): se restauran las ocultadas.
+                    if restore {
+                        chat::show(true);
+                    } else {
+                        trim_working_set();
+                    }
                 } else if restore {
                     chat::show(true);
                 } else {
@@ -311,6 +336,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 }
             }
             WM_DESTROY => {
+                chat::stop_all();
                 let _ = Shell_NotifyIconW(NIM_DELETE, &tray_data(hwnd));
                 PostQuitMessage(0);
                 return LRESULT(0);

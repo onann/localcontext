@@ -283,6 +283,59 @@ pub fn open_conv_ids() -> std::collections::HashSet<String> {
         .collect()
 }
 
+pub fn can_open_new() -> bool {
+    crate::chat_windows::can_open_new(visible_count())
+}
+
+/// Consultas visibles, de la más reciente a la menos reciente.
+/// La oculta reutilizable no aparece: no está visible.
+pub fn open_consultations() -> Vec<Conversation> {
+    mru_hwnds()
+        .into_iter()
+        .filter(|h| unsafe { IsWindowVisible(*h).as_bool() })
+        .filter_map(|h| with(h, |c| c.conv.clone()))
+        .collect()
+}
+
+fn focus_window(hwnd: HWND) {
+    show_chat(hwnd);
+    unsafe {
+        let _ = SetForegroundWindow(hwnd);
+        if let Some(input) = with(hwnd, |c| c.input) {
+            let _ = SetFocus(input);
+        }
+    }
+}
+
+/// Trae al frente la ventana visible usada más recientemente.
+pub fn focus_mru() -> bool {
+    if let Some(hwnd) = mru_hwnds().into_iter().find(|h| unsafe { IsWindowVisible(*h).as_bool() }) {
+        focus_window(hwnd);
+        true
+    } else {
+        false
+    }
+}
+
+/// Trae al frente la ventana de `conv_id` si está registrada.
+pub fn focus_conv(conv_id: &str) -> bool {
+    if let Some(hwnd) = find_by_conv(conv_id) {
+        focus_window(hwnd);
+        true
+    } else {
+        false
+    }
+}
+
+/// Cierra (oculta) todas las ventanas, cortando sus peticiones. Se
+/// conservan en el historial; como mucho una queda oculta reutilizable.
+pub fn close_all() {
+    for hwnd in all_hwnds() {
+        stop(hwnd);
+        hide_chat(hwnd);
+    }
+}
+
 fn window_title(conv: &Conversation) -> String {
     let base = if conv.messages.is_empty() {
         crate::i18n::t_current(crate::i18n::Key::CapturePrefix).into()
@@ -459,13 +512,14 @@ fn destroy_chat(hwnd: HWND) {
 }
 
 /// Conversación nueva a partir de una captura, colocada junto a la selección.
-pub fn start(owner: HWND, img: Image, rect: RECT, capture: crate::image::CaptureInfo) {
+pub fn start(owner: HWND, img: Image, rect: RECT, capture: crate::image::CaptureInfo) -> bool {
     let cfg = Config::load();
-    let Some(hwnd) = open(owner, Conversation::new(), Arc::new(Shot::new_with_capture(img, capture)), Some(rect)) else { return };
+    let Some(hwnd) = open(owner, Conversation::new(), Arc::new(Shot::new_with_capture(img, capture)), Some(rect)) else { return false };
     let auto = crate::i18n::effective_auto_prompt(&cfg);
     if !auto.trim().is_empty() {
         ask(hwnd, auto, true);
     }
+    true
 }
 
 pub fn resume(owner: HWND, conv: Conversation) {

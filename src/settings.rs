@@ -747,6 +747,11 @@ enum VisionUi {
     /// vea imágenes; la primera captura lo comprobará.
     DeclaredTextOnly,
     Checking,
+    /// Envío de la imagen desactivado, con el modelo comprobado o
+    /// declarado como con visión.
+    OffSees,
+    /// Envío de la imagen desactivado sin saber si el modelo ve.
+    Off,
 }
 
 impl VisionUi {
@@ -757,6 +762,7 @@ impl VisionUi {
             Self::Unknown => crate::i18n::t_current(crate::i18n::Key::VisionUnconfirmedCard).to_string(),
             Self::DeclaredTextOnly => crate::i18n::t_current(crate::i18n::Key::VisionUnconfirmedCard).to_string(),
             Self::Checking => crate::i18n::t_current(crate::i18n::Key::CheckingCard).to_string(),
+            Self::OffSees | Self::Off => crate::i18n::t_current(crate::i18n::Key::VisionOffTitle).to_string(),
         }
     }
     fn subtitle(self) -> String {
@@ -766,6 +772,8 @@ impl VisionUi {
             Self::Unknown => crate::i18n::t_current(crate::i18n::Key::PressCheckSubtitle).to_string(),
             Self::DeclaredTextOnly => crate::i18n::t_current(crate::i18n::Key::FirstCaptureSubtitle).to_string(),
             Self::Checking => crate::i18n::t_current(crate::i18n::Key::ConsultingSubtitle).to_string(),
+            Self::OffSees => crate::i18n::t_current(crate::i18n::Key::VisionOffSeesSubtitle).to_string(),
+            Self::Off => crate::i18n::t_current(crate::i18n::Key::VisionOffSubtitle).to_string(),
         }
     }
     /// Verde = sí, ámbar = no (no es un error), gris = sin confirmar, acento = comprobando.
@@ -773,7 +781,7 @@ impl VisionUi {
         match self {
             Self::Yes => theme::SUCCESS,
             Self::No => theme::WARN,
-            Self::Unknown | Self::DeclaredTextOnly => theme::MUTED,
+            Self::Unknown | Self::DeclaredTextOnly | Self::Off | Self::OffSees => theme::MUTED,
             Self::Checking => theme::ACCENT,
         }
     }
@@ -788,18 +796,35 @@ impl VisionUi {
         match self {
             Self::Yes => '\u{e73a}',
             Self::No => '\u{e8b1}',
-            Self::Unknown | Self::DeclaredTextOnly => '\u{e78b}',
+            Self::Unknown | Self::DeclaredTextOnly | Self::Off | Self::OffSees => '\u{e78b}',
             Self::Checking => '\u{e838}',
         }
     }
 }
 
 /// Estado de visión para un endpoint y un modelo explícitos: el llamante
-/// decide qué modelo mirar (en `CBN_SELCHANGE`, el seleccionado).
-fn vision_state_for(endpoint: &str, model: &str) -> (VisionUi, Option<String>) {
+/// decide qué modelo mirar (en `CBN_SELCHANGE`, el seleccionado). Con el
+/// envío desactivado manda el interruptor de la ventana: `Off` (o
+/// `OffSees` si se sabe que el modelo ve), sin guardar nada.
+fn vision_state_for(endpoint: &str, model: &str, use_vision: bool) -> (VisionUi, Option<String>) {
     if CHECKING.get() {
         return (VisionUi::Checking, None);
     }
+    if !use_vision {
+        return (
+            if matches!(vision_state_underlying(endpoint, model).0, VisionUi::Yes) {
+                VisionUi::OffSees
+            } else {
+                VisionUi::Off
+            },
+            None,
+        );
+    }
+    vision_state_underlying(endpoint, model)
+}
+
+/// Estado comprobado o declarado, sin mirar el interruptor.
+fn vision_state_underlying(endpoint: &str, model: &str) -> (VisionUi, Option<String>) {
     let key = format!("{}|{}", endpoint.trim(), model.trim());
     if let Some(checked) = Config::load().vision_checked.get(&key) {
         return if *checked { (VisionUi::Yes, Some(crate::i18n::t_current(crate::i18n::Key::CheckedOrigin).to_string())) } else { (VisionUi::No, Some(crate::i18n::t_current(crate::i18n::Key::CheckedOrigin).to_string())) };
@@ -817,7 +842,7 @@ fn vision_state_for(endpoint: &str, model: &str) -> (VisionUi, Option<String>) {
 }
 
 fn vision_state(u: &Ui) -> (VisionUi, Option<String>) {
-    vision_state_for(&window_text(u.endpoint), &window_text(u.model))
+    vision_state_for(&window_text(u.endpoint), &window_text(u.model), u.vision_state)
 }
 
 struct CardLayout {
@@ -897,10 +922,26 @@ fn update_vision_status() {
     }
 }
 
+/// El chat activó el envío (guardándolo ya en disco): si Ajustes está
+/// abierto, su interruptor y su tarjeta reflejan el cambio, para que un
+/// «Guardar» posterior no lo vuelva a apagar.
+pub(crate) fn vision_enabled_from_chat() {
+    let Some(u) = ui() else { return };
+    UI.with_borrow_mut(|state| {
+        if let Some(s) = state.as_mut() {
+            s.vision_state = true;
+        }
+    });
+    unsafe {
+        let _ = InvalidateRect(u.vision_on, None, true);
+    }
+    update_vision_status();
+}
+
 /// Actualiza la tarjeta con un endpoint y un modelo dados (sin releer los
 /// controles, para que el seleccionado mande sobre el texto anterior).
 fn update_vision_for(u: &Ui, endpoint: &str, model: &str) {
-    let (state, _) = vision_state_for(endpoint, model);
+    let (state, _) = vision_state_for(endpoint, model, u.vision_state);
     let title = state.title();
     set_text(u.card, &title);
     unsafe {
@@ -1779,6 +1820,7 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                                 }
                             });
                             let _ = InvalidateRect(u.vision_on, None, true);
+                            update_vision_status();
                         }
                         x if x == ID_WEB_ON => {
                             UI.with_borrow_mut(|state| {
@@ -2322,16 +2364,21 @@ mod tests {
         });
         // Con el código antiguo `vision_state` releía el control (el modelo
         // anterior); aquí cada modelo da su propio estado.
-        assert_eq!(vision_state_for("http://127.0.0.1:9931/v1", "vis").0, VisionUi::Yes);
+        assert_eq!(vision_state_for("http://127.0.0.1:9931/v1", "vis", true).0, VisionUi::Yes);
         // Declarado solo texto sin comprobar: no es «Sin visión».
         assert_eq!(
-            vision_state_for("http://127.0.0.1:9931/v1", "decl"),
+            vision_state_for("http://127.0.0.1:9931/v1", "decl", true),
             (
                 VisionUi::DeclaredTextOnly,
                 Some(crate::i18n::t_current(crate::i18n::Key::ServerTextOnlyOrigin).to_string()),
             )
         );
-        assert_eq!(vision_state_for("http://127.0.0.1:9931/v1", "desconocido").0, VisionUi::Unknown);
+        assert_eq!(vision_state_for("http://127.0.0.1:9931/v1", "desconocido", true).0, VisionUi::Unknown);
+        // Envío desactivado: manda el interruptor, por encima de lo
+        // comprobado o declarado.
+        assert_eq!(vision_state_for("http://127.0.0.1:9931/v1", "vis", false).0, VisionUi::OffSees);
+        assert_eq!(vision_state_for("http://127.0.0.1:9931/v1", "decl", false).0, VisionUi::Off);
+        assert_eq!(vision_state_for("http://127.0.0.1:9931/v1", "desconocido", false).0, VisionUi::Off);
     }
 
     #[test]

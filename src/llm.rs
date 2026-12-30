@@ -34,6 +34,13 @@ pub enum Event {
     Sources(Vec<Source>),
     Done,
     Error(String),
+    /// Sin texto legible y con el envío de la imagen desactivado:
+    /// `sees` es `Some(true)` solo si está comprobado o declarado que
+    /// el modelo ve imágenes; en otro caso, `None` (no se afirma nada).
+    VisionOffNoText { model: String, sees: Option<bool> },
+    /// Con texto legible y envío desactivado: sugerencia discreta,
+    /// sin bloquear la respuesta con el texto.
+    VisionOffWithText { model: String, sees: Option<bool> },
 }
 
 /// Numera los resultados por URL a lo largo de todas las rondas (misma
@@ -143,6 +150,26 @@ pub(crate) fn vision_initial(cfg: &crate::config::Config, probe_declared: bool) 
         return v;
     }
     declared_vision_for(cfg, probe_declared).unwrap_or(true)
+}
+
+/// Activa el envío de la imagen releyendo la configuración del disco
+/// (sin pisar los demás campos, igual que `save_vision_checked`).
+/// Devuelve el error de guardado si no se ha podido.
+pub(crate) fn enable_vision() -> Result<(), String> {
+    let mut disk = Config::load();
+    disk.use_vision = true;
+    disk.save().map_err(|e| e.to_string())
+}
+
+/// Si el modelo se sabe que ve imágenes (comprobado o declarado, solo
+/// en caché: no hace red), `Some(true)`; en cualquier otro caso,
+/// incluido comprobado que no ve, `None`.
+pub(crate) fn vision_off_sees(cfg: &Config, vkey: &str) -> Option<bool> {
+    if checked_vision(cfg, vkey) == Some(true) || declared_known(vkey) == Some(true) {
+        Some(true)
+    } else {
+        None
+    }
 }
 
 /// Guarda un resultado comprobado releyendo la configuración del
@@ -780,6 +807,7 @@ pub(crate) fn answer_mode_search<'a>(
     } else {
         true
     };
+    let mut vision_off_announced = false;
 
     loop {
         if !vision && conv.ocr.is_none() {
@@ -799,13 +827,16 @@ pub(crate) fn answer_mode_search<'a>(
         if !vision && conv.ocr.as_deref() == Some("") {
             let _ = shot.preserve_full(&crate::history::full_path(&conv.id));
             write_turn_trace(cfg, trace_started, mode, &[], "", &[], "no_text_in_capture");
-            // Solo si está comprobado que no ve imágenes se dice eso:
-            // lo declarado o un error no son prueba de nada.
-            return emit(Event::Error(if checked_vision(cfg, &vkey) == Some(false) {
-                crate::i18n::t_current(crate::i18n::Key::NoModelNoText).replace("{}", &cfg.model)
-            } else {
-                crate::i18n::t_current(crate::i18n::Key::NoTextNoVision).into()
-            }));
+            // Comprobado que no ve: eso se dice tal cual. Con el envío
+            // desactivado el motivo es el interruptor, no el modelo:
+            // se ofrece activarlo y reintentar sin culpar al modelo.
+            if checked_vision(cfg, &vkey) == Some(false) {
+                return emit(Event::Error(crate::i18n::t_current(crate::i18n::Key::NoModelNoText).replace("{}", &cfg.model)));
+            }
+            if !cfg.use_vision {
+                return emit(Event::VisionOffNoText { model: cfg.model.clone(), sees: vision_off_sees(cfg, &vkey) });
+            }
+            return emit(Event::Error(crate::i18n::t_current(crate::i18n::Key::NoTextNoVision).into()));
         }
         // El PNG ya existe y el OCR, si hizo falta, se hizo a tamaño
         // completo. Si la captura supera `MAX_SEND`, se conserva el
@@ -823,7 +854,17 @@ pub(crate) fn answer_mode_search<'a>(
             write_turn_trace(cfg, trace_started, mode, &[], "", &[], "cancelled");
             return;
         }
-        emit(Event::Status(if vision { crate::i18n::t_current(crate::i18n::Key::LookingAtCapture).into() } else { crate::i18n::t_current(crate::i18n::Key::ThinkingOcrOnly).into() }));
+        if !vision && !cfg.use_vision && !vision_off_announced {
+            vision_off_announced = true;
+            emit(Event::VisionOffWithText { model: cfg.model.clone(), sees: vision_off_sees(cfg, &vkey) });
+        }
+        emit(Event::Status(if vision {
+            crate::i18n::t_current(crate::i18n::Key::LookingAtCapture).into()
+        } else if !cfg.use_vision {
+            crate::i18n::t_current(crate::i18n::Key::ThinkingOcrOnlyOff).into()
+        } else {
+            crate::i18n::t_current(crate::i18n::Key::ThinkingOcrOnly).into()
+        }));
 
         let url = vision.then(|| {
             format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(shot.png()))
@@ -1209,6 +1250,8 @@ mod tests {
                 Event::Done => "done".into(),
                 Event::Error(e) => format!("error:{e}"),
                 Event::Ocr(t) => format!("ocr:{t}"),
+                Event::VisionOffNoText { model, sees } => format!("vision_off_no_text:{model}:{sees:?}"),
+                Event::VisionOffWithText { model, sees } => format!("vision_off_with_text:{model}:{sees:?}"),
             };
             events.lock().unwrap().push(s);
         };
@@ -1298,6 +1341,8 @@ mod tests {
                     Event::Done => "done".into(),
                     Event::Error(e) => format!("error:{e}"),
                     Event::Ocr(t) => format!("ocr:{t}"),
+                Event::VisionOffNoText { model, sees } => format!("vision_off_no_text:{model}:{sees:?}"),
+                Event::VisionOffWithText { model, sees } => format!("vision_off_with_text:{model}:{sees:?}"),
                 };
                 events.lock().unwrap().push(s);
             };
@@ -1689,6 +1734,8 @@ mod tests {
                 Event::Done => "done".into(),
                 Event::Error(e) => format!("error:{e}"),
                 Event::Ocr(t) => format!("ocr:{t}"),
+                Event::VisionOffNoText { model, sees } => format!("vision_off_no_text:{model}:{sees:?}"),
+                Event::VisionOffWithText { model, sees } => format!("vision_off_with_text:{model}:{sees:?}"),
             };
             events.lock().unwrap().push(s);
         };
@@ -1726,6 +1773,58 @@ mod tests {
         let data = unique_data_dir();
         prep(&data);
         let events = run_in_dir(cfg, chat, forced, text, &data);
+        (events, data)
+    }
+
+    /// Como `do_answer`, pero con el OCR de la captura dado: `Some("")`
+    /// es el caso sin texto legible, que los demás helpers no cubren
+    /// (fijan `Some("captura")`).
+    fn do_answer_ocr(cfg: Config, _chat: &Fake, forced: Option<harness::Mode>, text: &str, cancel: &AtomicBool, ocr: Option<String>) -> Vec<String> {
+        let conv = Conversation {
+            id: "llm-cycle".into(),
+            updated: 0,
+            ocr,
+            messages: vec![crate::history::Message { role: "user".into(), text: text.into(), auto: false, ..Default::default() }],
+        };
+        let shot = crate::image::Shot::new(crate::image::Image { w: 1, h: 1, px: vec![0, 0, 0, 255] });
+        let events: std::sync::Mutex<Vec<String>> = Default::default();
+        let emit = |e: Event| {
+            let s = match e {
+                Event::Status(s) => format!("status:{s}"),
+                Event::Delta(t) => format!("delta:{t}"),
+                Event::Sources(s) => format!("sources:{}", s.iter().map(|x| x.number.to_string()).collect::<Vec<_>>().join(",")),
+                Event::Done => "done".into(),
+                Event::Error(e) => format!("error:{e}"),
+                Event::Ocr(t) => format!("ocr:{t}"),
+                Event::VisionOffNoText { model, sees } => format!("vision_off_no_text:{model}:{sees:?}"),
+                Event::VisionOffWithText { model, sees } => format!("vision_off_with_text:{model}:{sees:?}"),
+            };
+            events.lock().unwrap().push(s);
+        };
+        answer_mode(&cfg, conv, &shot, cancel, &emit, forced);
+        events.into_inner().unwrap()
+    }
+
+    fn run_in_dir_ocr(cfg: Config, chat: &Fake, forced: Option<harness::Mode>, text: &str, data: &std::path::Path, ocr: Option<String>) -> Vec<String> {
+        std::env::set_var("LOCALCOMPANION_DATA", data);
+        let cancel = AtomicBool::new(false);
+        do_answer_ocr(cfg, chat, forced, text, &cancel, ocr)
+    }
+
+    fn run_in_unique_dir_ocr(cfg: Config, chat: &Fake, forced: Option<harness::Mode>, text: &str, ocr: Option<String>) -> (Vec<String>, std::path::PathBuf) {
+        let _guards = answer_guard();
+        crate::i18n::set_from_config_value("es");
+        let data = unique_data_dir();
+        let events = run_in_dir_ocr(cfg, chat, forced, text, &data, ocr);
+        (events, data)
+    }
+
+    fn run_in_unique_dir_ocr_prepped<F: Fn(&std::path::Path)>(cfg: Config, chat: &Fake, forced: Option<harness::Mode>, text: &str, ocr: Option<String>, prep: F) -> (Vec<String>, std::path::PathBuf) {
+        let _guards = answer_guard();
+        crate::i18n::set_from_config_value("es");
+        let data = unique_data_dir();
+        prep(&data);
+        let events = run_in_dir_ocr(cfg, chat, forced, text, &data, ocr);
         (events, data)
     }
 
@@ -1885,6 +1984,157 @@ mod tests {
         cfg.vision_checked.insert(format!("{endpoint}|m"), true);
         assert!(vision_initial(&cfg, false));
         assert!(vision_initial(&cfg, true));
+    }
+
+    // --- Envío de la imagen desactivado (`use_vision = false`) ---
+
+    #[test]
+    fn vision_off_no_text_checked_yes_says_off_and_sends_nothing() {
+        // Sin servidor con respuestas: cualquier petición lo notaría.
+        let chat = fake_server(vec![]);
+        let mut cfg = test_cfg(&format!("{}/v1", chat.base));
+        cfg.web_search = false;
+        cfg.vision_checked.insert(format!("{}|test", cfg.endpoint), true);
+        let (events, data) = run_in_unique_dir_ocr(cfg, &chat, None, "¿Qué es esto?", Some(String::new()));
+        assert_eq!(events, vec!["vision_off_no_text:test:Some(true)"], "{events:?}");
+        assert!(chat.requests.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn vision_off_no_text_unknown_does_not_claim_the_model_sees() {
+        let chat = fake_server(vec![]);
+        let mut cfg = test_cfg(&format!("{}/v1", chat.base));
+        cfg.web_search = false;
+        let (events, data) = run_in_unique_dir_ocr(cfg, &chat, None, "¿Qué es esto?", Some(String::new()));
+        assert_eq!(events, vec!["vision_off_no_text:test:None"], "{events:?}");
+        assert!(chat.requests.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn vision_off_no_text_declared_yes_counts_as_seeing() {
+        let chat = fake_server(vec![]);
+        let mut cfg = test_cfg(&format!("{}/v1", chat.base));
+        cfg.web_search = false;
+        cache_declared_vision(&cfg.endpoint, &[ModelInfo { id: "test".into(), vision: Some(true), aliases: vec![] }]);
+        let (events, data) = run_in_unique_dir_ocr(cfg, &chat, None, "¿Qué es esto?", Some(String::new()));
+        assert_eq!(events, vec!["vision_off_no_text:test:Some(true)"], "{events:?}");
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn vision_off_no_text_checked_no_keeps_no_model_no_text() {
+        // Comprobado que no ve: el motivo es el modelo, no el interruptor.
+        let chat = fake_server(vec![]);
+        let mut cfg = test_cfg(&format!("{}/v1", chat.base));
+        cfg.web_search = false;
+        cfg.vision_checked.insert(format!("{}|test", cfg.endpoint), false);
+        let (events, data) = run_in_unique_dir_ocr(cfg, &chat, None, "¿Qué es esto?", Some(String::new()));
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert!(events[0].starts_with("error:«test» no admite imágenes"), "{events:?}");
+        assert!(!events.iter().any(|e| e.starts_with("vision_off_")), "{events:?}");
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn vision_off_with_text_announces_once_and_sends_text_only() {
+        let chat = fake_server(vec![(200, sse(vec![content_delta("hola")]))]);
+        let mut cfg = test_cfg(&format!("{}/v1", chat.base));
+        cfg.web_search = false;
+        cfg.vision_checked.insert(format!("{}|test", cfg.endpoint), true);
+        let (events, data) = run_in_unique_dir_ocr(cfg, &chat, None, "¿Qué es esto?", Some("captura".into()));
+        assert_eq!(
+            events.iter().filter(|e| *e == "vision_off_with_text:test:Some(true)").count(),
+            1,
+            "{events:?}"
+        );
+        assert!(events.iter().any(|e| e == "status:Pensando (solo texto: el envío de la imagen está desactivado)…"), "{events:?}");
+        assert!(events.iter().any(|e| e == "done"), "{events:?}");
+        let reqs = chat.requests.lock().unwrap().clone();
+        assert_eq!(reqs.len(), 1, "{reqs:?}");
+        assert!(!reqs[0].contains("image_url"), "{}", reqs[0]);
+        assert!(reqs[0].contains("captura"), "{}", reqs[0]);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn vision_off_with_text_unknown_does_not_claim_the_model_sees() {
+        let chat = fake_server(vec![(200, sse(vec![content_delta("hola")]))]);
+        let mut cfg = test_cfg(&format!("{}/v1", chat.base));
+        cfg.web_search = false;
+        let (events, data) = run_in_unique_dir_ocr(cfg, &chat, None, "¿Qué es esto?", Some("captura".into()));
+        assert_eq!(
+            events.iter().filter(|e| *e == "vision_off_with_text:test:None").count(),
+            1,
+            "{events:?}"
+        );
+        assert!(events.iter().any(|e| e == "done"), "{events:?}");
+        assert!(!chat.requests.lock().unwrap()[0].contains("image_url"));
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn enable_vision_conserves_the_other_fields() {
+        let _guards = answer_guard();
+        let data = unique_data_dir();
+        std::env::set_var("LOCALCOMPANION_DATA", &data);
+        std::fs::write(
+            data.join("config.json"),
+            json!({
+                "endpoint": "http://127.0.0.1:9931/v1", "model": "m", "use_vision": false,
+                "hotkey": "Alt+F2", "system_prompt": "Prompt distinto.",
+                "vision_checked": { "http://127.0.0.1:9931/v1|m": true },
+            })
+            .to_string(),
+        )
+        .unwrap();
+        enable_vision().unwrap();
+        let reloaded = Config::load();
+        assert!(reloaded.use_vision);
+        assert_eq!(reloaded.endpoint, "http://127.0.0.1:9931/v1");
+        assert_eq!(reloaded.model, "m");
+        assert_eq!(reloaded.hotkey, "Alt+F2");
+        assert_eq!(reloaded.system_prompt, "Prompt distinto.");
+        assert_eq!(reloaded.vision_checked.get("http://127.0.0.1:9931/v1|m"), Some(&true));
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn retry_after_enabling_vision_sends_the_image() {
+        let chat = fake_server(vec![(200, sse(vec![content_delta("hola")]))]);
+        let mut cfg = test_cfg(&format!("{}/v1", chat.base));
+        cfg.web_search = false;
+        cfg.vision_checked.insert(format!("{}|test", cfg.endpoint), true);
+        let (events, data) = run_in_unique_dir_ocr_prepped(
+            cfg.clone(),
+            &chat,
+            None,
+            "¿Qué es esto?",
+            Some(String::new()),
+            |_dir| {
+                // La configuración en disco, igual que la de memoria
+                // salvo el interruptor apagado.
+                let mut disk = cfg.clone();
+                disk.use_vision = false;
+                disk.save().unwrap();
+            },
+        );
+        assert_eq!(events, vec!["vision_off_no_text:test:Some(true)"], "{events:?}");
+        assert!(chat.requests.lock().unwrap().is_empty());
+        // El botón del chat: activar y repetir la misma pregunta.
+        let _guards = answer_guard();
+        enable_vision().unwrap();
+        let mut reloaded = Config::load();
+        assert!(reloaded.use_vision);
+        assert_eq!(reloaded.hotkey, "Ctrl+Shift+Space");
+        reloaded.web_search = false;
+        let events2 = run_in_dir_ocr(reloaded, &chat, None, "¿Qué es esto?", &data, Some(String::new()));
+        assert!(events2.iter().any(|e| e == "done"), "{events2:?}");
+        let reqs = chat.requests.lock().unwrap().clone();
+        assert_eq!(reqs.len(), 1, "{reqs:?}");
+        assert!(reqs[0].contains("image_url"), "{}", reqs[0]);
+        let _ = std::fs::remove_dir_all(&data);
     }
 
     #[test]

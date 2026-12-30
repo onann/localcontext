@@ -36,6 +36,9 @@ pub enum VisionState {
     /// Declarado solo texto sin comprobar: la primera captura lo
     /// comprobará, así que no se afirma que no vea imágenes.
     DeclaredTextOnly,
+    /// Envío de la imagen desactivado en Ajustes: manda el interruptor
+    /// por encima de lo comprobado o declarado.
+    Off,
 }
 
 impl VisionState {
@@ -43,6 +46,9 @@ impl VisionState {
     /// de lo declarado por el servidor (caché de `llm` o de Ajustes).
     /// Sin red: solo `config.json` y las cachés ya guardadas en memoria.
     pub fn from_config(cfg: &Config) -> Self {
+        if !cfg.use_vision {
+            return Self::Off;
+        }
         let key = format!("{}|{}", cfg.endpoint.trim(), cfg.model.trim());
         if let Some(checked) = cfg.vision_checked.get(&key) {
             return if *checked { Self::Yes } else { Self::No };
@@ -64,6 +70,7 @@ impl VisionState {
             Self::Yes => crate::i18n::t_current(crate::i18n::Key::VisionWith),
             Self::No => crate::i18n::t_current(crate::i18n::Key::VisionWithout),
             Self::Unknown | Self::DeclaredTextOnly => crate::i18n::t_current(crate::i18n::Key::VisionUnconfirmed),
+            Self::Off => crate::i18n::t_current(crate::i18n::Key::VisionOffMenu),
         }
     }
 
@@ -72,7 +79,7 @@ impl VisionState {
         match self {
             Self::Yes => theme::SUCCESS,
             Self::No => theme::WARN,
-            Self::Unknown | Self::DeclaredTextOnly => theme::MUTED,
+            Self::Unknown | Self::DeclaredTextOnly | Self::Off => theme::MUTED,
         }
     }
 }
@@ -737,11 +744,19 @@ mod tests {
         assert_eq!(VisionState::No.label(), "Sin visión · OCR");
         assert_eq!(VisionState::Unknown.label(), "Visión sin confirmar");
         assert_eq!(VisionState::DeclaredTextOnly.label(), "Visión sin confirmar");
+        assert_eq!(VisionState::Off.label(), "Envío de imagen desactivado");
         // Verde = sí, ámbar = no, gris = sin confirmar.
         assert_eq!(VisionState::Yes.color(), theme::SUCCESS);
         assert_eq!(VisionState::No.color(), theme::WARN);
         assert_eq!(VisionState::Unknown.color(), theme::MUTED);
         assert_eq!(VisionState::DeclaredTextOnly.color(), theme::MUTED);
+        assert_eq!(VisionState::Off.color(), theme::MUTED);
+        // Envío desactivado: Off por encima de lo comprobado.
+        let mut cfg = Config { use_vision: false, endpoint: "http://127.0.0.1:9931/v1".into(), model: "m".into(), ..Default::default() };
+        cfg.vision_checked.insert("http://127.0.0.1:9931/v1|m".into(), true);
+        assert_eq!(VisionState::from_config(&cfg), VisionState::Off);
+        cfg.use_vision = true;
+        assert_eq!(VisionState::from_config(&cfg), VisionState::Yes);
     }
 
     #[test]

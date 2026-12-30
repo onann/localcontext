@@ -39,6 +39,7 @@ const ID_NEW: usize = 11;
 const ID_INPUT: usize = 12;
 const ID_SEL: usize = 13;
 const ID_TRANSLATE: usize = 14;
+const ID_ENABLE_VISION: usize = 23;
 const ID_SAVE: usize = 20;
 const ID_SAVE_AS: usize = 21;
 const ID_COPY_CAPTURE: usize = 22;
@@ -52,6 +53,13 @@ const TIMER_FLUSH: usize = 1;
 const TIMER_HIDE: usize = 2;
 const TIMER_TRIM: usize = 3;
 const TIMER_STATUS: usize = 4;
+
+/// Pregunta que se repite, con la imagen, al pulsar «Activar y reintentar».
+#[derive(Clone)]
+struct VisionOffRetry {
+    text: String,
+    auto: bool,
+}
 
 struct Chat {
     hwnd: HWND,
@@ -82,6 +90,9 @@ struct Chat {
     /// Botón flotante junto a la selección, oculto salvo con selección.
     sel_btn: HWND,
     translate_btn: HWND,
+    /// «Activar y reintentar»: ocupa la misma fila que «Traducir»
+    /// cuando no hay texto legible y el envío de la imagen está off.
+    enable_btn: HWND,
     save_btn: HWND,
     save_as_btn: HWND,
     copy_btn: HWND,
@@ -93,6 +104,11 @@ struct Chat {
     translate_used: bool,
     /// Texto OCR de la captura, para decidir el botón al abrir o al terminar.
     translate_text: String,
+    enable_visible: bool,
+    /// Pregunta pendiente de reintentar con la imagen al activar el envío.
+    pending_vision_off: Option<VisionOffRetry>,
+    /// Sugerencia con texto legible, para añadirla al terminar el turno.
+    pending_vision_off_suggestion: Option<(String, Option<bool>)>,
     sel_range: CHARRANGE,
     sel_text: String,
 }
@@ -332,6 +348,9 @@ fn open(owner: HWND, conv: Conversation, shot: Arc<Shot>, near: Option<RECT>) {
         c.translate_visible = false;
         c.translate_used = false;
         c.translate_text.clear();
+        c.enable_visible = false;
+        c.pending_vision_off = None;
+        c.pending_vision_off_suggestion = None;
         (c.hwnd, c.view, c.input)
     }) else {
         return;
@@ -421,6 +440,7 @@ fn create(owner: HWND, conv: &Conversation) -> Option<()> {
         let save_w = crate::util::wide(crate::i18n::t_current(crate::i18n::Key::Save));
         let save_as_w = crate::util::wide(crate::i18n::t_current(crate::i18n::Key::SaveAs));
         let copy_w = crate::util::wide(crate::i18n::t_current(crate::i18n::Key::Copy));
+        let enable_w = crate::util::wide(crate::i18n::t_current(crate::i18n::Key::EnableAndRetry));
         let send_b = child(w!("BUTTON"), PCWSTR(send_w.as_ptr()), WS_TABSTOP.0 | BS_OWNERDRAW as u32, ID_SEND).ok()?;
         let again = child(w!("BUTTON"), PCWSTR(again_w.as_ptr()), WS_TABSTOP.0 | BS_OWNERDRAW as u32, ID_NEW).ok()?;
         let translate_btn = CreateWindowExW(
@@ -432,6 +452,10 @@ fn create(owner: HWND, conv: &Conversation) -> Option<()> {
         let sel_btn = CreateWindowExW(
             WINDOW_EX_STYLE(0), w!("BUTTON"), PCWSTR(sel_w.as_ptr()),
             WINDOW_STYLE(WS_CHILD.0 | BS_OWNERDRAW as u32), 0, 0, 10, 10, hwnd, HMENU(ID_SEL as *mut _), instance(), None,
+        ).ok()?;
+        let enable_btn = CreateWindowExW(
+            WINDOW_EX_STYLE(0), w!("BUTTON"), PCWSTR(enable_w.as_ptr()),
+            WINDOW_STYLE(WS_CHILD.0 | BS_OWNERDRAW as u32), 0, 0, 10, 10, hwnd, HMENU(ID_ENABLE_VISION as *mut _), instance(), None,
         ).ok()?;
         let save_btn = child(w!("BUTTON"), PCWSTR(save_w.as_ptr()), WS_TABSTOP.0 | BS_OWNERDRAW as u32, ID_SAVE).ok()?;
         let save_as_btn = child(w!("BUTTON"), PCWSTR(save_as_w.as_ptr()), WS_TABSTOP.0 | BS_OWNERDRAW as u32, ID_SAVE_AS).ok()?;
@@ -446,9 +470,10 @@ fn create(owner: HWND, conv: &Conversation) -> Option<()> {
         send(view, EM_SETEVENTMASK, 0, (ENM_LINK | ENM_SELCHANGE | ENM_SCROLL) as isize);
 
         CHAT.set(Some(Chat {
-            hwnd, owner, view, input, send: send_b, again, sel_btn, translate_btn,
+            hwnd, owner, view, input, send: send_b, again, sel_btn, translate_btn, enable_btn,
             save_btn, save_as_btn, copy_btn, dialog_open: false,
             translate_visible: false, translate_used: false, translate_text: String::new(),
+            enable_visible: false, pending_vision_off: None, pending_vision_off_suggestion: None,
             font: HFONT::default(), small: HFONT::default(),
             conv: conv.clone(), shot: None, thumb: None, status: String::new(),
             gen: next_gen(), cancel: None, partial: String::new(), pending_sources: Vec::new(), pending_direct: false, start: 0, dirty: false,
@@ -601,21 +626,23 @@ fn drawn_thumb_rect(area: RECT, w: i32, h: i32) -> RECT {
 }
 
 fn layout() {
-    let Some((hwnd, kids, visible)) = with(|c| {
+    let Some((hwnd, kids, visible, enable_visible)) = with(|c| {
         (
             c.hwnd,
-            [c.view, c.input, c.send, c.again, c.translate_btn, c.save_btn, c.save_as_btn, c.copy_btn],
+            [c.view, c.input, c.send, c.again, c.translate_btn, c.save_btn, c.save_as_btn, c.copy_btn, c.enable_btn],
             c.translate_visible,
+            c.enable_visible,
         )
     }) else { return };
     let a = areas(hwnd);
-    for (h, r) in kids.into_iter().zip([a.view, a.input, a.send, a.again, a.translate, a.save, a.save_as, a.copy]) {
+    for (h, r) in kids.into_iter().zip([a.view, a.input, a.send, a.again, a.translate, a.save, a.save_as, a.copy, a.translate]) {
         unsafe {
             let _ = SetWindowPos(h, None, r.left, r.top, (r.right - r.left).max(1), (r.bottom - r.top).max(1), SWP_NOZORDER | SWP_NOACTIVATE);
         }
     }
     unsafe {
         let _ = ShowWindow(kids[4], if visible { SW_SHOWNORMAL } else { SW_HIDE });
+        let _ = ShowWindow(kids[8], if enable_visible { SW_SHOWNORMAL } else { SW_HIDE });
     }
     hide_selection_button();
 }
@@ -730,6 +757,28 @@ fn hide_translate_button() {
     }
 }
 
+fn hide_enable_vision_button() {
+    with(|c| c.enable_visible = false);
+    if let Some(h) = with(|c| c.enable_btn) {
+        unsafe {
+            let _ = ShowWindow(h, SW_HIDE);
+        }
+    }
+}
+
+fn show_enable_vision_button() {
+    with(|c| c.enable_visible = true);
+    layout();
+}
+
+fn vision_off_suggestion_text(model: &str, sees: Option<bool>) -> String {
+    if sees == Some(true) {
+        crate::i18n::t_current(crate::i18n::Key::VisionOffSuggestion).replace("{}", model)
+    } else {
+        crate::i18n::t_current(crate::i18n::Key::VisionOffSuggestionUnknown).into()
+    }
+}
+
 // ---------- Conversación ----------
 
 fn ask(text: String, auto: bool) {
@@ -743,6 +792,11 @@ fn ask_mode(text: String, auto: bool, forced: Option<crate::harness::Mode>) {
     let mode = forced.unwrap_or_else(|| crate::harness::classify(&text, auto));
     // Mientras se responde no se ofrece «Traducir»: `finish` lo reevalúa.
     hide_translate_button();
+    hide_enable_vision_button();
+    with(|c| {
+        c.pending_vision_off = None;
+        c.pending_vision_off_suggestion = None;
+    });
     let Some((hwnd, view, template)) = with(|c| (c.hwnd, c.view, c.search_template.clone())) else { return };
     let msg = Message { role: "user".into(), text, auto, ..Default::default() };
     if !auto {
@@ -806,8 +860,35 @@ fn on_event(gen: usize, e: Event) {
                 }
             }
         }
+        Event::VisionOffNoText { model, sees } => {
+            // Antes de `finish`: si no hay respuesta, este mensaje se
+            // saca del historial y el botón lo vuelve a lanzar con la
+            // misma captura. Con la captura ya no disponible no se
+            // ofrece nada.
+            let retry = with(|c| c.shot.is_some()).filter(|s| *s).and_then(|_| {
+                with(|c| c.conv.messages.last().filter(|m| m.role == "user").map(|m| VisionOffRetry { text: m.text.clone(), auto: m.auto }))
+            }).flatten();
+            with(|c| c.pending_vision_off_suggestion = None);
+            finish();
+            let text = if sees == Some(true) {
+                crate::i18n::t_current(crate::i18n::Key::VisionOffCanSee).replace("{}", &model)
+            } else {
+                crate::i18n::t_current(crate::i18n::Key::VisionOffUnknownNoText).into()
+            };
+            append(view, &md::plain(&text, md::MUTED), true);
+            if let Some(retry) = retry {
+                with(|c| c.pending_vision_off = Some(retry));
+                show_enable_vision_button();
+            }
+        }
+        Event::VisionOffWithText { model, sees } => {
+            // No bloquea: la respuesta con el texto sigue su curso y
+            // `finish` añade la sugerencia al terminar.
+            with(|c| c.pending_vision_off_suggestion = Some((model, sees)));
+        }
         Event::Done => finish(),
         Event::Error(err) => {
+            with(|c| c.pending_vision_off_suggestion = None);
             let partial = with(|c| !c.partial.trim().is_empty()) == Some(true);
             let retry = if partial { None } else { with(|c| c.conv.messages.last().map(|m| m.text.clone())).flatten() };
             finish();
@@ -841,20 +922,31 @@ fn flush(final_text: bool) {
 /// Cierra la respuesta en curso guardando lo recibido.
 fn finish() {
     flush(true);
-    with(|c| {
+    let had_text = with(|c| {
         c.cancel = None;
         let text = std::mem::take(&mut c.partial);
         let sources = std::mem::take(&mut c.pending_sources);
         let direct = std::mem::take(&mut c.pending_direct);
         if text.trim().is_empty() {
             c.conv.messages.pop();
+            false
         } else {
             c.conv.messages.push(Message { role: "assistant".into(), text, auto: false, sources, direct });
             if let Err(e) = c.conv.save() {
                 eprintln!("No se pudo guardar el historial: {e}");
             }
+            true
         }
-    });
+    }) == Some(true);
+    if had_text {
+        // Tras el `flush` (que reescribe desde `start`): la sugerencia
+        // se añade aquí, no se borra.
+        if let Some((view, suggestion)) = with(|c| c.view).zip(with(|c| c.pending_vision_off_suggestion.take()).flatten()) {
+            append(view, &md::plain(&vision_off_suggestion_text(&suggestion.0, suggestion.1), md::MUTED), true);
+        }
+    } else {
+        with(|c| c.pending_vision_off_suggestion = None);
+    }
     // La petición terminó: si «Traducir» no se usó y ya se conoce el
     // texto de la captura, se vuelve a evaluar (por si llegó con otra
     // respuesta en curso y `refresh_translate_button` no lo mostró).
@@ -899,12 +991,13 @@ fn set_status(s: &str) {
 /// Reescribe los textos de los botones con el idioma actual (al
 /// abrir y al cambiar el idioma en Ajustes, vía `config_changed`).
 fn retext_buttons() {
-    if let Some((hwnd, send, again, translate, sel, save, save_as, copy, busy)) = with(|c| (
-        c.hwnd, c.send, c.again, c.translate_btn, c.sel_btn, c.save_btn, c.save_as_btn, c.copy_btn, c.cancel.is_some(),
+    if let Some((hwnd, send, again, translate, enable, sel, save, save_as, copy, busy)) = with(|c| (
+        c.hwnd, c.send, c.again, c.translate_btn, c.enable_btn, c.sel_btn, c.save_btn, c.save_as_btn, c.copy_btn, c.cancel.is_some(),
     )) {
         set_text(send, if busy { crate::i18n::t_current(crate::i18n::Key::Stop) } else { crate::i18n::t_current(crate::i18n::Key::Send) });
         set_text(again, crate::i18n::t_current(crate::i18n::Key::NewCapture));
         set_text(translate, crate::i18n::t_current(crate::i18n::Key::Translate));
+        set_text(enable, crate::i18n::t_current(crate::i18n::Key::EnableAndRetry));
         set_text(sel, crate::i18n::t_current(crate::i18n::Key::SearchInBrowser));
         set_text(save, crate::i18n::t_current(crate::i18n::Key::Save));
         set_text(save_as, crate::i18n::t_current(crate::i18n::Key::SaveAs));
@@ -914,10 +1007,33 @@ fn retext_buttons() {
         // deja los botones con el ancho del idioma anterior y cortan.
         layout();
         unsafe {
-            for h in [send, again, translate, sel, save, save_as, copy] {
+            for h in [send, again, translate, enable, sel, save, save_as, copy] {
                 let _ = InvalidateRect(h, None, true);
             }
             let _ = InvalidateRect(hwnd, None, true);
+        }
+    }
+}
+
+fn on_enable_vision_click() {
+    if with(|c| c.cancel.is_some()) == Some(true) {
+        return;
+    }
+    let Some(retry) = with(|c| c.pending_vision_off.take()).flatten() else { return };
+    hide_enable_vision_button();
+    match crate::llm::enable_vision() {
+        Ok(()) => {
+            crate::settings::vision_enabled_from_chat();
+            ask_mode(retry.text, retry.auto, None);
+        }
+        Err(e) => {
+            // Sin fingir que se activó: el botón vuelve para reintentar
+            // y el error se muestra en la conversación.
+            with(|c| c.pending_vision_off = Some(retry));
+            show_enable_vision_button();
+            if let Some(view) = with(|c| c.view) {
+                append(view, &md::plain(&e, md::ERROR), true);
+            }
         }
     }
 }
@@ -1755,6 +1871,9 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     ID_SAVE if code == BN_CLICKED => on_save_click(),
                     ID_SAVE_AS if code == BN_CLICKED => on_save_as_click(),
                     ID_COPY_CAPTURE if code == BN_CLICKED => on_copy_click(),
+                    ID_ENABLE_VISION if code == BN_CLICKED => {
+                        on_enable_vision_click();
+                    }
                     ID_TRANSLATE if code == BN_CLICKED => {
                         // Solo si no hay respuesta en curso: un clic lanza
                         // la acción directa y el botón no vuelve en esta captura.

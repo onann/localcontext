@@ -406,13 +406,21 @@ fn handle(h: *mut c_void) -> Result<Handle, String> {
 pub struct Stop {
     requested: AtomicBool,
     event: Mutex<Option<HANDLE>>,
+    /// Evento manual de cancelación, señalado al pedir la parada: quien
+    /// espera (p. ej. la cola de OCR) despierta sin sondear la bandera.
+    cancel: HANDLE,
 }
 impl Stop {
     pub fn new() -> Self {
         // Sin evento inicial: el de la petición lo registra `set_event`
         // y lo desregistra/cierra el guard al terminar. Crear uno aquí
         // lo perdería `set_event` al sobrescribirlo sin cerrarlo.
-        Self { requested: AtomicBool::new(false), event: Mutex::new(None) }
+        let cancel = unsafe { CreateEventW(None, true, false, None) }.unwrap_or_default();
+        Self { requested: AtomicBool::new(false), event: Mutex::new(None), cancel }
+    }
+    /// Evento manual de cancelación (puede ser nulo si su creación falló).
+    pub fn cancel_handle(&self) -> HANDLE {
+        self.cancel
     }
     pub fn requested(&self) -> bool {
         self.requested.load(Ordering::Relaxed)
@@ -421,6 +429,11 @@ impl Stop {
     /// No espera a que la petición termine ni cierra ningún handle.
     pub fn request(&self) {
         self.requested.store(true, Ordering::Relaxed);
+        if !self.cancel.0.is_null() {
+            unsafe {
+                let _ = SetEvent(self.cancel);
+            }
+        }
         let guard = self.event.lock().unwrap();
         if let Some(e) = *guard {
             unsafe {
@@ -443,6 +456,11 @@ impl Stop {
 }
 impl Drop for Stop {
     fn drop(&mut self) {
+        if !self.cancel.0.is_null() {
+            unsafe {
+                let _ = CloseHandle(self.cancel);
+            }
+        }
         if let Some(e) = self.event.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
             unsafe {
                 let _ = CloseHandle(e);
@@ -1446,7 +1464,7 @@ pub(crate) fn answer_mode_search<'a>(
             emit(Event::Status(crate::i18n::t_current(crate::i18n::Key::ReadingCaptureText).into()));
             // Por la cola única: este hilo de respuesta espera su turno
             // en vez de abrir un segundo motor de OCR a la vez.
-            match ocr::recognize_shot_sync(std::sync::Arc::clone(shot)) {
+            match ocr::recognize_shot_sync(std::sync::Arc::clone(shot), stop) {
                 Ok(t) => {
                     if cfg.diagnostics_log {
                         diag_ocr_chars = Some(t.chars().count());

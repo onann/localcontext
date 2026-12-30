@@ -138,6 +138,9 @@ struct Chat {
     text_gen: usize,
     text_cancel: Option<Arc<llm::Stop>>,
     text_active: bool,
+    /// Cancelación del OCR de la ventana (`open`) y del de la vista de texto.
+    ocr_cancel: Option<crate::ocr::Cancel>,
+    text_ocr_cancel: Option<crate::ocr::Cancel>,
     /// OCR e IA terminados de esta captura y modelo, para no repetirlos
     /// al volver a abrir la vista. Se borra al cambiar de captura.
     text_cache: Option<TextCache>,
@@ -594,6 +597,27 @@ fn show_chat(hwnd: HWND) {
     // la próxima captura o historial abrirá una nueva con `open`.
 }
 
+/// Cancela el OCR en espera de la ventana (si lo hay) sin tocar el
+/// estado de la vista de texto.
+fn cancel_ocr(hwnd: HWND) {
+    with(hwnd, |c| {
+        if let Some(f) = &c.ocr_cancel {
+            f.request();
+        }
+        c.ocr_cancel = None;
+    });
+}
+
+/// Cancela el OCR en espera de la vista de texto (si lo hay).
+fn cancel_text_ocr(hwnd: HWND) {
+    with(hwnd, |c| {
+        if let Some(f) = &c.text_ocr_cancel {
+            f.request();
+        }
+        c.text_ocr_cancel = None;
+    });
+}
+
 /// Cierra una ventana: para respuesta y lectura de texto, re-lee el
 /// borrador tras parar y lo guarda en memoria por conversación si
 /// queda texto; con borrador se destruye al momento (y antes la
@@ -601,6 +625,7 @@ fn show_chat(hwnd: HWND) {
 /// única cerrada reutilizable. X, Alt+F4, Esc y «Cerrar todas»
 /// pasan por aquí.
 fn close_window(hwnd: HWND) {
+    cancel_ocr(hwnd);
     if with(hwnd, |c| c.text_active).unwrap_or(false) {
         close_text_view(hwnd);
     }
@@ -666,6 +691,12 @@ fn hide_still_idle(hwnd: HWND) -> bool {
 fn destroy_chat(hwnd: HWND) {
     let Some((_id, chat)) = CHATS.with(|c| c.borrow_mut().remove(hwnd)) else { return };
     if let Some(f) = &chat.text_cancel {
+        f.request();
+    }
+    if let Some(f) = &chat.ocr_cancel {
+        f.request();
+    }
+    if let Some(f) = &chat.text_ocr_cancel {
         f.request();
     }
     let font_dpi = chat.font_dpi;
@@ -749,6 +780,7 @@ fn open(owner: HWND, conv: Conversation, shot: Arc<Shot>, near: Option<RECT>) ->
         None => create(owner, &conv)?,
     };
     if reused.is_some() {
+        cancel_ocr(hwnd);
         cancel_text_reading(hwnd);
         stop(hwnd);
     }
@@ -781,6 +813,8 @@ fn open(owner: HWND, conv: Conversation, shot: Arc<Shot>, near: Option<RECT>) ->
         c.text_active = false;
         c.text_state = None;
         c.text_cancel = None;
+        c.ocr_cancel = None;
+        c.text_ocr_cancel = None;
         c.text_gen += 1;
         c.text_cache = None;
         c.text_copied = false;
@@ -813,7 +847,7 @@ fn open(owner: HWND, conv: Conversation, shot: Arc<Shot>, near: Option<RECT>) ->
         // `conv_id` siga siendo el actual, así que el retraso en cola
         // no contamina otra captura.
         let conv_id_ocr = conv_id.clone();
-        crate::ocr::submit(shot, Box::new(move |result| {
+        let ocr_cancel = crate::ocr::submit(shot, Box::new(move |result| {
             if let Ok(t) = result {
                 if !t.trim().is_empty() {
                     let p = Box::into_raw(Box::new((window_id, conv_id_ocr, t)));
@@ -825,6 +859,7 @@ fn open(owner: HWND, conv: Conversation, shot: Arc<Shot>, near: Option<RECT>) ->
                 }
             }
         }));
+        with(hwnd, |c| c.ocr_cancel = Some(ocr_cancel));
     }
     refresh_capture_buttons(hwnd);
     make_thumb(hwnd);
@@ -982,7 +1017,7 @@ fn create(owner: HWND, conv: &Conversation) -> Option<HWND> {
                 Chat {
                     hwnd, owner, view, input, send: send_b, again, sel_btn, translate_btn, enable_btn,
                     save_btn, save_as_btn, copy_btn, select_text_btn, text_view, text_back_btn, text_copy_btn, text_activate_btn, text_stop_btn,
-                    text_state: None, text_gen: 0, text_cancel: None, text_active: false,
+                    text_state: None, text_gen: 0, text_cancel: None, text_active: false, ocr_cancel: None, text_ocr_cancel: None,
                     text_cache: None, text_copied: false, text_error: None, dialog_open: false,
                     translate_visible: false, translate_used: false, translate_text: String::new(),
                     enable_visible: false, pending_vision_off: None, pending_vision_off_suggestion: None,
@@ -1691,12 +1726,18 @@ fn finish(hwnd: HWND, stopped: bool) {
 }
 
 fn stop(hwnd: HWND) {
-    let running = with(hwnd, |c| match &c.cancel {
-        Some(f) => {
+    let running = with(hwnd, |c| {
+        if let Some(f) = &c.ocr_cancel {
             f.request();
-            true
         }
-        None => false,
+        c.ocr_cancel = None;
+        match &c.cancel {
+            Some(f) => {
+                f.request();
+                true
+            }
+            None => false,
+        }
     });
     if running == Some(true) {
         finish(hwnd, true);
@@ -1794,6 +1835,7 @@ fn refresh_capture_buttons(hwnd: HWND) {
 /// Cancela la lectura en curso (si la hay) y descarta su estado: los
 /// resultados con la generación anterior no se aplican.
 fn cancel_text_reading(hwnd: HWND) {
+    cancel_text_ocr(hwnd);
     with(hwnd, |c| {
         if let Some(f) = &c.text_cancel {
             f.request();
@@ -1808,6 +1850,7 @@ fn cancel_text_reading(hwnd: HWND) {
 /// el OCR y lo ya escrito, marcándolo como detenido. Los eventos de
 /// la generación anterior se descartan al subir `text_gen`.
 fn stop_text_reading(hwnd: HWND) {
+    cancel_text_ocr(hwnd);
     with(hwnd, |c| {
         if let Some(f) = &c.text_cancel {
             f.request();
@@ -1957,7 +2000,7 @@ fn open_text_view(hwnd: HWND) {
         let target = hwnd.0 as isize;
         // Por la cola única de OCR: el resultado se aplica solo si la
         // generación sigue vigente, así que esperar en cola es seguro.
-        crate::ocr::submit(shot.clone(), Box::new(move |result| {
+        let text_ocr_cancel = crate::ocr::submit(shot.clone(), Box::new(move |result| {
             let result = result.map_err(|e| e.message().to_string());
             let p = Box::into_raw(Box::new((window_id, gen, result)));
             unsafe {
@@ -1966,6 +2009,7 @@ fn open_text_view(hwnd: HWND) {
                 }
             }
         }));
+        with(hwnd, |c| c.text_ocr_cancel = Some(text_ocr_cancel));
     }
     if checking {
         let cfg = cfg.clone();

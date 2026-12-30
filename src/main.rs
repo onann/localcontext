@@ -48,8 +48,6 @@ const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 
 thread_local! {
     static TASKBAR_CREATED: Cell<u32> = const { Cell::new(0) };
-    /// La conversación estaba a la vista al empezar a capturar: se restaura si se cancela.
-    static CHAT_WAS_VISIBLE: Cell<bool> = const { Cell::new(false) };
     /// Icono de la bandeja, cargado una sola vez y reutilizado en cada TaskbarCreated.
     static TRAY_ICON: Cell<HICON> = const { Cell::new(HICON(std::ptr::null_mut())) };
 }
@@ -178,17 +176,20 @@ unsafe fn register_hotkey(hwnd: HWND) {
 }
 
 unsafe fn capture(hwnd: HWND) {
+    // Menú abierto: se aplaza; el selector nunca debe abrirse encima
+    // del menú ni capturarlo.
+    if menu::is_open() {
+        return;
+    }
     // Límite antes de abrir el selector: no se pierde una captura
     // ocultando ventanas que luego no se podrán reabrir.
     if !chat::can_open_new() {
         notify(hwnd, crate::i18n::t_current(crate::i18n::Key::MaxWindows));
         return;
     }
-    // Si la conversación ya está oculta por una captura en curso, conserva lo anotado.
-    if chat::is_visible() {
-        CHAT_WAS_VISIBLE.set(true);
-        chat::show(false);
-    }
+    // Oculta chats y Ajustes con foto para restaurarlos siempre;
+    // si el selector ya está abierto, `hide_for_capture` no duplica.
+    chat::hide_for_capture();
     overlay::open(hwnd);
 }
 
@@ -282,22 +283,19 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 return LRESULT(0);
             }
             WM_APP_SHOT => {
-                let restore = CHAT_WAS_VISIBLE.replace(false);
                 if lp.0 != 0 {
                     let (img, rect, capture) = *Box::from_raw(lp.0 as *mut (image::Image, RECT, image::CaptureInfo));
                     if chat::start(hwnd, img, rect, capture) {
+                        // Correcta: vuelven detrás de la nueva, sin foco.
+                        chat::restore_after_capture(true);
                         return LRESULT(0);
                     }
-                    // No se abrió (límite): se restauran las ocultadas.
-                    if restore {
-                        chat::show(true);
-                    } else {
+                    // No se abrió (límite): se restauran con el foco previo.
+                    if !chat::restore_after_capture(false) {
                         trim_working_set();
                     }
-                } else if restore {
-                    chat::show(true);
-                } else {
-                    // Cancelada y sin chat que restaurar: aquí sí se
+                } else if !chat::restore_after_capture(false) {
+                    // Cancelada y sin ventana que restaurar: aquí sí se
                     // devuelve el working set, una sola vez.
                     trim_working_set();
                 }

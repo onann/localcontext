@@ -1,7 +1,7 @@
 //! Ventana de conversación.
 use crate::{
     capture_io,
-    chat_windows::{FontPair, SharedFonts, WindowId, WindowRegistry},
+    chat_windows::{FontPair, SharedFonts, WindowId, WindowRegistry, WindowState},
     config::Config,
     history::{image_path, Conversation, Message},
     image::{Image, Shot},
@@ -162,6 +162,31 @@ struct Chat {
     sel_text: String,
     /// Oculta y ojeable para reutilizarla al abrir (solo una a la vez).
     hidden_reusable: bool,
+    /// Estado explícito: abierta, oculta para capturar o cerrada en memoria.
+    window_state: WindowState,
+}
+
+/// Foto de una ventana oculta para capturar: `HWND` + id, posición y
+/// si estaba maximizada, para restaurarla sin tocar su contenido.
+#[derive(Clone, Copy)]
+struct ChatSnapshot {
+    hwnd: HWND,
+    id: WindowId,
+    rect: RECT,
+    maximized: bool,
+}
+
+#[derive(Clone, Copy)]
+struct SettingsSnapshot {
+    hwnd: HWND,
+    rect: RECT,
+    maximized: bool,
+}
+
+struct CaptureSnapshot {
+    chats: Vec<ChatSnapshot>,
+    settings: Option<SettingsSnapshot>,
+    foreground: HWND,
 }
 
 thread_local! {
@@ -177,8 +202,11 @@ thread_local! {
     static SHARED_FONTS: RefCell<SharedFonts> = RefCell::new(SharedFonts::new());
     /// Rectángulo de la ventana al destruirla, para reaplicarlo al crearla.
     static SAVED_RECT: RefCell<Option<RECT>> = const { RefCell::new(None) };
-    /// Ventanas ocultadas para capturar, a mostrar si se cancela.
-    static HIDDEN_FOR_CAPTURE: RefCell<Vec<HWND>> = const { RefCell::new(Vec::new()) };
+    /// Foto de las ventanas ocultadas para capturar (chats y Ajustes),
+    /// con el foco previo: se restaura siempre al terminar la captura.
+    static CAPTURE_SNAPSHOT: RefCell<Option<CaptureSnapshot>> = const { RefCell::new(None) };
+    /// Borradores sin enviar por conversación, al cerrar la ventana.
+    static DRAFTS: RefCell<Vec<(String, String)>> = const { RefCell::new(Vec::new()) };
 }
 
 #[cfg(test)]
@@ -267,36 +295,45 @@ fn touch(hwnd: HWND) {
     CHATS.with(|c| c.borrow_mut().touch(hwnd));
 }
 
-fn visible_count() -> usize {
-    all_hwnds().into_iter().filter(|h| unsafe { IsWindowVisible(*h).as_bool() }).count()
+/// Número de ventanas abiertas según el estado explícito (incluye las
+/// ocultas para capturar; excluye las cerradas en memoria).
+fn count_open() -> usize {
+    let states: Vec<WindowState> = all_hwnds()
+        .into_iter()
+        .filter_map(|h| with(h, |c| c.window_state))
+        .collect();
+    crate::chat_windows::count_open(&states)
 }
 
 fn find_by_conv(conv_id: &str) -> Option<HWND> {
-    all_hwnds().into_iter().find(|h| with(*h, |c| c.conv.id.as_str() == conv_id).unwrap_or(false))
+    all_hwnds().into_iter().find(|h| {
+        with(*h, |c| c.window_state != WindowState::Closed && c.conv.id.as_str() == conv_id).unwrap_or(false)
+    })
 }
 
 /// ids de las conversaciones abiertas, para no borrarlas por caducidad.
 pub fn open_conv_ids() -> std::collections::HashSet<String> {
     all_hwnds()
         .into_iter()
-        .filter_map(|h| with(h, |c| c.conv.id.clone()))
+        .filter_map(|h| with(h, |c| (c.window_state != WindowState::Closed).then(|| c.conv.id.clone())).flatten())
         .collect()
 }
 
 pub fn can_open_new() -> bool {
-    crate::chat_windows::can_open_new(visible_count())
+    crate::chat_windows::can_open_new(count_open())
 }
 
-/// Consultas visibles, de la más reciente a la menos reciente.
-/// La oculta reutilizable no aparece: no está visible.
+/// Consultas abiertas (no cerradas en memoria ni ocultas para
+/// capturar), de la más reciente a la menos reciente.
 pub fn open_consultations() -> Vec<Conversation> {
     mru_hwnds()
         .into_iter()
-        .filter(|h| unsafe { IsWindowVisible(*h).as_bool() })
-        .filter_map(|h| with(h, |c| c.conv.clone()))
+        .filter_map(|h| with(h, |c| (c.window_state == WindowState::Open).then(|| c.conv.clone())).flatten())
         .collect()
 }
 
+/// Trae al frente `hwnd`: minimizada se restaura con `SW_RESTORE`
+/// (conserva el maximizado) y con foco en su caja de texto.
 fn focus_window(hwnd: HWND) {
     show_chat(hwnd);
     unsafe {
@@ -307,9 +344,9 @@ fn focus_window(hwnd: HWND) {
     }
 }
 
-/// Trae al frente la ventana visible usada más recientemente.
+/// Trae al frente la ventana abierta usada más recientemente.
 pub fn focus_mru() -> bool {
-    if let Some(hwnd) = mru_hwnds().into_iter().find(|h| unsafe { IsWindowVisible(*h).as_bool() }) {
+    if let Some(hwnd) = mru_hwnds().into_iter().find(|h| with(*h, |c| c.window_state == WindowState::Open).unwrap_or(false)) {
         focus_window(hwnd);
         true
     } else {
@@ -331,8 +368,7 @@ pub fn focus_conv(conv_id: &str) -> bool {
 /// conservan en el historial; como mucho una queda oculta reutilizable.
 pub fn close_all() {
     for hwnd in all_hwnds() {
-        stop(hwnd);
-        hide_chat(hwnd);
+        close_window(hwnd);
     }
 }
 
@@ -353,7 +389,7 @@ fn update_window_title(hwnd: HWND) {
 
 fn is_reusable_hidden(hwnd: HWND) -> bool {
     !unsafe { IsWindowVisible(hwnd).as_bool() }
-        && with(hwnd, |c| c.hidden_reusable && c.cancel.is_none() && window_text(c.input).is_empty()).unwrap_or(false)
+        && with(hwnd, |c| c.window_state == WindowState::Closed && c.hidden_reusable && c.cancel.is_none() && window_text(c.input).is_empty()).unwrap_or(false)
 }
 
 fn reusable_hidden() -> Option<HWND> {
@@ -380,43 +416,116 @@ fn shared_pair(dpi: u32) -> FontPair {
     SHARED_FONTS.with(|f| f.borrow().pair(dpi)).unwrap_or_default()
 }
 
-pub fn is_visible() -> bool {
-    visible_count() > 0
-}
-
-/// Oculta todas las visibles (para capturar) o muestra las que se
-/// ocultaron para capturar. Sin ventana que restaurar, muestra la más
-/// reciente registrada.
-pub fn show(visible: bool) {
-    if visible {
-        let recorded = HIDDEN_FOR_CAPTURE.with(|h| std::mem::take(&mut *h.borrow_mut()));
-        if recorded.is_empty() {
-            if let Some(hwnd) = mru_hwnds().into_iter().next() {
-                show_chat(hwnd);
-            }
-        } else {
-            for h in recorded {
-                if with(h, |c| c.hwnd).is_some() {
-                    show_chat(h);
+/// Oculta chats y Ajustes para capturar, sin tocar su estado: sin
+/// temporizadores ni limpieza de respuestas, textos ni miniaturas.
+/// Guarda `HWND` + id, posición, si estaba maximizada y el foco previo.
+/// Minimizadas o ya ocultas no se tocan; si ya hay una foto, no se
+/// vuelve a ocultar (el selector ya está abierto).
+pub fn hide_for_capture() {
+    if CAPTURE_SNAPSHOT.with(|s| s.borrow().is_some()) {
+        return;
+    }
+    let mut chats: Vec<ChatSnapshot> = Vec::new();
+    unsafe {
+        for h in all_hwnds() {
+            let info = with(h, |c| {
+                (c.window_state == WindowState::Open && IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool())
+                    .then(|| (c.id, c.hwnd))
+            }).flatten();
+            if let Some((id, hwnd)) = info {
+                let mut rect = RECT::default();
+                if GetWindowRect(hwnd, &mut rect).is_ok() {
+                    chats.push(ChatSnapshot { hwnd, id, rect, maximized: IsZoomed(hwnd).as_bool() });
                 }
             }
         }
-    } else {
-        let visible: Vec<HWND> = all_hwnds().into_iter().filter(|h| unsafe { IsWindowVisible(*h).as_bool() }).collect();
-        HIDDEN_FOR_CAPTURE.with(|h| *h.borrow_mut() = visible.clone());
-        for h in visible {
-            hide_chat(h);
+        let settings = crate::settings::window();
+        let settings_snap = if !settings.0.is_null() && IsWindowVisible(settings).as_bool() && !IsIconic(settings).as_bool() {
+            let mut rect = RECT::default();
+            if GetWindowRect(settings, &mut rect).is_ok() {
+                Some(SettingsSnapshot { hwnd: settings, rect, maximized: IsZoomed(settings).as_bool() })
+            } else { None }
+        } else { None };
+        let foreground = GetForegroundWindow();
+        if chats.is_empty() && settings_snap.is_none() {
+            // Nada que ocultar: no se crea foto; el foco no se toca.
+            // (Si había una foto previa ya se habría salido arriba.)
+            return;
+        }
+        CAPTURE_SNAPSHOT.with(|s| {
+            *s.borrow_mut() = Some(CaptureSnapshot { chats: chats.clone(), settings: settings_snap, foreground });
+        });
+        for snap in &chats {
+            let _ = SetWindowDisplayAffinity(snap.hwnd, WDA_EXCLUDEFROMCAPTURE);
+            let _ = ShowWindow(snap.hwnd, SW_HIDE);
+            with(snap.hwnd, |c| {
+                if c.id == snap.id {
+                    c.window_state = WindowState::HiddenForCapture;
+                }
+            });
+        }
+        if let Some(s) = settings_snap {
+            let _ = SetWindowDisplayAffinity(s.hwnd, WDA_EXCLUDEFROMCAPTURE);
+            let _ = ShowWindow(s.hwnd, SW_HIDE);
         }
     }
 }
 
+/// Restaura lo ocultado por `hide_for_capture`, siempre: captura
+/// correcta, cancelación, fallo o límite. Con `success`, las ventanas
+/// vuelven detrás de la nueva sin activarse y sin tocar el foco; en
+/// cancelación/fallo el foco vuelve al previo. Devuelve si había foto.
+pub fn restore_after_capture(success: bool) -> bool {
+    let Some(snap) = CAPTURE_SNAPSHOT.with(|s| s.borrow_mut().take()) else {
+        return false;
+    };
+    unsafe {
+        // Primero Ajustes y luego chats, para que el orden Z relativo
+        // entre chats se mantenga: se restauran en orden de foto y,
+        // tras la nueva ventana, quedan detrás de ella.
+        if let Some(s) = snap.settings {
+            let _ = SetWindowDisplayAffinity(s.hwnd, WDA_NONE);
+            let _ = ShowWindow(s.hwnd, if success { SW_SHOWNOACTIVATE } else { SW_SHOW });
+            if !s.maximized {
+                let _ = SetWindowPos(s.hwnd, None, s.rect.left, s.rect.top, s.rect.right - s.rect.left, s.rect.bottom - s.rect.top, SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+        }
+        for snap in &snap.chats {
+            // Solo restaurar la ventana que se ocultó: descarta si el
+            // HWND se reutilizó o la conversación cambió de ventana.
+            let still = with(snap.hwnd, |c| (c.id == snap.id && c.window_state == WindowState::HiddenForCapture).then(|| c.hwnd));
+            if let Some(hwnd) = still.flatten() {
+                with(hwnd, |c| c.window_state = WindowState::Open);
+                let _ = SetWindowDisplayAffinity(hwnd, WDA_NONE);
+                if success {
+                    let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                } else {
+                    let _ = ShowWindow(hwnd, SW_SHOW);
+                }
+                if !snap.maximized {
+                    let _ = SetWindowPos(hwnd, None, snap.rect.left, snap.rect.top, snap.rect.right - snap.rect.left, snap.rect.bottom - snap.rect.top, SWP_NOZORDER | SWP_NOACTIVATE);
+                }
+                make_thumb(hwnd);
+            }
+        }
+        if !success && !snap.foreground.0.is_null() && IsWindow(snap.foreground).as_bool() {
+            let _ = SetForegroundWindow(snap.foreground);
+        }
+    }
+    true
+}
+
 fn show_chat(hwnd: HWND) {
-    if let Some(h) = with(hwnd, |c| { c.hidden_reusable = false; c.hwnd }) {
+    if let Some(h) = with(hwnd, |c| { c.hidden_reusable = false; c.window_state = WindowState::Open; c.hwnd }) {
         touch(hwnd);
         unsafe {
             let _ = KillTimer(h, TIMER_HIDE);
             let _ = KillTimer(h, TIMER_TRIM);
-            let _ = ShowWindow(h, SW_SHOW);
+            if IsIconic(h).as_bool() {
+                let _ = ShowWindow(h, SW_RESTORE);
+            } else {
+                let _ = ShowWindow(h, SW_SHOW);
+            }
         }
         make_thumb(hwnd);
     }
@@ -424,35 +533,46 @@ fn show_chat(hwnd: HWND) {
     // la próxima captura o historial abrirá una nueva con `open`.
 }
 
-fn hide_chat(hwnd: HWND) {
-    cancel_text_reading(hwnd);
-    with(hwnd, |c| c.text_active = false);
-    hide_selection_button(hwnd);
-    let Some((hwnd, input, shot, busy)) = with(hwnd, |c| (c.hwnd, c.input, c.shot.clone(), c.cancel.is_some())) else { return };
+/// Cierra una ventana: para respuesta y lectura de texto, re-lee el
+/// borrador tras parar y lo guarda en memoria por conversación si
+/// queda texto; con borrador se destruye al momento (y antes la
+/// cerrada reutilizable anterior), sin texto queda oculta como la
+/// única cerrada reutilizable. X, Alt+F4, Esc y «Cerrar todas»
+/// pasan por aquí.
+fn close_window(hwnd: HWND) {
+    if with(hwnd, |c| c.text_active).unwrap_or(false) {
+        close_text_view(hwnd);
+    }
+    stop_text_reading(hwnd);
+    stop(hwnd);
+    let Some((hwnd, conv_id, input)) = with(hwnd, |c| (c.hwnd, c.conv.id.clone(), c.input)) else { return };
     let draft = window_text(input);
+    let has_draft = !draft.is_empty();
+    if has_draft {
+        DRAFTS.with(|d| crate::chat_windows::drafts_insert(&mut *d.borrow_mut(), &conv_id, draft));
+    }
+    // Como mucho una cerrada en memoria: al cerrar otra, la anterior
+    // se destruye al momento, no a los 60 s.
+    for h in all_hwnds() {
+        if h != hwnd && with(h, |c| c.window_state == WindowState::Closed).unwrap_or(false) {
+            destroy_chat(h);
+        }
+    }
+    if has_draft {
+        destroy_chat(hwnd);
+        return;
+    }
+    for h in all_hwnds() {
+        if h != hwnd {
+            with(h, |c| c.hidden_reusable = false);
+        }
+    }
+    with(hwnd, |c| {
+        c.window_state = WindowState::Closed;
+        c.hidden_reusable = true;
+    });
     unsafe {
         let _ = ShowWindow(hwnd, SW_HIDE);
-        // El trim no va aquí: justo después suele abrirse el selector.
-        // Se programa una sola vez a ~2 s y solo actúa si el chat sigue
-        // oculto, sin respuesta en curso y sin selector abierto.
-        let _ = SetTimer(hwnd, TIMER_TRIM, 2000, None);
-    }
-    if busy {
-        return;
-    }
-    if let Some(s) = shot {
-        s.release_img();
-    }
-    with(hwnd, |c| c.thumb = None);
-    if !draft.is_empty() {
-        return;
-    }
-    // Como mucho una oculta reutilizable: esta, y se desmarca el resto.
-    for h in all_hwnds() {
-        with(h, |c| c.hidden_reusable = h == hwnd);
-    }
-    unsafe {
-        let _ = SetTimer(hwnd, TIMER_HIDE, 60_000, None);
     }
 }
 
@@ -547,16 +667,10 @@ fn open(owner: HWND, conv: Conversation, shot: Arc<Shot>, near: Option<RECT>) ->
     // Conversación ya abierta: traer su ventana al frente sin tocar su
     // estado. Dos ventanas nunca editan la misma conversación.
     if let Some(hwnd) = find_by_conv(&conv.id) {
-        show_chat(hwnd);
-        unsafe {
-            let _ = SetForegroundWindow(hwnd);
-            if let Some(input) = with(hwnd, |c| c.input) {
-                let _ = SetFocus(input);
-            }
-        }
+        focus_window(hwnd);
         return Some(hwnd);
     }
-    if !crate::chat_windows::can_open_new(visible_count()) {
+    if !crate::chat_windows::can_open_new(count_open()) {
         return None;
     }
     let reused = reusable_hidden();
@@ -606,6 +720,7 @@ fn open(owner: HWND, conv: Conversation, shot: Arc<Shot>, near: Option<RECT>) ->
         c.dirty = false;
         c.thumb = None;
         c.hidden_reusable = false;
+        c.window_state = WindowState::Open;
         c.pending_sources.clear();
         c.pending_direct = false;
         c.start = 0;
@@ -623,6 +738,7 @@ fn open(owner: HWND, conv: Conversation, shot: Arc<Shot>, near: Option<RECT>) ->
     } else if crate::llm::vision_initial(&cfg, false) {
         let window_id = with(hwnd, |c| c.id).unwrap_or(WindowId::UNASSIGNED);
         let target = hwnd.0 as isize;
+        let conv_id = conv_id.clone();
         std::thread::spawn(move || {
             if let Ok(t) = crate::ocr::recognize_shot(&shot) {
                 if !t.trim().is_empty() {
@@ -639,6 +755,11 @@ fn open(owner: HWND, conv: Conversation, shot: Arc<Shot>, near: Option<RECT>) ->
     refresh_capture_buttons(hwnd);
     make_thumb(hwnd);
     set_text(input, "");
+    if let Some(draft) = DRAFTS.with(|d| crate::chat_windows::drafts_take(&mut *d.borrow_mut(), &conv_id)) {
+        if !draft.is_empty() {
+            set_text(input, &draft);
+        }
+    }
     set_text(view, "");
     replace_from(hwnd, view, 0, &body, true);
     unsafe {
@@ -786,7 +907,7 @@ fn create(owner: HWND, conv: &Conversation) -> Option<HWND> {
                     gen: next_gen(), cancel: None, partial: String::new(), pending_sources: Vec::new(), pending_direct: false,
                     last_forced: None, stashed_prev: None, start: 0, dirty: false,
                     search_template: Config::load().browser_search_url,
-                    sel_range: CHARRANGE::default(), sel_text: String::new(), hidden_reusable: false,
+                    sel_range: CHARRANGE::default(), sel_text: String::new(), hidden_reusable: false, window_state: WindowState::Open,
                 },
             );
         });
@@ -860,10 +981,29 @@ fn place(hwnd: HWND, r: RECT) {
         let candidate = RECT { left: x, top: y, right: x + w, bottom: y + h };
         let mut existing = Vec::new();
         for h in all_hwnds() {
-            if h != hwnd {
-                let mut er = RECT::default();
-                if GetWindowRect(h, &mut er).is_ok() {
-                    existing.push(er);
+            if h == hwnd {
+                continue;
+            }
+            // Solo abiertas: las cerradas no cuentan; las ocultas para
+            // capturar cuentan con la posición guardada en la foto.
+            let chat_id = with(h, |c| c.id);
+            let saved = chat_id.and_then(|id| {
+                CAPTURE_SNAPSHOT.with(|s| {
+                    s.borrow().as_ref().and_then(|snap| {
+                        snap.chats.iter().find(|c| c.hwnd == h && c.id == id).map(|c| c.rect)
+                    })
+                })
+            });
+            match saved {
+                Some(er) => existing.push(er),
+                None => {
+                    if with(h, |c| c.window_state == WindowState::Closed).unwrap_or(false) {
+                        continue;
+                    }
+                    let mut er = RECT::default();
+                    if GetWindowRect(h, &mut er).is_ok() {
+                        existing.push(er);
+                    }
                 }
             }
         }
@@ -1994,7 +2134,8 @@ pub fn forget() {
         stop(hwnd);
         destroy_chat(hwnd);
     }
-    HIDDEN_FOR_CAPTURE.with(|h| h.borrow_mut().clear());
+    CAPTURE_SNAPSHOT.with(|s| *s.borrow_mut() = None);
+    DRAFTS.with(|d| d.borrow_mut().clear());
 }
 
 // ---------- Procedimientos de ventana ----------
@@ -2010,7 +2151,7 @@ extern "system" fn input_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _: usiz
             }
             WM_CHAR if (key == 13 && !shift) || key == 27 || key == 9 => return LRESULT(0),
             WM_KEYDOWN if key == VK_ESCAPE.0 => {
-                hide_chat(root(h));
+                close_window(root(h));
                 return LRESULT(0);
             }
             WM_PAINT => {
@@ -2052,7 +2193,7 @@ extern "system" fn view_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _: usize
     unsafe {
         match msg {
             WM_KEYDOWN if wp.0 as u16 == VK_ESCAPE.0 => {
-                hide_chat(root(h));
+                close_window(root(h));
                 return LRESULT(0);
             }
             // Copiar sin el U+200B ni la parte oculta: Ctrl+C, Ctrl+Insert
@@ -2877,10 +3018,10 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 }
                 return LRESULT(0);
             }
-            // Cerrar solo oculta: si hay una respuesta en curso, termina y se guarda.
+            // Cerrar para y guarda el borrador; si queda texto, la
+            // ventana se destruye y el borrador se recupera al reabrir.
             WM_CLOSE => {
-                stop(hwnd);
-                hide_chat(hwnd);
+                close_window(hwnd);
                 return LRESULT(0);
             }
             _ => {}
@@ -3591,6 +3732,98 @@ mod tests {
         // `open` reutilizaría el `hwnd` muerto de la captura anterior.
         destroy_current();
         drain_queue();
+    }
+
+    fn test_data_dir(name: &str) -> (std::path::PathBuf, std::sync::MutexGuard<'static, ()>) {
+        unsafe {
+            let _ = RegisterClassW(&WNDCLASSW {
+                lpfnWndProc: Some(wndproc),
+                hInstance: instance(),
+                hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+                lpszClassName: CLASS,
+                ..Default::default()
+            });
+        }
+        let lock = crate::config::TEST_DATA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("localcompanion-chat-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        std::env::set_var("LOCALCOMPANION_DATA", &dir);
+        std::fs::write(dir.join("config.json"), r#"{"ui_language":"en"}"#).unwrap();
+        crate::i18n::set_from_config_value(&Config::load().ui_language);
+        (dir, lock)
+    }
+
+    #[test]
+    fn ocultar_para_capturar_no_cierra_ni_toca_estado() {
+        let (data_dir, _lock) = test_data_dir("hide-capture");
+        let conv = Conversation::new();
+        let hwnd = open(HWND::default(), conv, Arc::new(Shot::new(synthetic_image(480, 240))), None).expect("chat abierto");
+        let input = test_with(|c| c.input).expect("input");
+        set_text(input, "borrador sin enviar");
+        let mut before = RECT::default();
+        unsafe { let _ = GetWindowRect(hwnd, &mut before); }
+        hide_for_capture();
+        assert!(!unsafe { IsWindowVisible(hwnd).as_bool() }, "oculta para capturar");
+        assert_eq!(test_with(|c| c.window_state), Some(WindowState::HiddenForCapture));
+        assert_eq!(count_open(), 1, "oculta para capturar cuenta como abierta");
+        assert!(open_consultations().is_empty(), "no sale en Consultas abiertas");
+        assert_eq!(window_text(input), "borrador sin enviar", "el borrador no se toca");
+        assert!(restore_after_capture(false));
+        assert!(unsafe { IsWindowVisible(hwnd).as_bool() }, "restaurada");
+        assert_eq!(test_with(|c| c.window_state), Some(WindowState::Open));
+        let mut after = RECT::default();
+        unsafe { let _ = GetWindowRect(hwnd, &mut after); }
+        assert_eq!(after, before, "misma posición");
+        assert_eq!(window_text(input), "borrador sin enviar");
+        destroy_current();
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn cerrar_con_borrador_guarda_y_recupera_al_reabrir() {
+        let (data_dir, _lock) = test_data_dir("draft-close");
+        let conv = Conversation::new();
+        let hwnd = open(HWND::default(), conv.clone(), Arc::new(Shot::new(synthetic_image(480, 240))), None).expect("chat abierto");
+        let input = test_with(|c| c.input).expect("input");
+        set_text(input, "pregunta a medias");
+        close_window(hwnd);
+        assert!(all_hwnds().is_empty(), "con borrador se destruye al momento");
+        assert_eq!(DRAFTS.with(|d| d.borrow().len()), 1);
+        let reopened = open(HWND::default(), conv, Arc::new(Shot::new(synthetic_image(480, 240))), None).expect("reabierto");
+        assert_eq!(window_text(test_with(|c| c.input).expect("input")), "pregunta a medias");
+        assert_eq!(DRAFTS.with(|d| d.borrow().len()), 0, "recuperado una sola vez");
+        let _ = reopened;
+        destroy_current();
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn cerrar_sin_texto_deja_una_sola_cerrada_reutilizable() {
+        let (data_dir, _lock) = test_data_dir("close-empty");
+        let first = open(HWND::default(), Conversation::new(), Arc::new(Shot::new(synthetic_image(480, 240))), None).expect("chat abierto");
+        close_window(first);
+        assert_eq!(all_hwnds().len(), 1, "sin texto queda cerrada en memoria");
+        assert_eq!(test_with(|c| c.window_state), Some(WindowState::Closed));
+        assert!(open_consultations().is_empty());
+        assert!(can_open_new());
+        let reused = open(HWND::default(), Conversation::new(), Arc::new(Shot::new(synthetic_image(480, 240))), None).expect("reutiliza");
+        assert_eq!(reused, first, "reutiliza la única cerrada");
+        destroy_current();
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn focus_restaura_minimizada() {
+        let (data_dir, _lock) = test_data_dir("focus-min");
+        let hwnd = open(HWND::default(), Conversation::new(), Arc::new(Shot::new(synthetic_image(480, 240))), None).expect("chat abierto");
+        unsafe { let _ = ShowWindow(hwnd, SW_MINIMIZE); }
+        assert!(unsafe { IsIconic(hwnd).as_bool() });
+        focus_window(hwnd);
+        assert!(!unsafe { IsIconic(hwnd).as_bool() }, "SW_RESTORE desminimiza");
+        assert!(unsafe { IsWindowVisible(hwnd).as_bool() });
+        destroy_current();
+        let _ = std::fs::remove_dir_all(&data_dir);
     }
 
     /// Terminal ficticia dibujada con GDI: un error E0599 de Rust. Sin

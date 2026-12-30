@@ -118,6 +118,14 @@ thread_local! {
     /// Submenú de «Consultas abiertas» y su primer índice dentro de `ROWS`.
     static OPEN_MENU: std::cell::Cell<HMENU> = const { std::cell::Cell::new(HMENU(std::ptr::null_mut())) };
     static OPEN_BASE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Menú abierto: `TrackPopupMenu` es síncrono, así que mientras
+    /// esté a true, `capture()` se aplaza (no se pierde lo anotado).
+    static MENU_OPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// ¿Está el menú de la bandeja abierto ahora mismo?
+pub fn is_open() -> bool {
+    MENU_OPEN.with(|c| c.get())
 }
 
 fn rows() -> Vec<Row> {
@@ -384,7 +392,9 @@ pub fn show(owner: HWND, convs: &[Conversation], open_convs: &[Conversation], au
         let mut p = POINT::default();
         let _ = GetCursorPos(&mut p);
         let _ = SetForegroundWindow(owner);
+        MENU_OPEN.with(|c| c.set(true));
         let id = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, 0, owner, None).0 as usize;
+        MENU_OPEN.with(|c| c.set(false));
         let _ = DestroyMenu(m);
         let _ = DestroyMenu(sub);
         let _ = DestroyMenu(open);

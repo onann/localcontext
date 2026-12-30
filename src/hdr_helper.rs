@@ -16,21 +16,19 @@ use std::{
     ffi::c_void,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU32, Ordering},
-    time::{Duration, Instant},
 };
+#[cfg(feature = "hdr-probe")]
+use std::time::{Duration, Instant};
 use windows::Win32::{
-    Foundation::{CloseHandle, GetLastError, HANDLE, HMODULE, WAIT_OBJECT_0},
+    Foundation::{CloseHandle, GetLastError, HANDLE, WAIT_OBJECT_0},
     Security::SECURITY_ATTRIBUTES,
     System::{
-        Console::AllocConsole,
         JobObjects::{
             AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
             SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
             JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
         },
-        LibraryLoader::GetModuleFileNameW,
         Memory::{CreateFileMappingW, MapViewOfFile, UnmapViewOfFile, FILE_MAP_WRITE, PAGE_READWRITE},
-        ProcessStatus::EnumProcessModules,
         Threading::{
             CreateProcessW, DeleteProcThreadAttributeList,
             InitializeProcThreadAttributeList, ResumeThread, TerminateProcess,
@@ -42,7 +40,20 @@ use windows::Win32::{
     UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN},
 };
 
+// Solo con la característica `hdr-probe` (desactivada por defecto):
+// el punto de prueba no entra en el ejecutable normal.
+#[cfg(feature = "hdr-probe")]
+use windows::Win32::{
+    Foundation::HMODULE,
+    System::{
+        Console::AllocConsole,
+        LibraryLoader::GetModuleFileNameW,
+        ProcessStatus::EnumProcessModules,
+    },
+};
+
 pub const ARG: &str = "--hdr-helper";
+#[cfg(feature = "hdr-probe")]
 pub const PROBE_ARG: &str = "--hdr-probe";
 
 const MAGIC: u32 = 0x4844_4852;
@@ -414,7 +425,9 @@ impl HdrHelper {
 
     /// Espera como máximo `timeout` y devuelve los fotogramas si el
     /// proceso terminó y la vista valida; en caso contrario `None`
-    /// (incluye cuelgues: el `Drop` terminará el proceso).
+    /// (incluye cuelgues: el `Drop` terminará el proceso). Solo lo
+    /// usa el punto de prueba `hdr-probe`.
+    #[cfg(feature = "hdr-probe")]
     pub fn wait_collect(&mut self, timeout: Duration) -> Option<Vec<HdrFrame>> {
         unsafe {
             let ms = timeout.as_millis().min(u128::from(u32::MAX)) as u32;
@@ -543,6 +556,7 @@ pub fn run_helper(args: &[String]) -> i32 {
     0
 }
 
+#[cfg(feature = "hdr-probe")]
 fn has_d3d11() -> Option<String> {
     unsafe {
         let process = windows::Win32::System::Threading::GetCurrentProcess();
@@ -577,6 +591,7 @@ fn has_d3d11() -> Option<String> {
 /// `badsize` o `nostart`), espera y reporta por consola sin tocar
 /// la app real. Devuelve 0 si se pudo comprobar el resultado, 1
 /// si no.
+#[cfg(feature = "hdr-probe")]
 pub fn run_probe(args: &[String]) -> i32 {
     unsafe {
         let _ = AllocConsole();
@@ -619,6 +634,7 @@ pub fn run_probe(args: &[String]) -> i32 {
     0
 }
 
+#[cfg(feature = "hdr-probe")]
 fn write_probe_report(report: &str) {
     let path = std::env::var_os("LOCALCOMPANION_PROBE_OUT")
         .map(PathBuf::from)

@@ -51,6 +51,71 @@ impl Drop for Dib {
 const BAND_H: i32 = 128;
 const TIMER_HDR: usize = 1;
 
+/// Resultado de sondear el auxiliar HDR en un tick del temporizador.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HdrPoll {
+    /// No hay auxiliar: el temporizador no debería existir.
+    NoHelper,
+    /// Llegaron fotogramas y ya se fusionaron en `bright`.
+    Frames,
+    /// El auxiliar falló y se descarta.
+    Failed,
+    /// Aún sin fotogramas.
+    Pending,
+}
+
+/// Qué hace el `WM_TIMER` de HDR tras sondear el auxiliar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HdrTimerAction {
+    /// Capturar ya con lo que hay (se soltó y llegó, falló o venció
+    /// el plazo) y cerrar.
+    CropNow,
+    /// Repintar la ventana entera con los píxeles nuevos, sin tocar
+    /// la selección en curso, y parar el temporizador.
+    RepaintAndStop,
+    /// Solo parar el temporizador, sin repintar ni capturar.
+    Stop,
+    /// Seguir esperando al siguiente tick.
+    KeepWaiting,
+}
+
+/// Decisión pura del tick HDR. Con fotogramas y sin soltar, el
+/// repintado va antes que parar: parar primero (como antes, por
+/// `!helper_present`) dejaba los píxeles HDR sin dibujar.
+fn hdr_timer_action(poll: HdrPoll, waiting_release: bool, deadline_expired: bool) -> HdrTimerAction {
+    match poll {
+        HdrPoll::Frames => {
+            if waiting_release {
+                HdrTimerAction::CropNow
+            } else {
+                HdrTimerAction::RepaintAndStop
+            }
+        }
+        HdrPoll::Failed => {
+            if waiting_release {
+                HdrTimerAction::CropNow
+            } else {
+                HdrTimerAction::Stop
+            }
+        }
+        HdrPoll::Pending => {
+            if deadline_expired {
+                HdrTimerAction::CropNow
+            } else {
+                HdrTimerAction::KeepWaiting
+            }
+        }
+        HdrPoll::NoHelper => HdrTimerAction::Stop,
+    }
+}
+
+/// Tras soltar, mientras se espera al HDR, la selección ya hecha
+/// queda bloqueada: un clic o arrastre no la altera. Esc y clic
+/// derecho no pasan por aquí y siguen cancelando.
+fn input_locked(release_deadline: Option<Instant>) -> bool {
+    release_deadline.is_some()
+}
+
 struct State {
     bright: Dib,
     /// Búfer trasero reutilizable de ancho de pantalla y `BAND_H` filas.
@@ -151,7 +216,11 @@ pub fn open(owner: HWND) {
                 let _ = ShowWindow(hwnd, SW_SHOW);
                 let _ = SetForegroundWindow(hwnd);
                 let _ = SetFocus(hwnd);
-                let _ = SetTimer(hwnd, TIMER_HDR, 25, None);
+                // Sin pantallas HDR o si el auxiliar no arrancó no
+                // hay nada que esperar: no queda temporizador.
+                if STATE.with_borrow(|s| s.as_ref().and_then(|s| s.helper.as_ref()).is_some()) {
+                    let _ = SetTimer(hwnd, TIMER_HDR, 25, None);
+                }
             }
             Err(_) => finish(None),
         }
@@ -426,6 +495,9 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 return LRESULT(0);
             }
             WM_LBUTTONDOWN => {
+                if STATE.with_borrow(|s| s.as_ref().is_some_and(|s| input_locked(s.release_deadline))) {
+                    return LRESULT(0);
+                }
                 SetCapture(hwnd);
                 let p = point(lp);
                 STATE.with_borrow_mut(|s| {
@@ -439,6 +511,9 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             WM_MOUSEMOVE => {
                 let dirty = STATE.with_borrow_mut(|s| {
                     let s = s.as_mut()?;
+                    if input_locked(s.release_deadline) {
+                        return None;
+                    }
                     let old = s.sel;
                     let new = normalized(s.start?, point(lp));
                     s.sel = new;
@@ -453,20 +528,26 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             WM_LBUTTONUP => {
                 let _ = ReleaseCapture();
-                let (shot, deferred) = STATE.with_borrow_mut(|s| {
-                    let Some(s) = s.as_mut() else { return (None, false) };
-                    let Some(start) = s.start.take() else { return (None, false) };
+                let (shot, deferred, locked) = STATE.with_borrow_mut(|s| {
+                    let Some(s) = s.as_mut() else { return (None, false, false) };
+                    if input_locked(s.release_deadline) {
+                        return (None, false, true);
+                    }
+                    let Some(start) = s.start.take() else { return (None, false, false) };
                     s.sel = normalized(start, point(lp));
                     if s.helper.is_some() {
                         // Se soltó antes de llegar el HDR: se mantiene
                         // la selección y se espera como mucho 600 ms
                         // más desde la liberación.
                         s.release_deadline = Some(Instant::now() + Duration::from_millis(600));
-                        (None, true)
+                        (None, true, false)
                     } else {
-                        (s.crop(), false)
+                        (s.crop(), false, false)
                     }
                 });
+                if locked {
+                    return LRESULT(0);
+                }
                 if deferred {
                     return LRESULT(0);
                 }
@@ -480,9 +561,11 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 return LRESULT(0);
             }
             WM_TIMER if wp.0 == TIMER_HDR => {
-                let (crop_now, repaint, helper_present) = STATE.with_borrow_mut(|s| {
-                    let Some(s) = s.as_mut() else { return (false, false, false) };
-                    let Some(helper) = s.helper.as_mut() else { return (false, false, false) };
+                let action = STATE.with_borrow_mut(|s| {
+                    let Some(s) = s.as_mut() else { return hdr_timer_action(HdrPoll::NoHelper, false, false) };
+                    let Some(helper) = s.helper.as_mut() else { return hdr_timer_action(HdrPoll::NoHelper, false, false) };
+                    let waiting = s.release_deadline.is_some();
+                    let expired = s.release_deadline.is_some_and(|d| Instant::now() >= d);
                     match helper.poll() {
                         Some(Some(frames)) => {
                             let (bw, bh) = (s.bright.w, s.bright.h);
@@ -490,37 +573,42 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                             crate::hdr_helper::merge_frames(&frames, s.bright.bytes(), bw, bh, ox, oy);
                             s.helper = None;
                             s.capture = crate::image::CaptureInfo::hdr();
-                            (s.release_deadline.is_some(), true, false)
+                            hdr_timer_action(HdrPoll::Frames, waiting, expired)
                         }
                         Some(None) => {
                             s.helper = None;
                             s.capture = crate::image::CaptureInfo::normal(Some("helper_failed"));
-                            (s.release_deadline.is_some(), false, false)
+                            hdr_timer_action(HdrPoll::Failed, waiting, expired)
                         }
                         None => {
-                            if s.release_deadline.is_some_and(|d| Instant::now() >= d) {
+                            if expired {
                                 // Plazo agotado: el `Drop` del
                                 // auxiliar lo termina; se usa el
                                 // `BitBlt` ya hecho.
                                 s.helper = None;
                                 s.capture = crate::image::CaptureInfo::normal(Some("timeout"));
-                                (true, false, false)
-                            } else {
-                                (false, false, true)
                             }
+                            hdr_timer_action(HdrPoll::Pending, waiting, expired)
                         }
                     }
                 });
-                if crop_now {
-                    let _ = KillTimer(hwnd, TIMER_HDR);
-                    let shot = STATE.with_borrow_mut(|s| s.as_mut().and_then(|s| s.crop()));
-                    let _ = DestroyWindow(hwnd);
-                    finish(shot);
-                } else if !helper_present {
-                    let _ = KillTimer(hwnd, TIMER_HDR);
-                } else if repaint {
-                    // Solo se repinta: la selección en curso no se toca.
-                    let _ = InvalidateRect(hwnd, None, false);
+                match action {
+                    HdrTimerAction::CropNow => {
+                        let _ = KillTimer(hwnd, TIMER_HDR);
+                        let shot = STATE.with_borrow_mut(|s| s.as_mut().and_then(|s| s.crop()));
+                        let _ = DestroyWindow(hwnd);
+                        finish(shot);
+                    }
+                    HdrTimerAction::RepaintAndStop => {
+                        // Repintar antes de parar: la selección en
+                        // curso no se toca, solo cambia `bright`.
+                        let _ = InvalidateRect(hwnd, None, false);
+                        let _ = KillTimer(hwnd, TIMER_HDR);
+                    }
+                    HdrTimerAction::Stop => {
+                        let _ = KillTimer(hwnd, TIMER_HDR);
+                    }
+                    HdrTimerAction::KeepWaiting => {}
                 }
                 return LRESULT(0);
             }
@@ -552,6 +640,34 @@ mod tests {
     fn r(l: i32, t: i32, rr: i32, b: i32) -> RECT {
         RECT { left: l, top: t, right: rr, bottom: b }
     }
+    /// Todos los casos del tick HDR: con fotogramas y sin soltar
+    /// hay que repintar y parar; soltado, se captura; fallido o
+    /// vencido, se captura si se soltó o se para; pendiente sin
+    /// vencer, se sigue esperando; sin auxiliar, se para.
+    #[test]
+    fn hdr_timer_action_todos_los_casos() {
+        use HdrPoll::*;
+        use HdrTimerAction::*;
+        assert_eq!(hdr_timer_action(Frames, false, false), RepaintAndStop);
+        assert_eq!(hdr_timer_action(Frames, true, false), CropNow);
+        assert_eq!(hdr_timer_action(Failed, false, false), Stop);
+        assert_eq!(hdr_timer_action(Failed, true, false), CropNow);
+        assert_eq!(hdr_timer_action(Pending, false, false), KeepWaiting);
+        assert_eq!(hdr_timer_action(Pending, true, false), KeepWaiting);
+        assert_eq!(hdr_timer_action(Pending, true, true), CropNow);
+        assert_eq!(hdr_timer_action(NoHelper, false, false), Stop);
+        assert_eq!(hdr_timer_action(NoHelper, true, false), Stop);
+    }
+
+    /// Tras soltar la selección queda bloqueada hasta que el tick
+    /// la cierre, incluso vencido el plazo; sin soltar, no lo está.
+    #[test]
+    fn input_locked_tras_soltar() {
+        assert!(!input_locked(None));
+        assert!(input_locked(Some(Instant::now() + Duration::from_millis(600))));
+        assert!(input_locked(Some(Instant::now() - Duration::from_millis(1))));
+    }
+
     #[test]
     fn dirty_strips_identical_is_empty() {
         assert!(dirty_strips(r(10, 10, 100, 100), r(10, 10, 100, 100)).is_empty());

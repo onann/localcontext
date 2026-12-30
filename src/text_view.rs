@@ -385,16 +385,33 @@ fn charformat(kind: SegmentKind) -> CHARFORMAT2W {
     cf
 }
 
-/// Rangos de caracteres del texto unido con `\n\n`: cada `\n` vale
-/// dos unidades de cursor (el RichEdit guarda `\r\n`), dentro de los
-/// segmentos y en el separador.
+/// Texto de un segmento en las unidades del control: cada salto
+/// (`\r\n`, `\r` o `\n`) es un único carácter, no dos.
+fn normalized_segment_text(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+/// Segmentos con los saltos normalizados, como los escribe el
+/// RichEdit: sin esto, un `\r\n` del texto leído contaría dos
+/// unidades en el rango pero una en el control.
+fn normalized_segments(segments: &[Segment]) -> Vec<Segment> {
+    segments
+        .iter()
+        .map(|s| Segment { kind: s.kind, text: normalized_segment_text(&s.text) })
+        .collect()
+}
+
+/// Rangos de caracteres del texto unido con `\n\n`: en UTF-16, un
+/// salto vale una unidad dentro de los segmentos y el separador
+/// vale dos. Contar el salto como dos desplazaba cada segmento
+/// siguiente y el formato caía sobre los caracteres vecinos.
 fn segment_ranges(segments: &[Segment]) -> Vec<(SegmentKind, CHARRANGE)> {
-    let cp_len = |s: &str| s.encode_utf16().count() as i32 + s.chars().filter(|c| *c == '\n').count() as i32;
     let mut out = Vec::with_capacity(segments.len());
     let mut start = 0;
-    for (i, seg) in segments.iter().enumerate() {
-        out.push((seg.kind, CHARRANGE { cpMin: start, cpMax: start + cp_len(&seg.text) }));
-        start += cp_len(&seg.text) + if i + 1 < segments.len() { 4 } else { 0 };
+    for (i, seg) in normalized_segments(segments).iter().enumerate() {
+        let len = seg.text.encode_utf16().count() as i32;
+        out.push((seg.kind, CHARRANGE { cpMin: start, cpMax: start + len }));
+        start += len + if i + 1 < segments.len() { 2 } else { 0 };
     }
     out
 }
@@ -412,8 +429,9 @@ pub fn apply_default_charformat(view: HWND) {
 /// después, acotados a la nueva longitud. Sin cambios, no toca el
 /// control (el formato ya aplicado se mantiene).
 pub fn set_segments_preserving(view: HWND, segments: &[Segment]) {
-    let text = segments.iter().map(|s| s.text.as_str()).collect::<Vec<_>>().join("\n\n");
-    if plain_text(view).replace('\r', "") == text.replace('\r', "") {
+    let normalized = normalized_segments(segments);
+    let text = normalized.iter().map(|s| s.text.as_str()).collect::<Vec<_>>().join("\n\n");
+    if plain_text(view) == text {
         return;
     }
     unsafe {
@@ -635,6 +653,40 @@ mod tests {
         assert!(s.show_activate());
     }
 
+    /// Rangos en UTF-16: un salto vale una unidad dentro del
+    /// segmento y el separador `\n\n` vale dos; `\r\n` y `\r` se
+    /// normalizan a un solo salto y el emoji ocupa dos unidades.
+    #[test]
+    fn rangos_utf16_un_salto_es_una_unidad() {
+        let segments = vec![
+            Segment::new(SegmentKind::Label, "AB\nCD"),
+            Segment::new(SegmentKind::Body, "😀\r\nx\ry"),
+            Segment::new(SegmentKind::Note, "fin"),
+        ];
+        assert_eq!(
+            segment_ranges(&segments),
+            vec![
+                (SegmentKind::Label, CHARRANGE { cpMin: 0, cpMax: 5 }),
+                (SegmentKind::Body, CHARRANGE { cpMin: 7, cpMax: 13 }),
+                (SegmentKind::Note, CHARRANGE { cpMin: 15, cpMax: 18 }),
+            ]
+        );
+    }
+
+    /// Sin segmentos, sin rango; un segmento vacío no desplaza al
+    /// siguiente salvo el separador.
+    #[test]
+    fn rangos_segmento_vacio_solo_cuenta_separador() {
+        assert!(segment_ranges(&[]).is_empty());
+        assert_eq!(
+            segment_ranges(&[Segment::new(SegmentKind::Label, ""), Segment::new(SegmentKind::Note, "x")]),
+            vec![
+                (SegmentKind::Label, CHARRANGE { cpMin: 0, cpMax: 0 }),
+                (SegmentKind::Note, CHARRANGE { cpMin: 2, cpMax: 3 }),
+            ]
+        );
+    }
+
     /// Contraste WCAG de un `COLORREF` (0x00BBGGRR) contra otro.
     fn contrast(a: COLORREF, b: COLORREF) -> f64 {
         let lum = |c: COLORREF| {
@@ -710,6 +762,75 @@ mod tests {
         // Sin cambios, no se reescribe: el formato se conserva.
         set_segments_preserving(view, &segments);
         assert_eq!(charformat_at(view, ranges[1].1).Base.crTextColor, FG);
+        unsafe {
+            let _ = DestroyWindow(view);
+            let _ = DestroyWindow(parent);
+        }
+    }
+
+    /// Formato del primer y del último carácter de cada segmento
+    /// con varias líneas, `\r\n` y emoji: si los rangos contaran
+    /// un salto como dos, el formato caería fuera del segmento.
+    #[test]
+    fn formato_primer_y_ultimo_caracter_con_saltos_y_emoji() {
+        use windows::{core::w, Win32::System::LibraryLoader::LoadLibraryW};
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(|| unsafe {
+            let _ = LoadLibraryW(w!("msftedit.dll"));
+            if let Ok(parent) = CreateWindowExW(
+                WINDOW_EX_STYLE(0), w!("STATIC"), w!(""), WS_POPUP, 0, 0, 10, 10,
+                None, None, instance(), None,
+            ) {
+                if let Ok(view) = CreateWindowExW(
+                    WINDOW_EX_STYLE(0), w!("RICHEDIT50W"), w!(""),
+                    WINDOW_STYLE(WS_CHILD.0 | WS_VSCROLL.0 | (ES_MULTILINE | ES_READONLY) as u32),
+                    0, 0, 10, 10, parent, None, instance(), None,
+                ) {
+                    let _ = DestroyWindow(view);
+                }
+                let _ = DestroyWindow(parent);
+            }
+        });
+        let (parent, view) = unsafe {
+            let parent = CreateWindowExW(
+                WINDOW_EX_STYLE(0), w!("STATIC"), w!(""), WS_POPUP, 0, 0, 400, 200,
+                None, None, instance(), None,
+            )
+            .expect("ventana oculta");
+            let _ = SetWindowPos(parent, None, -2000, -2000, 400, 200, SWP_NOZORDER | SWP_NOACTIVATE);
+            let _ = ShowWindow(parent, SW_SHOWNORMAL);
+            let view = CreateWindowExW(
+                WINDOW_EX_STYLE(0), w!("RICHEDIT50W"), w!(""),
+                WINDOW_STYLE(WS_CHILD.0 | WS_VSCROLL.0 | (ES_MULTILINE | ES_READONLY) as u32),
+                0, 0, 400, 200, parent, None, instance(), None,
+            )
+            .expect("RichEdit oculto");
+            (parent, view)
+        };
+        let segments = vec![
+            Segment::new(SegmentKind::Label, "Lectura de la IA\nsegunda línea"),
+            Segment::new(SegmentKind::Body, "Primera línea\r\nSegunda 😀 línea\nTercera"),
+            Segment::new(SegmentKind::Label, "Otra lectura\r\n😀 fin"),
+            Segment::new(SegmentKind::Note, "Nota final\r\n😀"),
+        ];
+        set_segments_preserving(view, &segments);
+        let ranges = segment_ranges(&segments);
+        assert_eq!(ranges.len(), segments.len());
+        for ((kind, range), seg) in ranges.iter().zip(segments.iter()) {
+            assert_eq!(kind, &seg.kind);
+            assert!(range.cpMax > range.cpMin, "{seg:?} sin caracteres");
+            let (expected, bold) = match kind {
+                SegmentKind::Label => (ACCENT, true),
+                SegmentKind::Body => (FG, false),
+                SegmentKind::Note => (MUTED, false),
+            };
+            for pos in [range.cpMin, range.cpMax - 1] {
+                let cf = charformat_at(view, CHARRANGE { cpMin: pos, cpMax: pos + 1 });
+                assert_eq!(cf.Base.crTextColor, expected, "{seg:?} pos {pos}: {kind:?}");
+                assert_eq!(cf.Base.yHeight, 200, "{seg:?} pos {pos}: tamaño");
+                assert_eq!(cf.Base.dwEffects.0 & CFE_BOLD.0 != 0, bold, "{seg:?} pos {pos}: negrita");
+            }
+        }
         unsafe {
             let _ = DestroyWindow(view);
             let _ = DestroyWindow(parent);

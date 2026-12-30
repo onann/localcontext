@@ -60,6 +60,7 @@ fn main() {
     if let Some(pos) = args.iter().position(|a| a == hdr_helper::ARG) {
         std::process::exit(hdr_helper::run_helper(&args[pos + 1..]));
     }
+    #[cfg(feature = "hdr-probe")]
     if let Some(pos) = args.iter().position(|a| a == hdr_helper::PROBE_ARG) {
         std::process::exit(hdr_helper::run_probe(&args[pos + 1..]));
     }

@@ -5,6 +5,12 @@ edition = "2021"
 description = "Companion de bandeja para Windows: selecciona una zona de la pantalla y pregunta a tu modelo local"
 license = "MIT"
 
+[features]
+default = []
+# Punto de prueba de HDR en el ejecutable normal: desactivada por
+# defecto, solo se compila con `cargo build --features hdr-probe`.
+hdr-probe = []
+
 [dependencies]
 base64 = "0.22"
 png = "0.17"

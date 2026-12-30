@@ -32,6 +32,7 @@ defecto de la tabla.
 | `browser_search_url` | Plantilla del buscador con `{q}` para la consulta codificada. Sin `{q}` o sin `http`/`https`, se usa la por defecto | `https://www.google.com/search?q={q}` |
 | `search_providers` | Proveedores de búsqueda (`tavily`, `firecrawl`, `camofox`), con `enabled` y en el orden elegido | Los tres activados, en ese orden |
 | `harness_trace` | Trazas JSON por línea de cada turno (arnés 4), sin claves ni imágenes | `false` |
+| `diagnostics_log` | Registro de diagnóstico `diagnostico.log` en la carpeta de datos: una línea JSON por turno con metadatos (modelo, si se envió imagen y su tamaño, método de captura, código HTTP y tiempos), sin capturas, textos reconocidos, preguntas, respuestas ni consultas | `false` |
 | `save_dir` | Carpeta por defecto de «Guardar»; vacía usa Imágenes de Windows + `LocalCompanion` | (vacía) |
 | `ui_language` | Idioma de la interfaz: `system` (sigue el de Windows), `es`, `en` o `gl`. Se cambia en Ajustes sin reiniciar | `system` |
 
@@ -42,7 +43,10 @@ defecto de la tabla.
   desactivados. Una lista vacía equivale a la por defecto.
 - El historial y las capturas se guardan sin cifrar en la carpeta de
   datos y se borran a los 7 días de la última actividad. Las trazas del
-  arnés siguen la misma retención.
+  arnés siguen la misma retención. El registro de diagnóstico
+  (`diagnostico.log`) también caduca a los 7 días, rota a 1 MB conservando
+  una copia anterior y se borra al vaciar el historial; apagado, no crea
+  ningún archivo. Es independiente de `harness_trace`.
 - Con la búsqueda web activada, a internet solo sale el texto de la
   consulta (máximo 300 caracteres), nunca la imagen ni el OCR completo.
 - La visión no se toma de lo que declare el servidor: la primera

@@ -89,8 +89,56 @@ fn transcribe_body(cfg: &Config, image_url: &str) -> Value {
 
 /// Lee el texto de la imagen (PNG ya ampliada por el llamador) y lo emite
 /// como texto plano. Sin `tools`, sin búsqueda y sin tocar `conv`.
+#[cfg(test)]
 pub fn transcribe_text(cfg: &Config, png: &[u8], stop: &Stop, emit: &dyn Fn(TextEvent)) {
+    let (w, h) = crate::image::Image::from_png(png).map(|i| (i.w, i.h)).unwrap_or((0, 0));
+    transcribe_text_info(cfg, png, stop, emit, w, h, false, crate::image::CaptureInfo::unknown())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn transcribe_text_info(
+    cfg: &Config,
+    png: &[u8],
+    stop: &Stop,
+    emit: &dyn Fn(TextEvent),
+    image_w: u32,
+    image_h: u32,
+    upscaled: bool,
+    capture: crate::image::CaptureInfo,
+) {
+    let started = Instant::now();
+    let vkey = format!("{}|{}", cfg.endpoint, cfg.model);
+    let mut diag_first_text_ms: Option<u64> = None;
+    let mut diag_http_status: Option<u16> = None;
+    let diag = |end: &'static str, error: Option<&'static str>, first_text_ms: Option<u64>, http_status: Option<u16>| {
+        if !cfg.diagnostics_log {
+            return;
+        }
+        crate::diag::record(cfg, &crate::diag::Record {
+            ts: crate::history::now(),
+            version: env!("CARGO_PKG_VERSION"),
+            kind: "transcription",
+            model: &cfg.model,
+            origin: &crate::diag::origin_of(&cfg.endpoint),
+            use_vision: cfg.use_vision,
+            vision_checked: checked_vision(cfg, &vkey),
+            vision_declared: declared_known(&vkey),
+            image_sent: true,
+            image_w: Some(image_w),
+            image_h: Some(image_h),
+            upscaled,
+            capture_method: capture.method,
+            capture_fallback_reason: capture.fallback_reason,
+            ocr_chars: None,
+            http_status,
+            first_text_ms,
+            total_ms: started.elapsed().as_millis() as u64,
+            end,
+            error,
+        });
+    };
     if cfg.model.trim().is_empty() {
+        diag("error", Some("no_model"), None, None);
         return emit(TextEvent::Error(crate::i18n::t_current(crate::i18n::Key::NoModelChosen).into()));
     }
     let url = format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(png));
@@ -117,6 +165,9 @@ pub fn transcribe_text(cfg: &Config, png: &[u8], stop: &Stop, emit: &dyn Fn(Text
                 truncated = true;
             }
             if let Some(t) = v["choices"][0]["delta"]["content"].as_str().filter(|t| !t.is_empty()) {
+                if cfg.diagnostics_log && diag_first_text_ms.is_none() {
+                    diag_first_text_ms = Some(started.elapsed().as_millis() as u64);
+                }
                 text.push_str(t);
                 pending.push_str(t);
                 let acc = text.trim();
@@ -129,17 +180,29 @@ pub fn transcribe_text(cfg: &Config, png: &[u8], stop: &Stop, emit: &dyn Fn(Text
         !stop.requested()
     });
     if stop.requested() {
+        diag("stopped", None, diag_first_text_ms, diag_http_status);
         return;
     }
+    if let Ok(s) = res {
+        diag_http_status = Some(s);
+    }
     let status = match (res, stream_err) {
-        (Err(e), _) => return emit(TextEvent::Error(crate::i18n::t_current(crate::i18n::Key::RequestFailed).replacen("{}", &cfg.endpoint, 1).replacen("{}", &e.to_string(), 1))),
-        (Ok(_), Some(b)) => return emit(TextEvent::Error(http_error(500, &b))),
+        (Err(e), _) => {
+            diag("error", Some("request"), diag_first_text_ms, diag_http_status);
+            return emit(TextEvent::Error(crate::i18n::t_current(crate::i18n::Key::RequestFailed).replacen("{}", &cfg.endpoint, 1).replacen("{}", &e.to_string(), 1)));
+        }
+        (Ok(_), Some(b)) => {
+            diag("error", Some("stream_error"), diag_first_text_ms, diag_http_status);
+            return emit(TextEvent::Error(http_error(500, &b)));
+        }
         (Ok(s), None) => s,
     };
     if status != 200 {
+        diag("error", Some("http_status"), diag_first_text_ms, diag_http_status);
         return emit(TextEvent::Error(http_error(status, &err)));
     }
     if text.trim() == "SIN_TEXTO" {
+        diag("error", Some("no_text"), diag_first_text_ms, diag_http_status);
         return emit(TextEvent::NoText);
     }
     if !pending.is_empty() {
@@ -147,8 +210,10 @@ pub fn transcribe_text(cfg: &Config, png: &[u8], stop: &Stop, emit: &dyn Fn(Text
         emit(TextEvent::Delta(held));
     }
     if text.trim().is_empty() {
+        diag("error", Some("no_text"), diag_first_text_ms, diag_http_status);
         return emit(TextEvent::Error(crate::i18n::t_current(crate::i18n::Key::NoTextReturned).into()));
     }
+    diag("done", None, diag_first_text_ms, diag_http_status);
     if truncated {
         emit(TextEvent::Truncated(text));
     } else {
@@ -1149,6 +1214,55 @@ fn write_turn_trace(
     });
 }
 
+/// Escribe el registro de diagnóstico del turno si `diagnostics_log`
+/// está activo. Solo metadatos: nunca el texto, la pregunta ni el
+/// cuerpo de error del servidor (solo código y categoría propia).
+#[allow(clippy::too_many_arguments)]
+fn write_turn_diag(
+    cfg: &Config,
+    started: Instant,
+    shot: &Shot,
+    vkey: &str,
+    image_sent: bool,
+    ocr_chars: Option<usize>,
+    http_status: Option<u16>,
+    first_text_ms: Option<u64>,
+    end: &'static str,
+    error: Option<&'static str>,
+) {
+    if !cfg.diagnostics_log {
+        return;
+    }
+    let capture = shot.capture();
+    let (image_w, image_h) = if image_sent {
+        crate::image::Image::from_png(shot.png()).map(|i| (Some(i.w), Some(i.h))).unwrap_or((None, None))
+    } else {
+        (None, None)
+    };
+    crate::diag::record(cfg, &crate::diag::Record {
+        ts: crate::history::now(),
+        version: env!("CARGO_PKG_VERSION"),
+        kind: "answer",
+        model: &cfg.model,
+        origin: &crate::diag::origin_of(&cfg.endpoint),
+        use_vision: cfg.use_vision,
+        vision_checked: checked_vision(cfg, vkey),
+        vision_declared: declared_known(vkey),
+        image_sent,
+        image_w,
+        image_h,
+        upscaled: false,
+        capture_method: capture.method,
+        capture_fallback_reason: capture.fallback_reason,
+        ocr_chars,
+        http_status,
+        first_text_ms,
+        total_ms: started.elapsed().as_millis() as u64,
+        end,
+        error,
+    });
+}
+
 /// Une el guardado asíncrono de `preserve_full_async` al salir de
 /// `answer_mode_search`, por cualquier retorno. No libera el BGRA: eso
 /// lo hace el propio hilo de guardado al escribir el `-full.png`, o
@@ -1199,9 +1313,14 @@ pub(crate) fn answer_mode_search<'a>(
     let spec = harness::spec(mode);
     let today = harness::today_local();
     let trace_started = Instant::now();
+    let mut diag_first_text_ms: Option<u64> = None;
+    let mut diag_http_status: Option<u16> = None;
+    let mut diag_ocr_chars: Option<usize> = None;
+    let mut diag_image_sent = false;
     if cfg.model.trim().is_empty() {
         let _ = shot.preserve_full(&crate::history::full_path(&conv.id));
         write_turn_trace(cfg, trace_started, mode, &[], "", &[], "no_model");
+        write_turn_diag(cfg, trace_started, shot, "", false, None, None, None, "error", Some("no_model"));
         return emit(Event::Error(crate::i18n::t_current(crate::i18n::Key::NoModelChosen).into()));
     }
     let path = image_path(&conv.id);
@@ -1221,6 +1340,7 @@ pub(crate) fn answer_mode_search<'a>(
         if stop.requested() {
             let _ = shot.preserve_full(&crate::history::full_path(&conv.id));
             write_turn_trace(cfg, trace_started, mode, &[], "", &[], "cancelled");
+            write_turn_diag(cfg, trace_started, shot, &vkey, false, None, None, None, "stopped", None);
             return;
         }
         let lock = probe_lock(&vkey);
@@ -1235,6 +1355,7 @@ pub(crate) fn answer_mode_search<'a>(
                     if stop.requested() {
                         let _ = shot.preserve_full(&crate::history::full_path(&conv.id));
                         write_turn_trace(cfg, trace_started, mode, &[], "", &[], "cancelled");
+                        write_turn_diag(cfg, trace_started, shot, &vkey, false, None, None, None, "stopped", None);
                         return;
                     }
                     std::thread::sleep(std::time::Duration::from_millis(20));
@@ -1262,6 +1383,7 @@ pub(crate) fn answer_mode_search<'a>(
                 VisionCheck::Cancelled => {
                     let _ = shot.preserve_full(&crate::history::full_path(&conv.id));
                     write_turn_trace(cfg, trace_started, mode, &[], "", &[], "cancelled");
+                    write_turn_diag(cfg, trace_started, shot, &vkey, false, None, None, None, "stopped", None);
                     return;
                 }
             }
@@ -1276,19 +1398,27 @@ pub(crate) fn answer_mode_search<'a>(
             emit(Event::Status(crate::i18n::t_current(crate::i18n::Key::ReadingCaptureText).into()));
             match ocr::recognize_shot(shot) {
                 Ok(t) => {
+                    if cfg.diagnostics_log {
+                        diag_ocr_chars = Some(t.chars().count());
+                    }
                     emit(Event::Ocr(t.clone()));
                     conv.ocr = Some(t);
                 }
                 Err(e) => {
                     let _ = shot.preserve_full(&crate::history::full_path(&conv.id));
                     write_turn_trace(cfg, trace_started, mode, &[], "", &[], "ocr_failed");
+                    write_turn_diag(cfg, trace_started, shot, &vkey, false, None, None, None, "error", Some("ocr_failed"));
                     return emit(Event::Error(crate::i18n::t_current(crate::i18n::Key::OcrFailed).replace("{}", &e.message())));
                 }
             }
         }
+        if cfg.diagnostics_log && diag_ocr_chars.is_none() {
+            diag_ocr_chars = conv.ocr.as_ref().map(|t| t.chars().count());
+        }
         if !vision && conv.ocr.as_deref() == Some("") {
             let _ = shot.preserve_full(&crate::history::full_path(&conv.id));
             write_turn_trace(cfg, trace_started, mode, &[], "", &[], "no_text_in_capture");
+            write_turn_diag(cfg, trace_started, shot, &vkey, false, diag_ocr_chars, None, None, "error", Some("no_text"));
             // Comprobado que no ve: eso se dice tal cual. Con el envío
             // desactivado el motivo es el interruptor, no el modelo:
             // se ofrece activarlo y reintentar sin culpar al modelo.
@@ -1314,6 +1444,7 @@ pub(crate) fn answer_mode_search<'a>(
         let _preserve_guard = PreserveGuard { shot };
         if stop.requested() {
             write_turn_trace(cfg, trace_started, mode, &[], "", &[], "cancelled");
+            write_turn_diag(cfg, trace_started, shot, &vkey, diag_image_sent, diag_ocr_chars, diag_http_status, diag_first_text_ms, "stopped", None);
             return;
         }
         // Comprobado que no ve: no se sugiere activar nada.
@@ -1329,6 +1460,9 @@ pub(crate) fn answer_mode_search<'a>(
             crate::i18n::t_current(crate::i18n::Key::ThinkingOcrOnly).into()
         }));
 
+        if vision {
+            diag_image_sent = true;
+        }
         let url = vision.then(|| {
             format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(shot.png()))
         });
@@ -1355,6 +1489,7 @@ pub(crate) fn answer_mode_search<'a>(
         while round < spec.max_rounds {
             if stop.requested() {
                 write_turn_trace(cfg, trace_started, mode, &trace_attempts, &turn_text, &sources, "cancelled");
+                write_turn_diag(cfg, trace_started, shot, &vkey, diag_image_sent, diag_ocr_chars, diag_http_status, diag_first_text_ms, "stopped", None);
                 return;
             }
             // La última ronda va sin tools para forzar una respuesta final.
@@ -1374,6 +1509,9 @@ pub(crate) fn answer_mode_search<'a>(
                     }
                     accumulate_tool_calls(&v["choices"][0]["delta"], &mut calls);
                     if let Some(t) = v["choices"][0]["delta"]["content"].as_str().filter(|t| !t.is_empty()) {
+                        if cfg.diagnostics_log && diag_first_text_ms.is_none() {
+                            diag_first_text_ms = Some(trace_started.elapsed().as_millis() as u64);
+                        }
                         if !got && separator_pending {
                             emit(Event::Delta("\n\n".into()));
                             separator_pending = false;
@@ -1385,13 +1523,18 @@ pub(crate) fn answer_mode_search<'a>(
                 });
                 !stop.requested()
             });
+            if let Ok(s) = res {
+                diag_http_status = Some(s);
+            }
             if stop.requested() {
                 write_turn_trace(cfg, trace_started, mode, &trace_attempts, &turn_text, &sources, "cancelled");
+                write_turn_diag(cfg, trace_started, shot, &vkey, diag_image_sent, diag_ocr_chars, diag_http_status, diag_first_text_ms, "stopped", None);
                 return;
             }
             let (status, err) = match (res, stream_err) {
                 (Err(e), _) => {
                     write_turn_trace(cfg, trace_started, mode, &trace_attempts, &turn_text, &sources, "http_error");
+                    write_turn_diag(cfg, trace_started, shot, &vkey, diag_image_sent, diag_ocr_chars, diag_http_status, diag_first_text_ms, "error", Some("request"));
                     return emit(Event::Error(crate::i18n::t_current(crate::i18n::Key::RequestFailed).replacen("{}", &cfg.endpoint, 1).replacen("{}", &e.to_string(), 1)));
                 }
                 (Ok(_), Some(b)) => (500, b),
@@ -1403,6 +1546,7 @@ pub(crate) fn answer_mode_search<'a>(
                 if !with_tools || calls.is_empty() {
                     let stop = if got { "done" } else { "no_text" };
                     write_turn_trace(cfg, trace_started, mode, &trace_attempts, &turn_text, &sources, stop);
+                    write_turn_diag(cfg, trace_started, shot, &vkey, diag_image_sent, diag_ocr_chars, diag_http_status, diag_first_text_ms, if got { "done" } else { "error" }, if got { None } else { Some("no_text") });
                     return emit(if got { Event::Done } else { Event::Error(crate::i18n::t_current(crate::i18n::Key::NoTextReturned).into()) });
                 }
                 // Los mensajes de herramienta viven solo en este turno: el
@@ -1418,6 +1562,7 @@ pub(crate) fn answer_mode_search<'a>(
                 for call in &calls {
                     if stop.requested() {
                         write_turn_trace(cfg, trace_started, mode, &trace_attempts, &turn_text, &sources, "cancelled");
+                        write_turn_diag(cfg, trace_started, shot, &vkey, diag_image_sent, diag_ocr_chars, diag_http_status, diag_first_text_ms, "stopped", None);
                         return;
                     }
                     let content = if call.name != "buscar_web" {
@@ -1466,6 +1611,7 @@ pub(crate) fn answer_mode_search<'a>(
                     messages.push(json!({"role": "tool", "tool_call_id": call.id, "content": content}));
                     if stop.requested() {
                         write_turn_trace(cfg, trace_started, mode, &trace_attempts, &turn_text, &sources, "cancelled");
+                        write_turn_diag(cfg, trace_started, shot, &vkey, diag_image_sent, diag_ocr_chars, diag_http_status, diag_first_text_ms, "stopped", None);
                         return;
                     }
                 }
@@ -1487,10 +1633,12 @@ pub(crate) fn answer_mode_search<'a>(
                 continue;
             }
             write_turn_trace(cfg, trace_started, mode, &trace_attempts, &turn_text, &sources, "http_error");
+            write_turn_diag(cfg, trace_started, shot, &vkey, diag_image_sent, diag_ocr_chars, diag_http_status, diag_first_text_ms, "error", Some("http_status"));
             return emit(Event::Error(http_error(status, &err)));
         }
         if !vision_fallback {
             write_turn_trace(cfg, trace_started, mode, &trace_attempts, &turn_text, &sources, "max_rounds");
+            write_turn_diag(cfg, trace_started, shot, &vkey, diag_image_sent, diag_ocr_chars, diag_http_status, diag_first_text_ms, "error", Some("max_rounds"));
             return emit(Event::Error(crate::i18n::t_current(crate::i18n::Key::NoFinalAnswer).into()));
         }
     }
@@ -3149,6 +3297,43 @@ mod tests {
         assert_eq!(probes, 1, "{reqs:?}");
         assert_eq!(chats, 1, "{reqs:?}");
         assert_eq!(read_saved_checked(&data, &cfg.endpoint, "test"), Some(true));
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn diagnostics_log_records_metadata_only_no_decoy_content() {
+        let chat = fake_server(vec![(200, sse(vec![content_delta("Respuesta SECRETA del modelo")]))]);
+        let mut cfg = test_cfg(&format!("{}/v1", chat.base));
+        cfg.web_search = false;
+        cfg.diagnostics_log = true;
+        let (events, data) = run_in_unique_dir(cfg, &chat, None, "Pregunta SECRETA de prueba");
+        assert!(events.iter().any(|e| e == "done"), "{events:?}");
+        let content = std::fs::read_to_string(data.join("diagnostico.log")).unwrap();
+        assert_eq!(content.lines().count(), 1, "{content}");
+        let v: serde_json::Value = serde_json::from_str(content.trim()).unwrap();
+        assert_eq!(v["kind"], "answer");
+        assert_eq!(v["end"], "done");
+        assert_eq!(v["http_status"], 200);
+        assert_eq!(v["model"], "test");
+        assert_eq!(v["image_sent"], false);
+        assert_eq!(v["ocr_chars"], 7); // «captura» de `do_answer`
+        assert!(v["origin"].as_str().unwrap().starts_with("http://127.0.0.1:"), "{v}");
+        assert!(!v["origin"].as_str().unwrap().contains("/v1"), "{v}");
+        for decoy in ["SECRETA", "Pregunta", "Respuesta", "captura", "diagnostico"] {
+            assert!(!content.contains(decoy), "el registro no debe contener «{decoy}»: {content}");
+        }
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn diagnostics_off_creates_no_log_file() {
+        let chat = fake_server(vec![(200, sse(vec![content_delta("hola")]))]);
+        let mut cfg = test_cfg(&format!("{}/v1", chat.base));
+        cfg.web_search = false;
+        cfg.diagnostics_log = false;
+        let (events, data) = run_in_unique_dir(cfg, &chat, None, "¿Hola?");
+        assert!(events.iter().any(|e| e == "done"), "{events:?}");
+        assert!(!data.join("diagnostico.log").exists());
         let _ = std::fs::remove_dir_all(&data);
     }
 }

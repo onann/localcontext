@@ -5,7 +5,7 @@ use windows::{
     Win32::{
         Foundation::*,
         Graphics::Gdi::*,
-        UI::{Controls::*, HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow}, Input::KeyboardAndMouse::*, Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass}, WindowsAndMessaging::*},
+        UI::{Controls::*, HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow}, Input::KeyboardAndMouse::*, Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass, ShellExecuteW}, WindowsAndMessaging::*},
     },
 };
 
@@ -18,6 +18,8 @@ const ID_NAV_CAPTURA: usize = 31;
 const ID_NAV_BUSQUEDA: usize = 32;
 const ID_VISION_ON: usize = 22;
 const ID_WEB_ON: usize = 23;
+const ID_DIAG_ON: usize = 24;
+const ID_DIAG_OPEN: usize = 25;
 /// Base de los botones de proveedor: interruptor = base + 3*i, subir =
 /// base + 3*i + 1, bajar = base + 3*i + 2, con `i` el índice inicial.
 /// Los ids se quedan con su botón al reordenar las tarjetas.
@@ -46,6 +48,7 @@ struct Ui {
     save_b: HWND,
     cancel_b: HWND,
     web_on: HWND,
+    diag_on: HWND,
     browser_search: HWND,
     language: HWND,
     note: HWND,
@@ -60,6 +63,7 @@ struct Ui {
     nav: [HWND; 3],
     vision_state: bool,
     web_state: bool,
+    diag_state: bool,
 }
 
 /// Rectángulo de diseño a 96 ppp: (x, y, ancho, alto) lógicos.
@@ -1186,6 +1190,13 @@ fn open_impl(owner: HWND, force_dpi: Option<u32>, offscreen: bool) {
             let _ = send(language, CB_ADDSTRING, 0, t.as_ptr() as isize);
         }
         let _ = send(language, CB_SETCURSEL, language_index(&cfg.ui_language), 0);
+        // Registro de diagnóstico: apagado por defecto, en esta sección
+        // porque también registra el método de captura.
+        let diag_on = child(w!("BUTTON"), crate::i18n::t_current(crate::i18n::Key::DiagLogOn), tab | BS_OWNERDRAW as u32, 0, ID_DIAG_ON, 200, 410, 500, 32);
+        c.push(diag_on);
+        help(c, crate::i18n::t_current(crate::i18n::Key::DiagLogHelp), 450, 500);
+        let diag_open = child(w!("BUTTON"), crate::i18n::t_current(crate::i18n::Key::DiagOpenLog), tab | BS_OWNERDRAW as u32, 0, ID_DIAG_OPEN, 200, 480, 160, 32);
+        c.push(diag_open);
         // Sección Búsqueda web: una tarjeta por proveedor, en el orden de
         // `cfg.search_providers`. El borrador vive en `PROVIDERS` hasta
         // «Guardar».
@@ -1271,7 +1282,7 @@ fn open_impl(owner: HWND, force_dpi: Option<u32>, offscreen: bool) {
         let note = child(w!("STATIC"), "", 0, 0, 0, 200, 538, 500, 20);
         let save_b = child(w!("BUTTON"), crate::i18n::t_current(crate::i18n::Key::SettingsSave), tab | (BS_OWNERDRAW as u32) | (BS_DEFPUSHBUTTON as u32), 0, IDOK.0 as usize, 522, 560, 84, 32);
         let cancel_b = child(w!("BUTTON"), crate::i18n::t_current(crate::i18n::Key::SettingsCancel), tab | BS_OWNERDRAW as u32, 0, IDCANCEL.0 as usize, 612, 560, 88, 32);
-        for h in [nav[0], nav[1], nav[2], reload_b, check, vision_on, web_on, save_b, cancel_b] {
+        for h in [nav[0], nav[1], nav[2], reload_b, check, vision_on, web_on, diag_on, diag_open, save_b, cancel_b] {
             let _ = SetWindowSubclass(h, Some(button_proc), 1, 0);
         }
         let provider_buttons: Vec<HWND> = PROVIDERS.with_borrow(|providers| {
@@ -1281,9 +1292,9 @@ fn open_impl(owner: HWND, force_dpi: Option<u32>, offscreen: bool) {
             let _ = SetWindowSubclass(h, Some(button_proc), 1, 0);
         }
         UI.set(Some(Ui {
-            hwnd, owner, endpoint, key, model, hotkey: hot, vision_on, check, reload_b, save_b, cancel_b, web_on,
+            hwnd, owner, endpoint, key, model, hotkey: hot, vision_on, check, reload_b, save_b, cancel_b, web_on, diag_on,
             browser_search, language, note, card,
-            dpi, font, small, bold, title_font, origin_font, section_font, nav, vision_state: cfg.use_vision, web_state: cfg.web_search,
+            dpi, font, small, bold, title_font, origin_font, section_font, nav, vision_state: cfg.use_vision, web_state: cfg.web_search, diag_state: cfg.diagnostics_log,
         }));
         SECTIONS.set(secs);
         CURRENT.set(SECTION_MODELO);
@@ -1367,6 +1378,7 @@ fn read(u: &Ui) -> Result<Config, (&'static str, usize, HWND)> {
     c.hotkey = window_text(u.hotkey).trim().into();
     c.use_vision = u.vision_state;
     c.web_search = u.web_state;
+    c.diagnostics_log = u.diag_state;
     c.browser_search_url = window_text(u.browser_search).trim().into();
     c.ui_language = language_value(send(u.language, CB_GETCURSEL, 0, 0)).into();
     if !c.set_api_key(window_text(u.key).trim()) {
@@ -1573,8 +1585,10 @@ fn draw_button(d: &DRAWITEMSTRUCT) {
             }
             return;
         }
-        if id == ID_VISION_ON || id == ID_WEB_ON {
-            let on = if let Some(u) = ui() { if id == ID_VISION_ON { u.vision_state } else { u.web_state } } else { false };
+        if id == ID_VISION_ON || id == ID_WEB_ON || id == ID_DIAG_ON {
+            let on = if let Some(u) = ui() {
+                if id == ID_VISION_ON { u.vision_state } else if id == ID_WEB_ON { u.web_state } else { u.diag_state }
+            } else { false };
             draw_toggle(d, on);
             return;
         }
@@ -1830,6 +1844,25 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                                 }
                             });
                             let _ = InvalidateRect(u.web_on, None, true);
+                        }
+                        x if x == ID_DIAG_ON => {
+                            UI.with_borrow_mut(|state| {
+                                if let Some(s) = state.as_mut() {
+                                    s.diag_state = !s.diag_state;
+                                }
+                            });
+                            let _ = InvalidateRect(u.diag_on, None, true);
+                        }
+                        x if x == ID_DIAG_OPEN => {
+                            // Abre el registro si existe; si está apagado
+                            // o aún no hay turnos, no hay nada que abrir.
+                            let path = crate::diag::path();
+                            if path.exists() {
+                                let w = crate::util::wide(&path.to_string_lossy());
+                                let _ = ShellExecuteW(None, w!("open"), PCWSTR(w.as_ptr()), None, None, SW_SHOWNORMAL);
+                            } else {
+                                set_note(&u, crate::i18n::t_current(crate::i18n::Key::DiagLogHelp), false);
+                            }
                         }
                         x if (ID_PROV_BASE..ID_PROV_BASE + 9).contains(&x) => {
                             let Some(pos) = provider_index_by_button(x) else { return LRESULT(0) };

@@ -65,6 +65,9 @@ struct State {
     /// Plazo tras soltar el botón: si el auxiliar no llega en 600 ms,
     /// se usa el `BitBlt` ya hecho.
     release_deadline: Option<Instant>,
+    /// Método de captura de esta selección (HDR si el auxiliar fusionó,
+    /// normal en otro caso, con el motivo).
+    capture: crate::image::CaptureInfo,
 }
 
 impl Drop for State {
@@ -114,7 +117,7 @@ pub fn open(owner: HWND) {
         let want_hdr = crate::hdr::monitor_infos().iter().any(|m| m.hdr);
         let font = make_font(15, system_dpi(), true);
         OWNER.set(owner);
-        STATE.set(Some(State { bright, back: None, font, origin: POINT { x, y }, start: None, sel: RECT::default(), helper: None, release_deadline: None }));
+        STATE.set(Some(State { bright, back: None, font, origin: POINT { x, y }, start: None, sel: RECT::default(), helper: None, release_deadline: None, capture: if want_hdr { crate::image::CaptureInfo::normal(None) } else { crate::image::CaptureInfo::normal(Some("no_hdr_monitor")) } }));
         let title_w = crate::util::wide(crate::i18n::t_current(crate::i18n::Key::SelectArea));
         match CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, CLASS, PCWSTR(title_w.as_ptr()), WS_POPUP, x, y, w, h, None, None, instance(), None) {
             Ok(hwnd) => {
@@ -123,11 +126,24 @@ pub fn open(owner: HWND) {
                 // que está debajo. Si la afinidad falla no se lanza
                 // el auxiliar y se queda el `BitBlt`.
                 let affinity_ok = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE).is_ok();
+                if want_hdr && !affinity_ok {
+                    STATE.with_borrow_mut(|s| {
+                        if let Some(s) = s.as_mut() {
+                            s.capture = crate::image::CaptureInfo::normal(Some("affinity_failed"));
+                        }
+                    });
+                }
                 if want_hdr && affinity_ok {
                     if let Some(helper) = crate::hdr_helper::HdrHelper::launch() {
                         STATE.with_borrow_mut(|s| {
                             if let Some(s) = s.as_mut() {
                                 s.helper = Some(helper);
+                            }
+                        });
+                    } else {
+                        STATE.with_borrow_mut(|s| {
+                            if let Some(s) = s.as_mut() {
+                                s.capture = crate::image::CaptureInfo::normal(Some("helper_launch_failed"));
                             }
                         });
                     }
@@ -142,7 +158,7 @@ pub fn open(owner: HWND) {
     }
 }
 
-fn finish(result: Option<Box<(Image, RECT)>>) {
+fn finish(result: Option<Box<(Image, RECT, crate::image::CaptureInfo)>>) {
     STATE.set(None);
     let p = result.map_or(std::ptr::null_mut(), Box::into_raw);
     unsafe {
@@ -358,7 +374,7 @@ fn point(l: LPARAM) -> POINT {
 }
 
 impl State {
-    fn crop(&mut self) -> Option<Box<(Image, RECT)>> {
+    fn crop(&mut self) -> Option<Box<(Image, RECT, crate::image::CaptureInfo)>> {
         let (bw, bh) = (self.bright.w, self.bright.h);
         let r = RECT { left: self.sel.left.max(0), top: self.sel.top.max(0), right: self.sel.right.min(bw), bottom: self.sel.bottom.min(bh) };
         let (w, h) = (r.right - r.left, r.bottom - r.top);
@@ -374,7 +390,7 @@ impl State {
         px.iter_mut().skip(3).step_by(4).for_each(|a| *a = 255);
         let o = self.origin;
         let screen = RECT { left: r.left + o.x, top: r.top + o.y, right: r.right + o.x, bottom: r.bottom + o.y };
-        Some(Box::new((Image { w: w as u32, h: h as u32, px }, screen)))
+        Some(Box::new((Image { w: w as u32, h: h as u32, px }, screen, self.capture)))
     }
 }
 
@@ -473,10 +489,12 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                             let (ox, oy) = (s.origin.x, s.origin.y);
                             crate::hdr_helper::merge_frames(&frames, s.bright.bytes(), bw, bh, ox, oy);
                             s.helper = None;
+                            s.capture = crate::image::CaptureInfo::hdr();
                             (s.release_deadline.is_some(), true, false)
                         }
                         Some(None) => {
                             s.helper = None;
+                            s.capture = crate::image::CaptureInfo::normal(Some("helper_failed"));
                             (s.release_deadline.is_some(), false, false)
                         }
                         None => {
@@ -485,6 +503,7 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                                 // auxiliar lo termina; se usa el
                                 // `BitBlt` ya hecho.
                                 s.helper = None;
+                                s.capture = crate::image::CaptureInfo::normal(Some("timeout"));
                                 (true, false, false)
                             } else {
                                 (false, false, true)

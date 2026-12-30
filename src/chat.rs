@@ -344,9 +344,9 @@ fn destroy_chat() {
 }
 
 /// Conversación nueva a partir de una captura, colocada junto a la selección.
-pub fn start(owner: HWND, img: Image, rect: RECT) {
+pub fn start(owner: HWND, img: Image, rect: RECT, capture: crate::image::CaptureInfo) {
     let cfg = Config::load();
-    open(owner, Conversation::new(), Arc::new(Shot::new(img)), Some(rect));
+    open(owner, Conversation::new(), Arc::new(Shot::new_with_capture(img, capture)), Some(rect));
     let auto = crate::i18n::effective_auto_prompt(&cfg);
     if !auto.trim().is_empty() {
         ask(auto, true);
@@ -1421,14 +1421,15 @@ fn refresh_text_copy_button() {
 
 fn launch_text_ai(shot: Arc<Shot>, id: String, cfg: Config, gen: usize, cancel: Arc<llm::Stop>, target: isize) {
     std::thread::spawn(move || {
-        let png = shot.text_png(&id);
+        let capture = shot.capture();
+        let (png, w, h, upscaled) = shot.text_png_info(&id);
         let emit = |e: TextEvent| unsafe {
             let p = Box::into_raw(Box::new((gen, e)));
             if PostMessageW(HWND(target as *mut _), WM_APP_TEXT_EVENT, WPARAM(0), LPARAM(p as isize)).is_err() {
                 drop(Box::from_raw(p));
             }
         };
-        crate::llm::transcribe_text(&cfg, &png, &cancel, &emit);
+        crate::llm::transcribe_text_info(&cfg, &png, &cancel, &emit, w, h, upscaled, capture);
     });
 }
 
@@ -3742,6 +3743,63 @@ mod tests {
                 drain_queue();
                 capture_png(hwnd, &dir.join(format!("text-seleccion-{name}dpi.png")));
             }
+            close_chat();
+        }
+        set_test_dpi(None);
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    /// Capturas del botón «Parar» en chat (mismo botón que «Enviar»,
+    /// ocupado) y en la vista de texto (en curso y detenida), en
+    /// `target/parar`: deterministas, sin lanzar peticiones reales.
+    #[ignore = "genera PNG de «Parar» en target/parar"]
+    #[test]
+    fn parar_screenshots() {
+        unsafe {
+            let _ = RegisterClassW(&WNDCLASSW {
+                lpfnWndProc: Some(wndproc),
+                hInstance: instance(),
+                hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+                lpszClassName: CLASS,
+                ..Default::default()
+            });
+        }
+        let _lock = crate::config::TEST_DATA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let data_dir = std::env::temp_dir().join(format!("localcompanion-parar-screenshots-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data_dir);
+        let _ = std::fs::create_dir_all(&data_dir);
+        std::env::set_var("LOCALCOMPANION_DATA", &data_dir);
+        crate::i18n::set_from_config_value("es");
+        let dir = std::path::Path::new("target/parar");
+        let ocr = "El precio es el mismo y no tienes que pagar por eso, porque la entrega y el servicio no están incluidos";
+        for (name, dpi) in [("96", 96u32), ("144", 144)] {
+            set_test_dpi(Some(dpi));
+            let mut conv = Conversation::new();
+            conv.ocr = Some(ocr.into());
+            conv.messages = vec![
+                msg("user", "¿Qué pone?", Vec::new()),
+                msg("assistant", "Es un texto en español.", Vec::new()),
+            ];
+            open(HWND::default(), conv, Arc::new(Shot::new(synthetic_image(480, 240))), None);
+            let hwnd = with(|c| c.hwnd).expect("ventana de chat de «Parar»");
+            unsafe {
+                let _ = SetWindowPos(hwnd, None, -2000, -2000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+            // Ocupado: el botón de «Enviar» pasa a «Parar».
+            with(|c| c.cancel = Some(Arc::new(crate::llm::Stop::new())));
+            refresh_send();
+            drain_queue();
+            assert_eq!(window_text(with(|c| c.send).expect("botón de envío")), crate::i18n::t_current(crate::i18n::Key::Stop));
+            capture_png(hwnd, &dir.join(format!("parar-chat-{name}dpi.png")));
+            // Vista de texto con la lectura en curso: «Parar» junto a «Copiar todo».
+            inject_text_view(text_view::AiState::Streaming("El precio es el mismo y no tienes que pagar por eso".into()), None, false, ocr);
+            drain_queue();
+            assert!(with(|c| c.text_stop_btn).is_some_and(|h| unsafe { IsWindowVisible(h).as_bool() }), "«Parar» debe verse en la vista de texto en curso");
+            capture_png(hwnd, &dir.join(format!("parar-texto-{name}dpi.png")));
+            // Detenida: se conserva lo escrito y se marca «Respuesta detenida».
+            inject_text_view(text_view::AiState::Stopped("El precio es el mismo y no tienes que pagar por eso".into()), None, false, ocr);
+            drain_queue();
+            capture_png(hwnd, &dir.join(format!("parar-texto-detenida-{name}dpi.png")));
             close_chat();
         }
         set_test_dpi(None);

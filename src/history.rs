@@ -112,6 +112,7 @@ pub fn purge() {
     purge_dir(&history_dir(), now());
     // Las trazas del arnés comparten la retención de 7 días.
     crate::trace::purge();
+    crate::diag::purge();
 }
 
 /// Borra lo que lleva más de 7 días sin actividad, incluidas capturas huérfanas.

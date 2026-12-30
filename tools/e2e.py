@@ -71,7 +71,7 @@ BM_GETCHECK=240;BM_SETCHECK=241;BM_CLICK=245
 PW_RENDERFULLCONTENT=2
 VK_DOWN=40;VK_ESCAPE=27;VK_LEFT=37;VK_RETURN=13;VK_RIGHT=39;VK_SHIFT=16;VK_UP=38
 SM_CXSCREEN=0;SM_CYSCREEN=1;SM_CXVIRTUALSCREEN=78;SM_CYVIRTUALSCREEN=79;SM_XVIRTUALSCREEN=76;SM_YVIRTUALSCREEN=77
-ID_CHECK=21;ID_SEND=10;ID_TRANSLATE=14;ID_SAVE=20;ID_SAVE_AS=21;ID_COPY_CAPTURE=22;ID_SELECT_TEXT=24;ID_TEXT_BACK=25;ID_TEXT_COPY_ALL=26
+ID_CHECK=21;ID_SEND=10;ID_TRANSLATE=14;ID_SAVE=20;ID_SAVE_AS=21;ID_COPY_CAPTURE=22;ID_SELECT_TEXT=24;ID_TEXT_BACK=25;ID_TEXT_COPY_ALL=26;ID_TEXT_STOP=28;ID_DIAG_ON=24;ID_DIAG_OPEN=25
 GW_OWNER=4;GW_CHILD=5;IDOK=1;IDCANCEL=2;GWL_STYLE=-16;GWLP_ID=-12
 WS_POPUP=0x80000000;WS_VISIBLE=0x10000000;WS_CHILD=0x40000000;WS_EX_TOOLWINDOW=0x00000080;WS_VSCROLL=0x200000
 BS_AUTOCHECKBOX=3;BS_TYPEMASK=0xF
@@ -970,6 +970,41 @@ try:
         if len(partes)==2 and partes[0].isdigit() and partes[1] in('Tavily','Firecrawl','Camofox'):heads.append(c)
     heads.sort(key=top_of)
     check('ajustes: orden de buscadores conservado al reabrir',[txt(h) for h in heads]==['1. Tavily','2. Camofox','3. Firecrawl'],str([txt(h) for h in heads]))
+    # Registro de diagnóstico: interruptor en Captura, apagado por
+    # defecto; al activar y guardar, el config lo refleja.
+    nav_b=by_text(st,'Button','Captura');u.PostMessageW(st,WM_COMMAND,31,nav_b);time.sleep(.3)
+    diag_btn=next((c for c in children(st,'Button') if u.GetDlgCtrlID(c)==ID_DIAG_ON),None)
+    check('diagnóstico: interruptor localizado en Captura',bool(diag_btn))
+    if diag_btn:u.PostMessageW(st,WM_COMMAND,BN_CLICKED<<16|ID_DIAG_ON,diag_btn)
+    u.PostMessageW(st,WM_COMMAND,1,by_text(st,'Button','Guardar'))
+    check('diagnóstico: Guardar cierra Ajustes',wait(lambda:not find_one('LocalCompanionSettings')))
+    check('diagnóstico: Guardar guarda diagnostics_log',read_cfg().get('diagnostics_log') is True,read_cfg())
+    app.kill();wait(lambda:app.poll() is not None)
+    conf('vis',diagnostics_log=True);app=subprocess.Popen([exe],env={**os.environ,'LOCALCOMPANION_DATA':data})
+    capture();check('diagnóstico: respuesta con registro activo',wait(lambda:idle()))
+    diag_path=os.path.join(data,'diagnostico.log')
+    def diag_last():
+        try:
+            lines=[l for l in open(diag_path,encoding='utf-8').read().splitlines() if l.strip()]
+            return json.loads(lines[-1]) if lines else None
+        except Exception:return None
+    check('diagnóstico: diagnostico.log con una línea JSON',wait(lambda:bool(diag_last())),diag_path)
+    rec=diag_last() or {}
+    check('diagnóstico: línea con kind/end/http_status y sin contenido',rec.get('kind')=='answer' and rec.get('end')=='done' and rec.get('http_status')==200 and 'Seat Ibiza' not in open(diag_path,encoding='utf-8').read() and '/v1' not in rec.get('origin',''),str(rec))
+    # Parar en la vista de texto: con 'slow' la lectura tarda; el
+    # botón «Parar» cierra la conexión y conserva lo leído.
+    conf('slow');capture()
+    check('texto Parar: captura lista',wait(lambda:idle() and sel_text_btn() and u.IsWindowEnabled(sel_text_btn())))
+    n=len(reqs);u.PostMessageW(chat(),WM_COMMAND,BN_CLICKED<<16|ID_SELECT_TEXT,sel_text_btn())
+    stop_btn=wait(lambda:next((c for c in children(chat(),'Button') if u.GetDlgCtrlID(c)==ID_TEXT_STOP and u.IsWindowVisible(c)),None))
+    check('texto Parar: botón Parar visible en lectura',bool(stop_btn))
+    if stop_btn:
+        u.PostMessageW(chat(),WM_COMMAND,BN_CLICKED<<16|ID_TEXT_STOP,stop_btn)
+        check('texto Parar: marca «Respuesta detenida»',wait(lambda:'Respuesta detenida' in text_view_text()),text_view_text())
+        check('texto Parar: conexión cerrada',wait(lambda:reqs[-1:] == ['closed']))
+    # Con diagnostics_log ausente (defecto), un turno no añade líneas.
+    before=diag_last()
+    conf('vis');capture();check('diagnóstico apagado: turno sin registro',wait(lambda:idle()) and diag_last()==before)
 finally:
     # También se llega aquí si capture() detecta la sesión bloqueada a
     # mitad de la prueba: ningún proceso de prueba debe quedar vivo.

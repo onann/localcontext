@@ -159,6 +159,29 @@ pub fn text_upscale_factor(w: u32, h: u32) -> u32 {
 /// La imagen sin comprimir solo se guarda mientras puede hacer falta a
 /// tamaño completo: en cuanto existe el PNG (y el OCR, si hizo falta) se
 /// libera y todo lo demás trabaja desde el PNG.
+/// Método con el que se tomó la captura: `hdr` si el auxiliar HDR
+/// fusionó los tonos altos, `normal` si se quedó el `BitBlt`. Solo
+/// metadatos para el registro de diagnóstico.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct CaptureInfo {
+    pub method: &'static str,
+    pub fallback_reason: Option<&'static str>,
+}
+
+impl CaptureInfo {
+    pub fn hdr() -> Self {
+        Self { method: "hdr", fallback_reason: None }
+    }
+
+    pub fn normal(reason: Option<&'static str>) -> Self {
+        Self { method: "normal", fallback_reason: reason }
+    }
+
+    pub(crate) fn unknown() -> Self {
+        Self { method: "normal", fallback_reason: Some("unknown") }
+    }
+}
+
 pub struct Shot {
     /// En `Arc` para que el hilo de `preserve_full_async` suelte la
     /// imagen (deje `None`) en cuanto el `-full.png` está escrito, sin
@@ -172,6 +195,7 @@ pub struct Shot {
     /// Guardado en curso lanzado por `preserve_full_async`; `None` si no
     /// hay ninguno. Solo se une una vez, desde `wait_preserve`.
     pending: Mutex<Option<std::thread::JoinHandle<()>>>,
+    capture: CaptureInfo,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -184,12 +208,21 @@ enum FullState {
 
 impl Shot {
     pub fn new(img: Image) -> Self {
+        Self::new_with_capture(img, CaptureInfo::unknown())
+    }
+
+    pub fn new_with_capture(img: Image, capture: CaptureInfo) -> Self {
         Self {
             img: Arc::new(Mutex::new(Some(Arc::new(img)))),
             png: OnceLock::new(),
             full: Arc::new(Mutex::new(FullState::Unknown)),
             pending: Mutex::new(None),
+            capture,
         }
+    }
+
+    pub fn capture(&self) -> CaptureInfo {
+        self.capture
     }
 
     /// Conserva el original a tamaño completo en `dest` si supera
@@ -347,6 +380,7 @@ impl Shot {
     /// disco si ya se liberó, y como último recurso el PNG reducido. Solo
     /// amplía las pequeñas (`text_upscale_factor`); las grandes se
     /// ajustan a `MAX_SEND` igual que `png()`, sin ampliación bicúbica.
+    #[cfg(test)]
     pub fn text_png(&self, id: &str) -> Vec<u8> {
         if let Some(img) = self.img_arc() {
             return self.upscaled_from(&img);
@@ -368,6 +402,35 @@ impl Shot {
             return img.fit(MAX_SEND, MAX_SEND).to_png();
         }
         img.upscaled_bicubic(img.w * f, img.h * f).to_png()
+    }
+
+    /// Como `text_png`, pero devuelve también el tamaño resultante y si
+    /// se amplió, para el registro de diagnóstico.
+    pub fn text_png_info(&self, id: &str) -> (Vec<u8>, u32, u32, bool) {
+        let from = |img: &Image| {
+            let f = text_upscale_factor(img.w, img.h);
+            let (w, h) = if f <= 1 {
+                let fitted = img.fit(MAX_SEND, MAX_SEND);
+                (fitted.w, fitted.h)
+            } else {
+                (img.w * f, img.h * f)
+            };
+            (self.upscaled_from(img), w, h, f > 1)
+        };
+        if let Some(img) = self.img_arc() {
+            return from(&img);
+        }
+        if let Ok(bytes) = fs::read(crate::history::full_path(id)) {
+            if let Ok(img) = Image::from_png(&bytes) {
+                return from(&img);
+            }
+        }
+        if let Ok(img) = Image::from_png(self.png()) {
+            return from(&img);
+        }
+        let png = self.png().to_vec();
+        let (w, h) = Image::from_png(&png).map(|i| (i.w, i.h)).unwrap_or((0, 0));
+        (png, w, h, false)
     }
 
     /// Imagen ajustada para miniatura: desde la captura si existe, desde

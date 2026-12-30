@@ -105,6 +105,7 @@ El chat de abajo usa capturas ficticias dibujadas por código, con respuestas co
 | Enlaces del modelo | Tu navegador predeterminado | Solo al pulsar |
 | Historial y capturas | Localmente, en `%LOCALAPPDATA%\LocalCompanion` (o `LOCALCOMPANION_DATA`) | Se borran a los 7 días |
 | Claves de API | Guardadas cifradas con DPAPI, solo descifrables por tu usuario de Windows | — |
+| Registro de diagnóstico (`diagnostics_log`, Ajustes > Captura, apagado por defecto) | Localmente, en la carpeta de datos (`diagnostico.log`): una línea JSON por turno con metadatos — modelo, si se envió imagen y su tamaño, método de captura, código HTTP y tiempos. Nunca capturas, textos reconocidos, preguntas, respuestas, consultas, títulos de ventana, claves ni cabeceras. Rota a 1 MB, caduca a los 7 días y se borra con el historial | Solo si está activado |
 
 Guardar y copiar siempre usan el tamaño original, no la versión reducida para el modelo. La imagen que se envía al modelo se reduce a un máximo de 1568 px de lado.
 

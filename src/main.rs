@@ -3,6 +3,7 @@
 mod capture_io;
 mod chat;
 mod config;
+mod diag;
 #[cfg(test)]
 mod eval;
 mod harness;
@@ -231,6 +232,7 @@ unsafe fn menu(hwnd: HWND) {
                 chat::forget();
                 history::clear();
                 trace::clear();
+                crate::diag::clear();
             }
         }
         menu::ID_EXIT => {
@@ -263,8 +265,8 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             WM_APP_SHOT => {
                 let restore = CHAT_WAS_VISIBLE.replace(false);
                 if lp.0 != 0 {
-                    let (img, rect) = *Box::from_raw(lp.0 as *mut (image::Image, RECT));
-                    chat::start(hwnd, img, rect);
+                    let (img, rect, capture) = *Box::from_raw(lp.0 as *mut (image::Image, RECT, image::CaptureInfo));
+                    chat::start(hwnd, img, rect, capture);
                 } else if restore {
                     chat::show(true);
                 } else {

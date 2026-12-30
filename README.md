@@ -105,6 +105,7 @@ The chat below uses fictional captures drawn by code, with short answers. To tra
 | Links from the model | Your default browser | Only when you click |
 | History and captures | Locally, in `%LOCALAPPDATA%\LocalCompanion` (or `LOCALCOMPANION_DATA`) | Deleted after 7 days |
 | API keys | Stored encrypted with DPAPI, decryptable only by your Windows user | — |
+| Diagnostics log (`diagnostics_log`, Settings > Capture, off by default) | Locally, in the data folder (`diagnostico.log`): one JSON line per turn with metadata only — model, whether an image was sent and its size, capture method, HTTP status and timings. Never captures, recognized text, questions, answers, queries, window titles, keys or headers. Rotates at 1 MB, expires after 7 days and is deleted with the history | Only when enabled |
 
 Saving and copying always use the original size, not the version reduced for the model. The image sent to the model is reduced to at most 1568 px on its longest side.
 

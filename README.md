@@ -34,6 +34,7 @@
 - **It converses, not just describes**: ask a follow-up in the same chat.
 - **Works without vision**: text models get local Windows OCR instead of the image. The first capture checks by itself whether the model sees images and remembers the result for that endpoint and model, instead of trusting what the server declares; if it does not see, OCR is used.
 - **Select text**: with a capture open, the **Select text** button shows the text read locally with Windows OCR first, and the AI reading below it when the model sees images. It is read-only, with **Copy all** and **Back**; nothing goes into the chat or the history.
+- **HDR captures**: on a monitor with HDR enabled, the capture merges frames from an auxiliary process so scRGB content keeps its tones. If the auxiliary process cannot start or fails, if the selector cannot be excluded from the capture, or if the deadline runs out, it falls back to a plain `BitBlt` capture. Without an HDR monitor, `BitBlt` is used directly.
 
 ## Quick start
 
@@ -55,6 +56,12 @@ There is no prebuilt binary yet: build it from source.
    Without `--mmproj` the model is text-only and OCR is used. In Settings → Model, set the address (default `http://127.0.0.1:9931/v1`) and the model name. Vision is not taken on trust from the server: the first capture probes it and remembers the result, and OCR is used when the model does not see images.
 
 3. **Capture.** Press `Ctrl+Shift+Space`, drag a rectangle and release. The app appears in the system tray.
+
+## Several consultations
+
+Each capture opens its own window, placed diagonally so it does not cover the title bar of the previous one. While you select the next area, the open windows (and Settings) are hidden so they do not appear in the capture; on success they return behind the new window, in the order they had, without taking focus, and if you cancel they return as they were. At most **8 consultations** can be open at once: with 8 open, a new capture is refused until you close one.
+
+From the tray menu, **Open consultations** lists the open ones so you can bring any forward, and **Close all** closes them all; the history is kept, and at most one window is kept hidden and reusable. A left click on the tray icon brings the most recently used consultation forward, or starts a capture if none is open; a right click opens the menu. **Stop** stops only the answer (or the text reading) of the window where you press it, keeping what was already written; the other consultations keep going.
 
 ## Use cases
 

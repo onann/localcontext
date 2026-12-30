@@ -34,6 +34,7 @@
 - **Conversa, no solo describe**: haz una pregunta de seguimiento en la misma conversación.
 - **Funciona sin visión**: los modelos de solo texto reciben el texto extraído con el OCR de Windows, en local. La primera captura comprueba por sí sola si el modelo ve imágenes y recuerda el resultado para ese endpoint y modelo, en lugar de fiarse de lo que declara el servidor; si no ve, se usa el OCR.
 - **Seleccionar texto**: con una captura abierta, el botón «Seleccionar texto» muestra el texto leído en local con el OCR de Windows primero, y debajo la lectura de la IA cuando el modelo ve imágenes. Es de solo lectura, con «Copiar todo» y «Volver»; nada entra en el chat ni en el historial.
+- **Capturas HDR**: en un monitor con HDR activado, la captura fusiona imágenes de un proceso auxiliar para que el contenido scRGB conserve sus tonos. Si el proceso auxiliar no arranca o falla, si el selector no se puede excluir de la captura o si se agota el plazo, se usa una captura `BitBlt` sencilla. Sin un monitor HDR, `BitBlt` se usa directamente.
 
 ## Inicio rápido
 
@@ -55,6 +56,12 @@ Aún no hay binario compilado listo: se compila desde el código.
    Sin `--mmproj`, el modelo es de solo texto y se usa el OCR. En Ajustes → Modelo, indica la dirección (por defecto `http://127.0.0.1:9931/v1`) y el nombre del modelo. La visión no se da por hecha según lo que declare el servidor: la primera captura la comprueba y recuerda el resultado, y si el modelo no ve imágenes se usa el OCR.
 
 3. **Capturar.** Pulsa `Ctrl+Shift+Space`, arrastra un rectángulo y suelta. La app aparece en la bandeja de Windows.
+
+## Varias consultas
+
+Cada captura abre su propia ventana, desplazada en diagonal para no tapar la barra de título de la anterior. Mientras seleccionas la siguiente zona, las ventanas abiertas (y Ajustes) se ocultan para que no salgan en la captura; si la captura es correcta vuelven detrás de la nueva, en el orden que tenían y sin tomar el foco, y si cancelas vuelven como estaban. Pueden estar abiertas como máximo **8 consultas**: con 8 abiertas, una captura nueva se rechaza hasta que cierres una.
+
+En el menú de la bandeja, «Consultas abiertas» lista las abiertas para traer cualquiera al frente, y «Cerrar todas» cierra todas; el historial se conserva y como mucho queda una ventana oculta reutilizable. Un clic izquierdo en el icono de la bandeja trae al frente la consulta usada más recientemente, o empieza una captura si no hay ninguna abierta; un clic derecho abre el menú. «Parar» detiene solo la respuesta (o la lectura de texto) de la ventana en la que se pulsa, conservando lo ya escrito; las demás consultas siguen.
 
 ## Casos de uso
 

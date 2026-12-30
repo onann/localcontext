@@ -50,6 +50,10 @@ defecto de la tabla.
   en `vision_checked` por `endpoint|modelo`; ese resultado manda sobre
   lo declarado y se puede re-comprobar en Ajustes con «Comprobar». Si
   el modelo no ve, se envía el texto del OCR.
+- «Seleccionar texto» muestra, para la captura actual, primero el OCR
+  de Windows en local y, si el modelo ve imágenes y `use_vision` está
+  activo, la lectura de la IA debajo; se puede copiar todo sin abrir
+  el chat ni tocar el historial. No se guarda nada en disco.
 - «Guardar» escribe con nombre `Captura AAAA-MM-DD HH.MM.SS.png` y sin
   sobrescribir nunca; «Guardar como…» abre el diálogo nativo y puede fijar
   `save_dir` como carpeta por defecto.

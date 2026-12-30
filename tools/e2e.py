@@ -71,7 +71,7 @@ BM_GETCHECK=240;BM_SETCHECK=241;BM_CLICK=245
 PW_RENDERFULLCONTENT=2
 VK_DOWN=40;VK_ESCAPE=27;VK_LEFT=37;VK_RETURN=13;VK_RIGHT=39;VK_SHIFT=16;VK_UP=38
 SM_CXSCREEN=0;SM_CYSCREEN=1;SM_CXVIRTUALSCREEN=78;SM_CYVIRTUALSCREEN=79;SM_XVIRTUALSCREEN=76;SM_YVIRTUALSCREEN=77
-ID_CHECK=21;ID_SEND=10;ID_TRANSLATE=14;ID_SAVE=20;ID_SAVE_AS=21;ID_COPY_CAPTURE=22
+ID_CHECK=21;ID_SEND=10;ID_TRANSLATE=14;ID_SAVE=20;ID_SAVE_AS=21;ID_COPY_CAPTURE=22;ID_SELECT_TEXT=24;ID_TEXT_BACK=25;ID_TEXT_COPY_ALL=26
 GW_OWNER=4;GW_CHILD=5;IDOK=1;IDCANCEL=2;GWL_STYLE=-16;GWLP_ID=-12
 WS_POPUP=0x80000000;WS_VISIBLE=0x10000000;WS_CHILD=0x40000000;WS_EX_TOOLWINDOW=0x00000080;WS_VSCROLL=0x200000
 BS_AUTOCHECKBOX=3;BS_TYPEMASK=0xF
@@ -547,6 +547,14 @@ def sel_btn_hwnd():
 # crear; layout() lo muestra solo cuando el OCR detecta otro idioma.
 tr_btn=lambda:by_text(chat(),'Button','Traducir')
 tr_visible=lambda:bool(tr_btn()) and u.IsWindowVisible(tr_btn())
+# «Seleccionar texto» (ID_SELECT_TEXT=24, src/chat.rs): sustituye la
+# vista de conversación por el RichEdit plano (el segundo RICHEDIT50W
+# del chat). «Volver» (25) y «Copiar todo» (26) viven en esa vista.
+sel_text_btn=lambda:by_text(chat(),'Button','Seleccionar texto')
+def richedits(h):return children(h,'RICHEDIT50W')
+text_view_hwnd=lambda:richedits(chat())[1] if len(richedits(chat()))>1 else None
+text_view_visible=lambda:bool(text_view_hwnd()) and u.IsWindowVisible(text_view_hwnd())
+text_view_text=lambda:txt(text_view_hwnd()) if text_view_hwnd() else ''
 def set_selection(cpmin,cpmax):
     return u.SendMessageW(u.FindWindowExW(chat(),None,'RICHEDIT50W',None),EM_SETSEL,cpmin,cpmax)
 class MENUITEMINFOW(C.Structure):
@@ -816,6 +824,21 @@ try:
         tk2.kill()
     # (d) Texto español: el botón no aparece.
     conf('vis');capture();check('español: no aparece «Traducir»',wait(lambda:idle() and not tr_visible()) and not tr_visible(),view())
+    # (e) «Seleccionar texto»: la vista sustituye a la conversación sin
+    # tocarla (borrador incluido); la petición a la IA va sin tools y
+    # con SIN_TEXTO, y «Volver» restaura la conversación intacta.
+    conf('vis');capture();check('texto: captura lista para seleccionar',wait(lambda:idle() and sel_text_btn() and u.IsWindowEnabled(sel_text_btn())))
+    u.SendMessageW(inp(),WM_SETTEXT,0,C.create_unicode_buffer('borrador ficticio'))
+    view_before=view();n=len(reqs)
+    u.PostMessageW(chat(),WM_COMMAND,BN_CLICKED<<16|ID_SELECT_TEXT,sel_text_btn())
+    check('texto: la vista sustituye a la conversación',wait(lambda:text_view_visible() and not u.IsWindowVisible(inp())))
+    check('texto: petición de lectura sin tools y con SIN_TEXTO',wait(lambda:len(reqs)>n and 'tools' not in reqs[-1] and 'SIN_TEXTO' in json.dumps(reqs[-1])) and 'tools' not in reqs[-1] and 'SIN_TEXTO' in json.dumps(reqs[-1]),reqs[n:] if len(reqs)>n else 'sin petición')
+    check('texto: la lectura de la IA aparece rotulada',wait(lambda:'Lectura de la IA' in text_view_text() and 'Seat Ibiza' in text_view_text()),text_view_text())
+    check('texto: «SIN_TEXTO» no se ve nunca',wait(lambda:'Lectura de la IA' in text_view_text()) and 'SIN_TEXTO' not in text_view_text(),text_view_text())
+    u.PostMessageW(chat(),WM_COMMAND,BN_CLICKED<<16|ID_TEXT_COPY_ALL,by_text(chat(),'Button','Copiar todo'))
+    check('texto: «Copiar todo» no sale de la vista',wait(lambda:text_view_visible()))
+    u.PostMessageW(chat(),WM_COMMAND,BN_CLICKED<<16|ID_TEXT_BACK,by_text(chat(),'Button','Volver'))
+    check('texto: «Volver» restaura conversación y borrador',wait(lambda:u.IsWindowVisible(inp())) and view()==view_before and txt(inp())=='borrador ficticio',view())
     conf('vs');capture();check('respuesta con enlace de palabra clave',wait(lambda:'Visual Studio' in view() and idle()),view())
     # El destino del enlace «Visual Studio» no se lee aquí (callback
     # EDITSTREAM entre procesos); lo cubre el test de Rust citado arriba.

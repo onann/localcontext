@@ -5,9 +5,10 @@ use crate::{
     history::{image_path, Conversation, Message},
     image::{Image, Shot},
     links,
-    llm::{self, Event},
+    llm::{self, Event, TextEvent},
     markdown as md,
     theme,
+    text_view,
     util::*,
 };
 use std::{
@@ -43,6 +44,9 @@ const ID_ENABLE_VISION: usize = 23;
 const ID_SAVE: usize = 20;
 const ID_SAVE_AS: usize = 21;
 const ID_COPY_CAPTURE: usize = 22;
+const ID_SELECT_TEXT: usize = 24;
+const ID_TEXT_BACK: usize = 25;
+const ID_TEXT_COPY_ALL: usize = 26;
 /// OCR de fondo para el botón «Traducir» (LPARAM: `Box<String>`).
 const WM_APP_OCR_DETECTED: u32 = WM_APP + 8;
 const ID_MENU_SEARCH: usize = 100;
@@ -105,6 +109,16 @@ struct Chat {
     save_btn: HWND,
     save_as_btn: HWND,
     copy_btn: HWND,
+    select_text_btn: HWND,
+    /// Vista «Seleccionar texto» (RichEdit plano de solo lectura).
+    text_view: HWND,
+    text_back_btn: HWND,
+    text_copy_btn: HWND,
+    /// Estado de la vista de texto si está abierta y su cancelación.
+    text_state: Option<text_view::State>,
+    text_gen: usize,
+    text_cancel: Option<Arc<AtomicBool>>,
+    text_active: bool,
     /// Diálogo «Guardar como…» abierto: no se abre un segundo.
     dialog_open: bool,
     /// «Traducir» visible solo si el OCR de la captura es otro idioma.
@@ -232,6 +246,8 @@ fn show_chat() {
 }
 
 fn hide_chat() {
+    cancel_text_reading();
+    with(|c| c.text_active = false);
     hide_selection_button();
     let Some((hwnd, input, shot, busy)) = with(|c| (c.hwnd, c.input, c.shot.clone(), c.cancel.is_some())) else { return };
     let draft = window_text(input);
@@ -276,6 +292,9 @@ fn hide_still_idle() -> bool {
 
 fn destroy_chat() {
     let Some(chat) = CHAT.with(|c| c.try_borrow_mut().ok()?.take()) else { return };
+    if let Some(f) = &chat.text_cancel {
+        f.store(true, Ordering::Relaxed);
+    }
     let (hwnd, fonts) = (chat.hwnd, [chat.font, chat.small]);
     unsafe {
         let mut rect = RECT::default();
@@ -331,6 +350,8 @@ pub fn resume(owner: HWND, conv: Conversation) {
 }
 
 fn open(owner: HWND, conv: Conversation, shot: Arc<Shot>, near: Option<RECT>) {
+    cancel_text_reading();
+    with(|c| c.text_active = false);
     stop();
     if with(|_| ()).is_none() && create(owner, &conv).is_none() {
         return;
@@ -471,18 +492,41 @@ fn create(owner: HWND, conv: &Conversation) -> Option<()> {
         let save_btn = child(w!("BUTTON"), PCWSTR(save_w.as_ptr()), WS_TABSTOP.0 | BS_OWNERDRAW as u32, ID_SAVE).ok()?;
         let save_as_btn = child(w!("BUTTON"), PCWSTR(save_as_w.as_ptr()), WS_TABSTOP.0 | BS_OWNERDRAW as u32, ID_SAVE_AS).ok()?;
         let copy_btn = child(w!("BUTTON"), PCWSTR(copy_w.as_ptr()), WS_TABSTOP.0 | BS_OWNERDRAW as u32, ID_COPY_CAPTURE).ok()?;
+        // Ocultos hasta abrir la vista de texto: sin WS_VISIBLE.
+        let text_view = CreateWindowExW(
+            WINDOW_EX_STYLE(0), w!("RICHEDIT50W"), w!(""),
+            WINDOW_STYLE(WS_CHILD.0 | WS_VSCROLL.0 | (ES_MULTILINE | ES_READONLY) as u32), 0, 0, 10, 10, hwnd, None, instance(), None,
+        ).ok()?;
+        let back_w = crate::util::wide(crate::i18n::t_current(crate::i18n::Key::TextBack));
+        let copy_all_w = crate::util::wide(crate::i18n::t_current(crate::i18n::Key::TextCopyAll));
+        let text_back_btn = CreateWindowExW(
+            WINDOW_EX_STYLE(0), w!("BUTTON"), PCWSTR(back_w.as_ptr()),
+            WINDOW_STYLE(WS_CHILD.0 | BS_OWNERDRAW as u32), 0, 0, 10, 10, hwnd, HMENU(ID_TEXT_BACK as *mut _), instance(), None,
+        ).ok()?;
+        let text_copy_btn = CreateWindowExW(
+            WINDOW_EX_STYLE(0), w!("BUTTON"), PCWSTR(copy_all_w.as_ptr()),
+            WINDOW_STYLE(WS_CHILD.0 | BS_OWNERDRAW as u32), 0, 0, 10, 10, hwnd, HMENU(ID_TEXT_COPY_ALL as *mut _), instance(), None,
+        ).ok()?;
+        let select_text_w = crate::util::wide(crate::i18n::t_current(crate::i18n::Key::SelectText));
+        let select_text_btn = child(w!("BUTTON"), PCWSTR(select_text_w.as_ptr()), WS_TABSTOP.0 | BS_OWNERDRAW as u32, ID_SELECT_TEXT).ok()?;
         let _ = SetWindowTheme(view, w!("DarkMode_Explorer"), None);
+        let _ = SetWindowTheme(text_view, w!("DarkMode_Explorer"), None);
         let _ = SetWindowSubclass(input, Some(input_proc), 1, 0);
         let _ = SetWindowSubclass(view, Some(view_proc), 1, 0);
+        let _ = SetWindowSubclass(text_view, Some(text_view_proc), 1, 0);
         send(view, EM_SETBKGNDCOLOR, 0, BG.0 as isize);
         send(view, EM_EXLIMITTEXT, 0, 16 << 20);
         // Sin detección automática: los enlaces son solo los campos propios.
         send(view, EM_AUTOURLDETECT, 0, 0);
         send(view, EM_SETEVENTMASK, 0, (ENM_LINK | ENM_SELCHANGE | ENM_SCROLL) as isize);
+        send(text_view, EM_SETBKGNDCOLOR, 0, BG.0 as isize);
+        send(text_view, EM_EXLIMITTEXT, 0, 16 << 20);
+        send(text_view, EM_AUTOURLDETECT, 0, 0);
 
         CHAT.set(Some(Chat {
             hwnd, owner, view, input, send: send_b, again, sel_btn, translate_btn, enable_btn,
-            save_btn, save_as_btn, copy_btn, dialog_open: false,
+            save_btn, save_as_btn, copy_btn, select_text_btn, text_view, text_back_btn, text_copy_btn,
+            text_state: None, text_gen: 0, text_cancel: None, text_active: false, dialog_open: false,
             translate_visible: false, translate_used: false, translate_text: String::new(),
             enable_visible: false, pending_vision_off: None, pending_vision_off_suggestion: None,
             font: HFONT::default(), small: HFONT::default(),
@@ -555,6 +599,7 @@ struct Areas {
     save: RECT,
     save_as: RECT,
     copy: RECT,
+    select_text: RECT,
     view: RECT,
     status: RECT,
     again: RECT,
@@ -576,11 +621,12 @@ fn areas(hwnd: HWND) -> Areas {
     let row = RECT { left: l, top: panel.top - s(36), right: r, bottom: panel.top - s(8) };
     let (save, save_as, copy) = capture_button_rects(l, dpi);
     Areas {
-        thumb: RECT { left: l, top: s(46), right: r, bottom: s(166) },
+        thumb: RECT { left: l, top: s(82), right: r, bottom: s(202) },
         save,
         save_as,
         copy,
-        view: RECT { left: l, top: s(174), right: r, bottom: (row.top - s(6)).max(s(175)) },
+        select_text: text_view::select_text_rect(l, dpi),
+        view: RECT { left: l, top: s(210), right: r, bottom: (row.top - s(6)).max(s(211)) },
         status: RECT { right: r - s(120), ..row },
         again: RECT { left: r - s(112), ..row },
         // A la izquierda de «Nueva captura», sin solaparse a ningún DPI.
@@ -613,8 +659,9 @@ fn capture_button_width(text: &str, dpi: u32) -> i32 {
 }
 
 /// Fila de captura ENCIMA de la foto: botones `s(10)`–`s(38)`, hueco 8,
-/// alineada a la izquierda desde `l`. La foto va en `s(46)`–`s(166)`
-/// (120 px) y la vista empieza en `s(174)`, sin solapes a ningún DPI.
+/// alineada a la izquierda desde `l`. «Seleccionar texto» va en la fila
+/// siguiente (`s(46)`–`s(74)`), la foto en `s(82)`–`s(202)` (120 px) y
+/// la vista empieza en `s(210)`, sin solapes a ningún DPI.
 fn capture_button_rects(l: i32, dpi: u32) -> (RECT, RECT, RECT) {
     let s = |v| scale(v, dpi);
     let (top, bottom) = (s(10), s(38));
@@ -638,16 +685,35 @@ fn drawn_thumb_rect(area: RECT, w: i32, h: i32) -> RECT {
 }
 
 fn layout() {
-    let Some((hwnd, kids, visible, enable_visible)) = with(|c| {
+    let Some((hwnd, kids, visible, enable_visible, text_active)) = with(|c| {
         (
             c.hwnd,
-            [c.view, c.input, c.send, c.again, c.translate_btn, c.save_btn, c.save_as_btn, c.copy_btn, c.enable_btn],
+            [c.view, c.input, c.send, c.again, c.translate_btn, c.save_btn, c.save_as_btn, c.copy_btn, c.enable_btn, c.select_text_btn],
             c.translate_visible,
             c.enable_visible,
+            c.text_active,
         )
     }) else { return };
+    if text_active {
+        let Some((tv, back, copy)) = with(|c| (c.text_view, c.text_back_btn, c.text_copy_btn)) else { return };
+        let mut c = RECT::default();
+        unsafe { let _ = GetClientRect(hwnd, &mut c); }
+        let (v, b, cp) = text_view::text_layout_measured(c, dpi_of(hwnd));
+        for (h, r) in [(tv, v), (back, b), (copy, cp)] {
+            unsafe {
+                let _ = SetWindowPos(h, None, r.left, r.top, (r.right - r.left).max(1), (r.bottom - r.top).max(1), SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            }
+        }
+        unsafe {
+            for h in kids {
+                let _ = ShowWindow(h, SW_HIDE);
+            }
+        }
+        hide_selection_button();
+        return;
+    }
     let a = areas(hwnd);
-    for (h, r) in kids.into_iter().zip([a.view, a.input, a.send, a.again, a.translate, a.save, a.save_as, a.copy, a.translate]) {
+    for (h, r) in kids.into_iter().zip([a.view, a.input, a.send, a.again, a.translate, a.save, a.save_as, a.copy, a.translate, a.select_text]) {
         unsafe {
             let _ = SetWindowPos(h, None, r.left, r.top, (r.right - r.left).max(1), (r.bottom - r.top).max(1), SWP_NOZORDER | SWP_NOACTIVATE);
         }
@@ -655,6 +721,13 @@ fn layout() {
     unsafe {
         let _ = ShowWindow(kids[4], if visible { SW_SHOWNORMAL } else { SW_HIDE });
         let _ = ShowWindow(kids[8], if enable_visible { SW_SHOWNORMAL } else { SW_HIDE });
+    }
+    if let Some([tv, back, copy]) = with(|c| [c.text_view, c.text_back_btn, c.text_copy_btn]) {
+        unsafe {
+            for h in [tv, back, copy] {
+                let _ = ShowWindow(h, SW_HIDE);
+            }
+        }
     }
     hide_selection_button();
 }
@@ -687,6 +760,8 @@ fn text_end(view: HWND) -> i32 {
     send(view, EM_SETEVENTMASK, 0, mask);
     end
 }
+
+pub(crate) fn text_end_raw_pub(view: HWND) -> i32 { text_end_raw(view) }
 
 /// Sustituye lo que hay desde `start` por `body` (RTF), sin mover al usuario si ha subido a leer.
 /// La máscara de eventos se suspende durante la sustitución y el botón
@@ -1073,8 +1148,9 @@ fn set_status(s: &str) {
 /// Reescribe los textos de los botones con el idioma actual (al
 /// abrir y al cambiar el idioma en Ajustes, vía `config_changed`).
 fn retext_buttons() {
-    if let Some((hwnd, send, again, translate, enable, sel, save, save_as, copy, busy)) = with(|c| (
+    if let Some((hwnd, send, again, translate, enable, sel, save, save_as, copy, busy, select_text, text_back, text_copy)) = with(|c| (
         c.hwnd, c.send, c.again, c.translate_btn, c.enable_btn, c.sel_btn, c.save_btn, c.save_as_btn, c.copy_btn, c.cancel.is_some(),
+        c.select_text_btn, c.text_back_btn, c.text_copy_btn,
     )) {
         set_text(send, if busy { crate::i18n::t_current(crate::i18n::Key::Stop) } else { crate::i18n::t_current(crate::i18n::Key::Send) });
         set_text(again, crate::i18n::t_current(crate::i18n::Key::NewCapture));
@@ -1084,12 +1160,15 @@ fn retext_buttons() {
         set_text(save, crate::i18n::t_current(crate::i18n::Key::Save));
         set_text(save_as, crate::i18n::t_current(crate::i18n::Key::SaveAs));
         set_text(copy, crate::i18n::t_current(crate::i18n::Key::Copy));
+        set_text(select_text, crate::i18n::t_current(crate::i18n::Key::SelectText));
+        set_text(text_back, crate::i18n::t_current(crate::i18n::Key::TextBack));
+        set_text(text_copy, crate::i18n::t_current(crate::i18n::Key::TextCopyAll));
         // El ancho de los botones de captura se mide por texto
         // (`capture_button_rects`): sin relayout, un cambio de idioma
         // deja los botones con el ancho del idioma anterior y cortan.
         layout();
         unsafe {
-            for h in [send, again, translate, enable, sel, save, save_as, copy] {
+            for h in [send, again, translate, enable, sel, save, save_as, copy, select_text, text_back, text_copy] {
                 let _ = InvalidateRect(h, None, true);
             }
             let _ = InvalidateRect(hwnd, None, true);
@@ -1130,12 +1209,117 @@ fn refresh_send() {
 }
 
 fn refresh_capture_buttons() {
-    if let Some((btns, has)) = with(|c| ([c.save_btn, c.save_as_btn, c.copy_btn], c.shot.is_some())) {
+    if let Some((btns, has)) = with(|c| ([c.save_btn, c.save_as_btn, c.copy_btn, c.select_text_btn], c.shot.is_some())) {
         for b in btns {
             unsafe {
                 let _ = EnableWindow(b, if has { BOOL(1) } else { BOOL(0) });
             }
         }
+    }
+}
+
+// ---------- Vista «Seleccionar texto» ----------
+
+/// Cancela la lectura en curso (si la hay) y descarta su estado: los
+/// resultados con la generación anterior no se aplican.
+fn cancel_text_reading() {
+    with(|c| {
+        if let Some(f) = &c.text_cancel {
+            f.store(true, Ordering::Relaxed);
+        }
+        c.text_cancel = None;
+        c.text_state = None;
+        c.text_gen += 1;
+    });
+}
+
+fn render_text_view() {
+    let Some((view, text)) = with(|c| c.text_state.as_ref().map(|s| (c.text_view, s.render_text()))).flatten() else { return };
+    text_view::set_plain_text_preserving(view, &text);
+}
+
+fn open_text_view() {
+    if with(|c| c.text_active).unwrap_or(false) {
+        return;
+    }
+    let Some((hwnd, shot, id, cached)) = with(|c| c.shot.as_ref().map(|shot| (c.hwnd, shot.clone(), c.conv.id.clone(), c.conv.ocr.clone()))).flatten() else { return };
+    let cfg = Config::load();
+    let ai_requested = cfg.use_vision && crate::llm::vision_initial(&cfg, false);
+    let no_vision_note = !ai_requested;
+    let vision_off_model = if !cfg.use_vision {
+        crate::llm::vision_off_sees(&cfg, &format!("{}|{}", cfg.endpoint, cfg.model))
+            .and_then(|sees| sees.then(|| cfg.model.clone()))
+    } else {
+        None
+    };
+    let gen = with(|c| {
+        c.text_gen = next_gen();
+        c.text_gen
+    }).unwrap_or(0);
+    let cancel = Arc::new(AtomicBool::new(false));
+    with(|c| {
+        c.text_state = Some(text_view::State::new(gen, ai_requested, vision_off_model, no_vision_note));
+        c.text_cancel = Some(cancel.clone());
+        c.text_active = true;
+    });
+    if let Some(t) = cached.as_ref().filter(|t| !t.trim().is_empty()) {
+        with(|c| {
+            if let Some(s) = &mut c.text_state {
+                s.apply_ocr(gen, Ok(t.clone()));
+            }
+        });
+    }
+    hide_selection_button();
+    layout();
+    render_text_view();
+    unsafe {
+        let _ = SetFocus(with(|c| c.text_view).unwrap_or_default());
+    }
+    let target = hwnd.0 as isize;
+    if cached.is_none_or(|t| t.trim().is_empty()) {
+        let shot = shot.clone();
+        std::thread::spawn(move || {
+            let result = crate::ocr::recognize_shot(&shot).map_err(|e| e.message().to_string());
+            let p = Box::into_raw(Box::new((gen, result)));
+            unsafe {
+                if PostMessageW(HWND(target as *mut _), WM_APP_TEXT_OCR, WPARAM(0), LPARAM(p as isize)).is_err() {
+                    drop(Box::from_raw(p));
+                }
+            }
+        });
+    }
+    if ai_requested {
+        let shot = shot.clone();
+        std::thread::spawn(move || {
+            let png = shot.text_png(&id);
+            let emit = |e: TextEvent| unsafe {
+                let p = Box::into_raw(Box::new((gen, e)));
+                if PostMessageW(HWND(target as *mut _), WM_APP_TEXT_EVENT, WPARAM(0), LPARAM(p as isize)).is_err() {
+                    drop(Box::from_raw(p));
+                }
+            };
+            crate::llm::transcribe_text(&cfg, &png, &cancel, &emit);
+        });
+    }
+}
+
+fn close_text_view() {
+    if with(|c| c.text_active).unwrap_or(false) {
+        cancel_text_reading();
+        with(|c| c.text_active = false);
+        layout();
+        if let Some(input) = with(|c| c.input) {
+            unsafe {
+                let _ = SetFocus(input);
+            }
+        }
+    }
+}
+
+fn on_text_copy_all_click() {
+    let text = with(|c| c.text_state.as_ref().and_then(|s| s.copy_all_text())).flatten();
+    if let Some(t) = text {
+        text_view::set_clipboard_text(&t);
     }
 }
 
@@ -1256,6 +1440,9 @@ fn submit() {
 pub fn config_changed() {
     crate::i18n::set_from_config_value(&Config::load().ui_language);
     retext_buttons();
+    if with(|c| c.text_active).unwrap_or(false) {
+        render_text_view();
+    }
     with(|c| c.search_template = Config::load().browser_search_url);
     if with(|c| c.cancel.is_none()) == Some(true) {
         set_status(&idle_status());
@@ -1358,6 +1545,16 @@ extern "system" fn view_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _: usize
                 hide_selection_button();
             }
             _ => {}
+        }
+        DefSubclassProc(h, msg, wp, lp)
+    }
+}
+
+extern "system" fn text_view_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _: usize, _: usize) -> LRESULT {
+    unsafe {
+        if msg == WM_KEYDOWN && wp.0 as u16 == VK_ESCAPE.0 {
+            close_text_view();
+            return LRESULT(0);
         }
         DefSubclassProc(h, msg, wp, lp)
     }
@@ -1808,6 +2005,34 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 }
                 return LRESULT(0);
             }
+            WM_APP_TEXT_EVENT => {
+                let (gen, event) = *Box::from_raw(lp.0 as *mut (usize, TextEvent));
+                let applied = with(|c| {
+                    if c.text_active && c.text_gen == gen {
+                        c.text_state.as_mut().map(|s| s.apply_event(gen, event))
+                    } else {
+                        None
+                    }
+                }).flatten().unwrap_or(false);
+                if applied {
+                    render_text_view();
+                }
+                return LRESULT(0);
+            }
+            WM_APP_TEXT_OCR => {
+                let (gen, result) = *Box::from_raw(lp.0 as *mut (usize, Result<String, String>));
+                let applied = with(|c| {
+                    if c.text_active && c.text_gen == gen {
+                        c.text_state.as_mut().map(|s| s.apply_ocr(gen, result))
+                    } else {
+                        None
+                    }
+                }).flatten().unwrap_or(false);
+                if applied {
+                    render_text_view();
+                }
+                return LRESULT(0);
+            }
             WM_APP_CAPTURE_RESULT => {
                 let msg = *Box::from_raw(lp.0 as *mut String);
                 // Sin pisar el estado de una respuesta en curso.
@@ -1953,6 +2178,9 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     ID_SAVE if code == BN_CLICKED => on_save_click(),
                     ID_SAVE_AS if code == BN_CLICKED => on_save_as_click(),
                     ID_COPY_CAPTURE if code == BN_CLICKED => on_copy_click(),
+                    ID_SELECT_TEXT if code == BN_CLICKED => open_text_view(),
+                    ID_TEXT_BACK if code == BN_CLICKED => close_text_view(),
+                    ID_TEXT_COPY_ALL if code == BN_CLICKED => on_text_copy_all_click(),
                     ID_ENABLE_VISION if code == BN_CLICKED => {
                         on_enable_vision_click();
                     }
@@ -2006,17 +2234,18 @@ mod tests {
         for dpi in [96u32, 144, 192] {
             let l = scale(14, dpi);
             let (a, b, c) = capture_button_rects(l, dpi);
-            // Botones encima de la foto: s(10)–s(38); la foto, s(46)–s(166).
+            // Botones encima de la foto: s(10)–s(38); «Seleccionar texto»
+            // en s(46)–s(74) y la foto, s(82)–s(202).
             assert_eq!((a.top, a.bottom), (scale(10, dpi), scale(38, dpi)), "dpi {dpi}");
             assert_eq!(a.left, l);
             assert!(a.right < b.left && b.right < c.left, "dpi {dpi}: {a:?} {b:?} {c:?}");
             // Encima de la foto de 120 px: el último botón termina antes
-            // de que empiece la foto y la vista empieza en s(174).
-            assert!(c.bottom <= scale(46, dpi), "boton.bottom <= foto.top (dpi {dpi})");
+            // de que empiece la foto y la vista empieza en s(210).
+            assert!(c.bottom <= scale(82, dpi), "boton.bottom <= foto.top (dpi {dpi})");
             assert!(c.right <= l + scale(316, dpi), "dpi {dpi}: {c:?}");
-            // La miniatura (s(46)–s(166), 120 px) nunca llega a la vista.
-            let r = drawn_thumb_rect(RECT { left: l, top: scale(46, dpi), right: l + scale(300, dpi), bottom: scale(166, dpi) }, 100, 90);
-            assert!(r.bottom <= scale(166, dpi) && r.left == l, "dpi {dpi}: {r:?}");
+            // La miniatura (s(82)–s(202), 120 px) nunca llega a la vista.
+            let r = drawn_thumb_rect(RECT { left: l, top: scale(82, dpi), right: l + scale(300, dpi), bottom: scale(202, dpi) }, 100, 90);
+            assert!(r.bottom <= scale(202, dpi) && r.left == l, "dpi {dpi}: {r:?}");
         }
     }
 

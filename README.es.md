@@ -33,6 +33,7 @@
 - **Ligera**: unos 1,13 MB de ejecutable en esta compilación de lanzamiento.
 - **Conversa, no solo describe**: haz una pregunta de seguimiento en la misma conversación.
 - **Funciona sin visión**: los modelos de solo texto reciben el texto extraído con el OCR de Windows, en local. La primera captura comprueba por sí sola si el modelo ve imágenes y recuerda el resultado para ese endpoint y modelo, en lugar de fiarse de lo que declara el servidor; si no ve, se usa el OCR.
+- **Seleccionar texto**: con una captura abierta, el botón «Seleccionar texto» muestra el texto leído en local con el OCR de Windows primero, y debajo la lectura de la IA cuando el modelo ve imágenes. Es de solo lectura, con «Copiar todo» y «Volver»; nada entra en el chat ni en el historial.
 
 ## Inicio rápido
 

@@ -1,4 +1,4 @@
-use std::{borrow::Cow, io, path::Path, sync::{Arc, Mutex, OnceLock}};
+use std::{borrow::Cow, fs, io, path::Path, sync::{Arc, Mutex, OnceLock}};
 
 /// Lado máximo de la imagen que se envía al modelo y se guarda.
 const MAX_SEND: u32 = 1568;
@@ -36,6 +36,54 @@ impl Image {
                 }
                 let n = ((y1 - y0) * (x1 - x0)) as u64;
                 px.extend([(s[0] / n) as u8, (s[1] / n) as u8, (s[2] / n) as u8, 255]);
+            }
+        }
+        Image { w, h, px }
+    }
+
+    /// Ampliación bicúbica (Catmull-Rom) por canal: para el texto pequeño
+    /// de una captura, el vecino más próximo de `resized` produce
+    /// bloques que el modelo lee peor. Los bordes se acotan al píxel
+    /// válido en lugar de rellenar con negro.
+    pub fn upscaled_bicubic(&self, w: u32, h: u32) -> Image {
+        let (w, h) = (w.max(1), h.max(1));
+        let weight = |d: f32| {
+            let d = d.abs();
+            if d < 1.0 {
+                1.5 * d * d * d - 2.5 * d * d + 1.0
+            } else if d < 2.0 {
+                -0.5 * d * d * d + 2.5 * d * d - 4.0 * d + 2.0
+            } else {
+                0.0
+            }
+        };
+        let sample = |x: i32, y: i32| -> [f32; 3] {
+            let x = x.clamp(0, self.w as i32 - 1) as usize;
+            let y = y.clamp(0, self.h as i32 - 1) as usize;
+            let p = &self.px[(y * self.w as usize + x) * 4..][..3];
+            [p[0] as f32, p[1] as f32, p[2] as f32]
+        };
+        let mut px = Vec::with_capacity(w as usize * h as usize * 4);
+        for dy in 0..h {
+            let src_y = (dy as f32 + 0.5) * self.h as f32 / h as f32 - 0.5;
+            let y0 = src_y.floor() as i32;
+            let wy: [f32; 4] = std::array::from_fn(|i| weight(src_y - (y0 + i as i32 - 1) as f32));
+            for dx in 0..w {
+                let src_x = (dx as f32 + 0.5) * self.w as f32 / w as f32 - 0.5;
+                let x0 = src_x.floor() as i32;
+                let wx: [f32; 4] = std::array::from_fn(|i| weight(src_x - (x0 + i as i32 - 1) as f32));
+                let mut acc = [0f32; 3];
+                for (j, &wyj) in wy.iter().enumerate() {
+                    for (i, &wxi) in wx.iter().enumerate() {
+                        let k = wyj * wxi;
+                        let s = sample(x0 + i as i32 - 1, y0 + j as i32 - 1);
+                        acc[0] += k * s[0];
+                        acc[1] += k * s[1];
+                        acc[2] += k * s[2];
+                    }
+                }
+                let clamp = |v: f32| v.clamp(0.0, 255.0).round() as u8;
+                px.extend([clamp(acc[0]), clamp(acc[1]), clamp(acc[2]), 255]);
             }
         }
         Image { w, h, px }
@@ -87,6 +135,24 @@ impl Image {
         let px = buf[..i.buffer_size()].as_chunks::<3>().0.iter().flat_map(|p| [p[2], p[1], p[0], 255]).collect();
         Ok(Image { w: i.width, h: i.height, px })
     }
+}
+
+/// Factor entero de ampliación para leer el texto: hasta que el lado
+/// mayor ronde `TEXT_TARGET` px (600–1200), sin superar `MAX_SEND` en
+/// ningún lado ni el tope de 8×. Las capturas ya grandes no se amplían
+/// (factor 1).
+pub fn text_upscale_factor(w: u32, h: u32) -> u32 {
+    const TEXT_TARGET: u32 = 800;
+    const MAX_UPSCALE: u32 = 8;
+    let longest = w.max(h);
+    if longest == 0 || longest >= TEXT_TARGET {
+        return 1;
+    }
+    let mut f = TEXT_TARGET.div_ceil(longest).min(MAX_UPSCALE);
+    while f > 1 && (w * f > MAX_SEND || h * f > MAX_SEND) {
+        f -= 1;
+    }
+    f.max(1)
 }
 
 /// Captura con su PNG calculado una sola vez, fuera del hilo de interfaz.
@@ -276,6 +342,34 @@ impl Shot {
         }
         self.clear_img();
     }
+    /// PNG ampliado bicúbicamente para leer el texto con el modelo: la
+    /// captura completa si aún se conserva en memoria, el `-full.png` de
+    /// disco si ya se liberó, y como último recurso el PNG reducido. Solo
+    /// amplía las pequeñas (`text_upscale_factor`); las grandes se
+    /// ajustan a `MAX_SEND` igual que `png()`, sin ampliación bicúbica.
+    pub fn text_png(&self, id: &str) -> Vec<u8> {
+        if let Some(img) = self.img_arc() {
+            return self.upscaled_from(&img);
+        }
+        if let Ok(bytes) = fs::read(crate::history::full_path(id)) {
+            if let Ok(img) = Image::from_png(&bytes) {
+                return self.upscaled_from(&img);
+            }
+        }
+        if let Ok(img) = Image::from_png(self.png()) {
+            return self.upscaled_from(&img);
+        }
+        self.png().to_vec()
+    }
+
+    fn upscaled_from(&self, img: &Image) -> Vec<u8> {
+        let f = text_upscale_factor(img.w, img.h);
+        if f <= 1 {
+            return img.fit(MAX_SEND, MAX_SEND).to_png();
+        }
+        img.upscaled_bicubic(img.w * f, img.h * f).to_png()
+    }
+
     /// Imagen ajustada para miniatura: desde la captura si existe, desde
     /// el PNG si ya se liberó. Nunca obliga a conservar el original.
     pub fn fitted(&self, mw: u32, mh: u32) -> Image {
@@ -466,6 +560,42 @@ mod tests {
         let small = Shot::new(Image { w: 200, h: 100, px: vec![9; 200 * 100 * 4] });
         small.release_img();
         assert!(small.with_img(|_| ()).is_none());
+    }
+
+    #[test]
+    fn text_upscale_factor_targets_800_without_passing_max_send() {
+        assert_eq!(text_upscale_factor(300, 165), 3);
+        assert_eq!(text_upscale_factor(200, 100), 4);
+        assert_eq!(text_upscale_factor(100, 100), 8);
+        assert_eq!(text_upscale_factor(800, 400), 1);
+        assert_eq!(text_upscale_factor(1568, 100), 1);
+        // El factor se recorta para no pasar de MAX_SEND en ningún lado.
+        assert_eq!(text_upscale_factor(700, 700), 2);
+        assert_eq!(text_upscale_factor(1, 1), 8);
+        assert!(700 * text_upscale_factor(700, 700) <= MAX_SEND);
+    }
+
+    #[test]
+    fn bicubic_upscale_keeps_uniform_colors_and_shape() {
+        let img = Image { w: 2, h: 2, px: [200, 100, 50, 255].repeat(4) };
+        let up = img.upscaled_bicubic(4, 4);
+        assert_eq!((up.w, up.h), (4, 4));
+        assert!(up.px.as_chunks::<4>().0.iter().all(|p| *p == [200, 100, 50, 255]), "{:?}", &up.px[..16]);
+        // Un escalón 0->255 se interpola: el centro no es ni 0 ni 255.
+        let step = Image { w: 2, h: 1, px: vec![0, 0, 0, 255, 255, 255, 255, 255] };
+        let up = step.upscaled_bicubic(4, 1);
+        assert!(up.px[4] > 0 && up.px[4] < 255, "centro: {:?}", &up.px[..8]);
+    }
+
+    #[test]
+    fn text_png_upscales_a_small_shot_and_keeps_a_large_one() {
+        let small = Shot::new(Image { w: 100, h: 50, px: [128, 128, 128, 255].repeat(100 * 50) });
+        let back = Image::from_png(&small.text_png("texto-pequeno")).unwrap();
+        assert_eq!((back.w, back.h), (800, 400));
+        let large = Shot::new(Image { w: 1600, h: 900, px: vec![9; 1600 * 900 * 4] });
+        // El PNG reducido de `png()` ya está en MAX_SEND: sin ampliación.
+        let back = Image::from_png(&large.text_png("texto-grande")).unwrap();
+        assert_eq!((back.w, back.h), (1568, 882));
     }
 
     #[test]

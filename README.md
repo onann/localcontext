@@ -33,6 +33,7 @@
 - **Lightweight**: about 1.13 MB executable in this release build.
 - **It converses, not just describes**: ask a follow-up in the same chat.
 - **Works without vision**: text models get local Windows OCR instead of the image. The first capture checks by itself whether the model sees images and remembers the result for that endpoint and model, instead of trusting what the server declares; if it does not see, OCR is used.
+- **Select text**: with a capture open, the **Select text** button shows the text read locally with Windows OCR first, and the AI reading below it when the model sees images. It is read-only, with **Copy all** and **Back**; nothing goes into the chat or the history.
 
 ## Quick start
 

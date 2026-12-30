@@ -21,6 +21,7 @@ mod overlay;
 mod search;
 mod settings;
 mod theme;
+mod text_view;
 mod trace;
 mod util;
 

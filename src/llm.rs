@@ -43,6 +43,91 @@ pub enum Event {
     VisionOffWithText { model: String, sees: Option<bool> },
 }
 
+/// Eventos de la lectura de texto de la vista «Seleccionar texto»:
+/// texto plano, sin herramientas ni búsqueda, y sin tocar el historial.
+pub enum TextEvent {
+    /// Fragmento de la lectura, a medida que llega.
+    Delta(String),
+    /// Lectura completa.
+    Done(String),
+    /// `SIN_TEXTO`: la IA no vio texto legible.
+    NoText,
+    // El mensaje se conserva para diagnóstico y pruebas; la vista muestra
+    // un aviso genérico sin borrar el OCR.
+    #[allow(dead_code)]
+    Error(String),
+}
+
+/// Prompt medido: a ×2 bicúbico, «M SZ 320» salió bien en las 5 lecturas.
+const TRANSCRIBE_PROMPT: &str = "Transcribe todo el texto visible en la imagen, tal cual, una línea por elemento, incluidos rótulos, matrículas y texto pequeño. No describas ni traduzcas. Marca con ? cada carácter ilegible. Si no hay texto, responde solo: SIN_TEXTO";
+
+fn transcribe_body(cfg: &Config, image_url: &str) -> Value {
+    json!({
+        "model": cfg.model,
+        "stream": true,
+        "temperature": 0,
+        "max_tokens": 1024,
+        "chat_template_kwargs": {"enable_thinking": false},
+        "messages": [{"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": image_url}},
+            {"type": "text", "text": TRANSCRIBE_PROMPT}
+        ]}]
+    })
+}
+
+/// Lee el texto de la imagen (PNG ya ampliada por el llamador) y lo emite
+/// como texto plano. Sin `tools`, sin búsqueda y sin tocar `conv`.
+pub fn transcribe_text(cfg: &Config, png: &[u8], cancel: &AtomicBool, emit: &dyn Fn(TextEvent)) {
+    if cfg.model.trim().is_empty() {
+        return emit(TextEvent::Error(crate::i18n::t_current(crate::i18n::Key::NoModelChosen).into()));
+    }
+    let url = format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(png));
+    let body = transcribe_body(cfg, &url).to_string();
+    let mut sse = Sse::default();
+    let mut text = String::new();
+    let mut stream_err: Option<Vec<u8>> = None;
+    let mut err = Vec::new();
+    let res = request(&join(&cfg.endpoint, "chat/completions"), &cfg.api_key(), Some(body.as_bytes()), &mut |status, data| {
+        if status != 200 {
+            err.extend(data);
+            return err.len() < 64 * 1024;
+        }
+        sse.push(data, |d| {
+            let v: Value = serde_json::from_str(d).unwrap_or_default();
+            if !v["error"].is_null() {
+                stream_err = Some(d.as_bytes().to_vec());
+            }
+            if let Some(t) = v["choices"][0]["delta"]["content"].as_str().filter(|t| !t.is_empty()) {
+                text.push_str(t);
+                // Nunca se emite `SIN_TEXTO` como fragmento: al final se
+                // convierte en `NoText`, sin que la vista lo vea.
+                if text.trim() != "SIN_TEXTO" {
+                    emit(TextEvent::Delta(t.to_string()));
+                }
+            }
+        });
+        !cancel.load(Ordering::Relaxed)
+    });
+    if cancel.load(Ordering::Relaxed) {
+        return;
+    }
+    let status = match (res, stream_err) {
+        (Err(e), _) => return emit(TextEvent::Error(crate::i18n::t_current(crate::i18n::Key::RequestFailed).replacen("{}", &cfg.endpoint, 1).replacen("{}", &e.to_string(), 1))),
+        (Ok(_), Some(b)) => return emit(TextEvent::Error(http_error(500, &b))),
+        (Ok(s), None) => s,
+    };
+    if status != 200 {
+        return emit(TextEvent::Error(http_error(status, &err)));
+    }
+    if text.trim() == "SIN_TEXTO" {
+        return emit(TextEvent::NoText);
+    }
+    if text.trim().is_empty() {
+        return emit(TextEvent::Error(crate::i18n::t_current(crate::i18n::Key::NoTextReturned).into()));
+    }
+    emit(TextEvent::Done(text));
+}
+
 /// Numera los resultados por URL a lo largo de todas las rondas (misma
 /// URL = mismo número) y los delimita como datos no fiables: el modelo
 /// solo debe citar con `[n]`, nunca escribir URLs.
@@ -1089,6 +1174,62 @@ mod tests {
         assert!(vision_initial(&cfg, false));
         cfg.use_vision = false;
         assert!(!vision_initial(&cfg, false));
+    }
+
+    fn run_transcribe(cfg: Config, png: Vec<u8>) -> Vec<String> {
+        let cancel = AtomicBool::new(false);
+        let events: Mutex<Vec<String>> = Default::default();
+        let emit = |e: TextEvent| {
+            let s = match e {
+                TextEvent::Delta(t) => format!("delta:{t}"),
+                TextEvent::Done(t) => format!("done:{t}"),
+                TextEvent::NoText => "no_text".into(),
+                TextEvent::Error(e) => format!("error:{e}"),
+            };
+            events.lock().unwrap().push(s);
+        };
+        transcribe_text(&cfg, &png, &cancel, &emit);
+        events.into_inner().unwrap()
+    }
+
+    #[test]
+    fn transcribe_sends_upscaled_image_without_tools_and_done() {
+        let png = crate::image::Image { w: 100, h: 50, px: [128, 128, 128, 255].repeat(100 * 50) }.to_png();
+        let chat = fake_server(vec![(200, sse(vec![content_delta("M SZ "), content_delta("320")]))]);
+        let mut cfg = test_cfg(&format!("{}/v1", chat.base));
+        cfg.use_vision = true;
+        cfg.web_search = true;
+        let events = run_transcribe(cfg, png);
+        assert!(events.contains(&"done:M SZ 320".to_string()), "{events:?}");
+        let reqs = chat.requests.lock().unwrap().clone();
+        assert_eq!(reqs.len(), 1);
+        assert!(reqs[0].contains("data:image/png;base64,"), "{}", reqs[0]);
+        assert!(reqs[0].contains("\"temperature\""), "{}", reqs[0]);
+        assert!(reqs[0].contains("SIN_TEXTO"), "{}", reqs[0]);
+        assert!(!reqs[0].contains("\"tools\""), "{}", reqs[0]);
+    }
+
+    #[test]
+    fn transcribe_sin_texto_y_error_no_borra_nada() {
+        let png = crate::image::Image { w: 10, h: 10, px: vec![0; 100 * 4] }.to_png();
+        let chat = fake_server(vec![(200, sse(vec![content_delta("SIN_TEXTO")]))]);
+        let mut cfg = test_cfg(&format!("{}/v1", chat.base));
+        cfg.use_vision = true;
+        assert_eq!(run_transcribe(cfg.clone(), png.clone()), vec!["no_text"]);
+        let chat = fake_server(vec![(500, r#"{"error":{"message":"boom"}}"#.into())]);
+        cfg.endpoint = format!("{}/v1", chat.base);
+        let events = run_transcribe(cfg, png);
+        assert!(events.iter().any(|e| e.starts_with("error:")), "{events:?}");
+    }
+
+    #[test]
+    fn transcribe_body_has_no_thinking_and_temperature_zero() {
+        let cfg = Config { model: "m".into(), ..Default::default() };
+        let body = transcribe_body(&cfg, "data:image/png;base64,AAA");
+        assert_eq!(body["temperature"], json!(0));
+        assert_eq!(body["chat_template_kwargs"]["enable_thinking"], json!(false));
+        assert!(body.get("tools").is_none());
+        assert!(body["messages"][0]["content"][1]["text"].as_str().unwrap().contains("SIN_TEXTO"));
     }
 
     #[test]

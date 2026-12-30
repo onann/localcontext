@@ -160,6 +160,8 @@ struct Chat {
     pending_vision_off_suggestion: Option<(String, Option<bool>)>,
     sel_range: CHARRANGE,
     sel_text: String,
+    /// Oculta y ojeable para reutilizarla al abrir (solo una a la vez).
+    hidden_reusable: bool,
 }
 
 thread_local! {
@@ -175,6 +177,8 @@ thread_local! {
     static SHARED_FONTS: RefCell<SharedFonts> = RefCell::new(SharedFonts::new());
     /// Rectángulo de la ventana al destruirla, para reaplicarlo al crearla.
     static SAVED_RECT: RefCell<Option<RECT>> = const { RefCell::new(None) };
+    /// Ventanas ocultadas para capturar, a mostrar si se cancela.
+    static HIDDEN_FOR_CAPTURE: RefCell<Vec<HWND>> = const { RefCell::new(Vec::new()) };
 }
 
 #[cfg(test)]
@@ -251,11 +255,56 @@ fn with<R>(hwnd: HWND, f: impl FnOnce(&mut Chat) -> R) -> Option<R> {
     CHATS.with(|c| c.borrow_mut().get_mut(hwnd).map(f))
 }
 
-/// La primera ventana registrada: con una sola ventana en uso, esa.
-/// Solo lo usan los puntos de entrada públicos (atajo, bandeja,
-/// ajustes), que de momento operan sobre la única ventana.
-fn current_hwnd() -> Option<HWND> {
-    CHATS.with(|c| c.borrow().current_hwnd())
+fn all_hwnds() -> Vec<HWND> {
+    CHATS.with(|c| c.borrow().hwnds())
+}
+
+fn mru_hwnds() -> Vec<HWND> {
+    CHATS.with(|c| c.borrow().hwnds_mru())
+}
+
+fn touch(hwnd: HWND) {
+    CHATS.with(|c| c.borrow_mut().touch(hwnd));
+}
+
+fn visible_count() -> usize {
+    all_hwnds().into_iter().filter(|h| unsafe { IsWindowVisible(*h).as_bool() }).count()
+}
+
+fn find_by_conv(conv_id: &str) -> Option<HWND> {
+    all_hwnds().into_iter().find(|h| with(*h, |c| c.conv.id.as_str() == conv_id).unwrap_or(false))
+}
+
+/// ids de las conversaciones abiertas, para no borrarlas por caducidad.
+pub fn open_conv_ids() -> std::collections::HashSet<String> {
+    all_hwnds()
+        .into_iter()
+        .filter_map(|h| with(h, |c| c.conv.id.clone()))
+        .collect()
+}
+
+fn window_title(conv: &Conversation) -> String {
+    let base = if conv.messages.is_empty() {
+        crate::i18n::t_current(crate::i18n::Key::CapturePrefix).into()
+    } else {
+        conv.title()
+    };
+    crate::chat_windows::make_title(&base, &crate::main_time(conv.updated))
+}
+
+fn update_window_title(hwnd: HWND) {
+    if let Some(t) = with(hwnd, |c| window_title(&c.conv)) {
+        set_text(hwnd, &t);
+    }
+}
+
+fn is_reusable_hidden(hwnd: HWND) -> bool {
+    !unsafe { IsWindowVisible(hwnd).as_bool() }
+        && with(hwnd, |c| c.hidden_reusable && c.cancel.is_none() && window_text(c.input).is_empty()).unwrap_or(false)
+}
+
+fn reusable_hidden() -> Option<HWND> {
+    mru_hwnds().into_iter().find(|h| is_reusable_hidden(*h))
 }
 
 /// ¿Sigue registrada la ventana `id` en `hwnd`? Descarta avisos de
@@ -279,20 +328,38 @@ fn shared_pair(dpi: u32) -> FontPair {
 }
 
 pub fn is_visible() -> bool {
-    current_hwnd().is_some_and(|h| unsafe { IsWindowVisible(h).as_bool() })
+    visible_count() > 0
 }
 
+/// Oculta todas las visibles (para capturar) o muestra las que se
+/// ocultaron para capturar. Sin ventana que restaurar, muestra la más
+/// reciente registrada.
 pub fn show(visible: bool) {
-    let Some(hwnd) = current_hwnd() else { return };
     if visible {
-        show_chat(hwnd);
+        let recorded = HIDDEN_FOR_CAPTURE.with(|h| std::mem::take(&mut *h.borrow_mut()));
+        if recorded.is_empty() {
+            if let Some(hwnd) = mru_hwnds().into_iter().next() {
+                show_chat(hwnd);
+            }
+        } else {
+            for h in recorded {
+                if with(h, |c| c.hwnd).is_some() {
+                    show_chat(h);
+                }
+            }
+        }
     } else {
-        hide_chat(hwnd);
+        let visible: Vec<HWND> = all_hwnds().into_iter().filter(|h| unsafe { IsWindowVisible(*h).as_bool() }).collect();
+        HIDDEN_FOR_CAPTURE.with(|h| *h.borrow_mut() = visible.clone());
+        for h in visible {
+            hide_chat(h);
+        }
     }
 }
 
 fn show_chat(hwnd: HWND) {
-    if let Some(h) = with(hwnd, |c| c.hwnd) {
+    if let Some(h) = with(hwnd, |c| { c.hidden_reusable = false; c.hwnd }) {
+        touch(hwnd);
         unsafe {
             let _ = KillTimer(h, TIMER_HIDE);
             let _ = KillTimer(h, TIMER_TRIM);
@@ -326,6 +393,10 @@ fn hide_chat(hwnd: HWND) {
     with(hwnd, |c| c.thumb = None);
     if !draft.is_empty() {
         return;
+    }
+    // Como mucho una oculta reutilizable: esta, y se desmarca el resto.
+    for h in all_hwnds() {
+        with(h, |c| c.hidden_reusable = h == hwnd);
     }
     unsafe {
         let _ = SetTimer(hwnd, TIMER_HIDE, 60_000, None);
@@ -419,21 +490,30 @@ pub fn resume(owner: HWND, conv: Conversation) {
 }
 
 fn open(owner: HWND, conv: Conversation, shot: Arc<Shot>, near: Option<RECT>) -> Option<HWND> {
-    let existing = current_hwnd();
-    if let Some(hwnd) = existing {
-        cancel_text_reading(hwnd);
-        // La caché de texto es de la captura anterior: al cambiar de
-        // captura se borra, aunque se vuelva a la misma con `open`.
-        with(hwnd, |c| {
-            c.text_active = false;
-            c.text_cache = None;
-        });
-        stop(hwnd);
+    // Conversación ya abierta: traer su ventana al frente sin tocar su
+    // estado. Dos ventanas nunca editan la misma conversación.
+    if let Some(hwnd) = find_by_conv(&conv.id) {
+        show_chat(hwnd);
+        unsafe {
+            let _ = SetForegroundWindow(hwnd);
+            if let Some(input) = with(hwnd, |c| c.input) {
+                let _ = SetFocus(input);
+            }
+        }
+        return Some(hwnd);
     }
-    let hwnd = match existing {
+    if !crate::chat_windows::can_open_new(visible_count()) {
+        return None;
+    }
+    let reused = reusable_hidden();
+    let hwnd = match reused {
         Some(h) => h,
         None => create(owner, &conv)?,
     };
+    if reused.is_some() {
+        cancel_text_reading(hwnd);
+        stop(hwnd);
+    }
     unsafe {
         let _ = KillTimer(hwnd, TIMER_HIDE);
         let _ = KillTimer(hwnd, TIMER_TRIM);
@@ -459,8 +539,27 @@ fn open(owner: HWND, conv: Conversation, shot: Arc<Shot>, near: Option<RECT>) ->
         c.pending_vision_off_suggestion = None;
         c.last_forced = None;
         c.stashed_prev = None;
+        // Sin datos de la conversación anterior: la reutilizable se vacía.
+        c.text_active = false;
+        c.text_state = None;
+        c.text_cancel = None;
+        c.text_gen += 1;
+        c.text_cache = None;
+        c.text_copied = false;
+        c.text_error = None;
+        c.dialog_open = false;
+        c.partial.clear();
+        c.dirty = false;
+        c.thumb = None;
+        c.hidden_reusable = false;
+        c.pending_sources.clear();
+        c.pending_direct = false;
+        c.start = 0;
+        c.sel_range = CHARRANGE::default();
+        c.sel_text.clear();
         (c.view, c.input)
     })?;
+    update_window_title(hwnd);
     // El botón «Traducir» no debe esperar al OCR ni retrasar la primera
     // petición. Con un modelo sin visión el OCR lo hace la petición y
     // llega por `Event::Ocr`: un solo OCR por captura. Con visión, se
@@ -633,7 +732,7 @@ fn create(owner: HWND, conv: &Conversation) -> Option<HWND> {
                     gen: next_gen(), cancel: None, partial: String::new(), pending_sources: Vec::new(), pending_direct: false,
                     last_forced: None, stashed_prev: None, start: 0, dirty: false,
                     search_template: Config::load().browser_search_url,
-                    sel_range: CHARRANGE::default(), sel_text: String::new(),
+                    sel_range: CHARRANGE::default(), sel_text: String::new(), hidden_reusable: false,
                 },
             );
         });
@@ -704,7 +803,18 @@ fn place(hwnd: HWND, r: RECT) {
         let gap = scale(12, dpi_of(hwnd));
         let x = side_x(r, a, w, gap);
         let y = r.top.min(a.bottom - h - gap).max(a.top);
-        let _ = SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+        let candidate = RECT { left: x, top: y, right: x + w, bottom: y + h };
+        let mut existing = Vec::new();
+        for h in all_hwnds() {
+            if h != hwnd {
+                let mut er = RECT::default();
+                if GetWindowRect(h, &mut er).is_ok() {
+                    existing.push(er);
+                }
+            }
+        }
+        let placed = crate::chat_windows::cascade_position(candidate, a, &existing, (scale(28, dpi_of(hwnd)), scale(28, dpi_of(hwnd))));
+        let _ = SetWindowPos(hwnd, None, placed.left, placed.top, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
     }
 }
 
@@ -1298,6 +1408,7 @@ fn finish(hwnd: HWND, stopped: bool) {
     }
     set_status(hwnd, &idle_status());
     refresh_send(hwnd);
+    update_window_title(hwnd);
     schedule_destroy_if_idle(hwnd);
 }
 
@@ -1799,22 +1910,37 @@ fn submit(hwnd: HWND) {
 /// Recarga el estado visible tras cambiar los ajustes.
 pub fn config_changed() {
     crate::i18n::set_from_config_value(&Config::load().ui_language);
-    let Some(hwnd) = current_hwnd() else { return };
-    retext_buttons(hwnd);
-    if with(hwnd, |c| c.text_active).unwrap_or(false) {
-        render_text_view(hwnd);
-    }
-    with(hwnd, |c| c.search_template = Config::load().browser_search_url);
-    if with(hwnd, |c| c.cancel.is_none()) == Some(true) {
-        set_status(hwnd, &idle_status());
+    let template = Config::load().browser_search_url.clone();
+    for hwnd in all_hwnds() {
+        retext_buttons(hwnd);
+        if with(hwnd, |c| c.text_active).unwrap_or(false) {
+            render_text_view(hwnd);
+        }
+        with(hwnd, |c| c.search_template = template.clone());
+        update_window_title(hwnd);
+        if with(hwnd, |c| c.cancel.is_none()) == Some(true) {
+            set_status(hwnd, &idle_status());
+        }
     }
 }
 
-pub fn forget() {
-    if let Some(hwnd) = current_hwnd() {
+/// Para todas las peticiones en curso (salida de la app).
+pub fn stop_all() {
+    for hwnd in all_hwnds() {
+        stop_text_reading(hwnd);
         stop(hwnd);
     }
-    show(false);
+}
+
+/// «Borrar historial»: corta y destruye todas las ventanas, para que
+/// ninguna conserve en memoria una conversación ya borrada del disco.
+pub fn forget() {
+    for hwnd in all_hwnds() {
+        stop_text_reading(hwnd);
+        stop(hwnd);
+        destroy_chat(hwnd);
+    }
+    HIDDEN_FOR_CAPTURE.with(|h| h.borrow_mut().clear());
 }
 
 // ---------- Procedimientos de ventana ----------
@@ -2691,6 +2817,7 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 return LRESULT(0);
             }
             WM_ACTIVATE if wp.0 & 0xffff != 0 => {
+                touch(hwnd);
                 if let Some(i) = with(hwnd, |c| c.input) {
                     let _ = SetFocus(i);
                 }
@@ -2698,6 +2825,7 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             // Cerrar solo oculta: si hay una respuesta en curso, termina y se guarda.
             WM_CLOSE => {
+                stop(hwnd);
                 hide_chat(hwnd);
                 return LRESULT(0);
             }
@@ -2717,20 +2845,20 @@ fn ocr_belongs(ocr_id: &str, conv_id: &str) -> bool {
 mod tests {
     use super::*;
 
-    /// Estado de «la» ventana de chat (la única en los tests).
+    /// Estado de la ventana más reciente (la que se usa en los tests).
     fn test_with<R>(f: impl FnOnce(&mut Chat) -> R) -> Option<R> {
-        let hwnd = current_hwnd()?;
+        let hwnd = mru_hwnds().into_iter().next()?;
         with(hwnd, f)
     }
 
-    /// `HWND` de «la» ventana de chat (la única en los tests).
+    /// `HWND` de la ventana más reciente.
     fn chat_hwnd() -> HWND {
-        current_hwnd().expect("ventana de chat")
+        mru_hwnds().into_iter().next().expect("ventana de chat")
     }
 
-    /// Destruye «la» ventana de chat (la única en los tests).
+    /// Destruye todas las ventanas de chat registradas.
     fn destroy_current() {
-        if let Some(hwnd) = current_hwnd() {
+        for hwnd in all_hwnds() {
             destroy_chat(hwnd);
         }
     }

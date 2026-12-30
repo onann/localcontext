@@ -138,7 +138,7 @@ fn run_case(cfg: &Config, case: &Case, index: usize) -> (bool, bool, Vec<usize>,
         ocr: Some(case.captura.clone()),
         messages,
     };
-    let shot = crate::image::Shot::new(crate::image::Image { w: 1, h: 1, px: vec![0, 0, 0, 255] });
+    let shot = std::sync::Arc::new(crate::image::Shot::new(crate::image::Image { w: 1, h: 1, px: vec![0, 0, 0, 255] }));
     let cancel = llm::Stop::new();
     let text = Mutex::new(String::new());
     let queries = Mutex::new(Vec::<String>::new());

@@ -1,5 +1,11 @@
 //! OCR local de Windows, para modelos sin visión.
+//! Un solo hilo de OCR para todo el proceso (cola FIFO): cada OCR abre
+//! el motor y trabaja sobre una copia ampliada de la captura, así que
+//! con un hilo por ventana el pico era de decenas de MiB por ventana.
+//! En serie el pico es el de un solo reconocimiento, y el motor de cada
+//! llamada se suelta al terminar porque `recognize` lo crea en local.
 use crate::image::{Image, Shot};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, mpsc};
 use windows::{
     core::Result,
     Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap},
@@ -30,6 +36,99 @@ pub fn recognize_shot(shot: &Shot) -> Result<String> {
     shot.with_best(recognize).unwrap_or_else(|| {
         Err(windows::core::Error::new(windows::core::HRESULT::from_win32(87), "El PNG de la captura no se pudo decodificar"))
     })
+}
+
+/// Estado compartido de la cola: trabajos en curso (por enviar o en
+/// reconocimiento) y aviso a quien espere a que la cola quede vacía.
+/// Un trabajo de la cola: la captura y qué hacer con el resultado.
+type Trabajo = (Arc<Shot>, Box<dyn FnOnce(Result<String>) + Send>);
+
+struct Cola {
+    tx: mpsc::Sender<Trabajo>,
+    en_curso: Arc<Mutex<usize>>,
+    vacia: Arc<Condvar>,
+}
+
+static COLA: OnceLock<Cola> = OnceLock::new();
+
+fn cola() -> &'static Cola {
+    COLA.get_or_init(|| {
+        let (tx, rx): (mpsc::Sender<Trabajo>, _) = mpsc::channel();
+        let en_curso = Arc::new(Mutex::new(0usize));
+        let vacia = Arc::new(Condvar::new());
+        let en_curso_w = en_curso.clone();
+        let vacia_w = vacia.clone();
+        std::thread::spawn(move || {
+            while let Ok((shot, done)) = rx.recv() {
+                let result = recognize_shot(&shot);
+                done(result);
+                if let Ok(mut g) = en_curso_w.lock() {
+                    *g = g.saturating_sub(1);
+                    if *g == 0 {
+                        vacia_w.notify_all();
+                    }
+                }
+            }
+        });
+        Cola { tx, en_curso, vacia }
+    })
+}
+
+fn contar(g: &mut MutexGuard<'_, usize>, delta: isize) {
+    **g = (**g as isize + delta).max(0) as usize;
+}
+
+/// Encola un OCR sin esperar: `done` se ejecuta en el hilo de la cola
+/// con el resultado. Los trabajos salen en orden de llegada.
+pub fn submit(shot: Arc<Shot>, done: Box<dyn FnOnce(Result<String>) + Send>) {
+    let cola = cola();
+    if let Ok(mut g) = cola.en_curso.lock() {
+        contar(&mut g, 1);
+    }
+    if cola.tx.send((shot, done)).is_err() {
+        // El hilo de la cola no debería morir nunca; si lo hiciera, no
+        // dejar el contador sin bajar.
+        if let Ok(mut g) = cola.en_curso.lock() {
+            contar(&mut g, -1);
+            if *g == 0 {
+                cola.vacia.notify_all();
+            }
+        }
+    }
+}
+
+/// OCR por la cola, esperando su turno: para el hilo de respuesta de un
+/// modelo sin visión, que no debe lanzar un segundo motor a la vez.
+pub fn recognize_shot_sync(shot: Arc<Shot>) -> Result<String> {
+    let (tx, rx) = mpsc::channel();
+    submit(shot, Box::new(move |r| {
+        let _ = tx.send(r);
+    }));
+    rx.recv().unwrap_or_else(|_| Err(windows::core::Error::new(windows::core::HRESULT::from_win32(87), "OCR cancelado")))
+}
+
+/// ¿Hay algún OCR en cola o en curso? La medida de memoria sondea el
+/// pico mientras es cierto y el reposo cuando deja de serlo.
+#[cfg(test)]
+pub fn busy() -> bool {
+    cola().en_curso.lock().map(|g| *g > 0).unwrap_or(false)
+}
+
+/// Espera a que no quede ningún OCR en cola ni en curso: la medida de
+/// memoria lo usa para no muestrear con trabajos aún vivos.
+#[cfg(test)]
+pub fn wait_idle() {
+    let cola = cola();
+    let mut g = match cola.en_curso.lock() {
+        Ok(g) => g,
+        Err(e) => e.into_inner(),
+    };
+    while *g > 0 {
+        g = match cola.vacia.wait(g) {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+    }
 }
 
 #[cfg(test)]

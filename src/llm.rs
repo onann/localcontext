@@ -12,7 +12,7 @@ use std::{
     ffi::c_void,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Mutex,
+        Arc, Mutex,
     },
     time::Instant,
 };
@@ -1329,7 +1329,7 @@ impl Drop for PreserveGuard<'_> {
 pub fn answer_mode(
     cfg: &Config,
     conv: Conversation,
-    shot: &Shot,
+    shot: &Arc<Shot>,
     stop: &Stop,
     emit: &dyn Fn(Event),
     forced: Option<harness::Mode>,
@@ -1347,7 +1347,7 @@ pub(crate) type SearchFn<'a> =
 pub(crate) fn answer_mode_search<'a>(
     cfg: &Config,
     mut conv: Conversation,
-    shot: &Shot,
+    shot: &Arc<Shot>,
     stop: &Stop,
     emit: &dyn Fn(Event),
     forced: Option<harness::Mode>,
@@ -1444,7 +1444,9 @@ pub(crate) fn answer_mode_search<'a>(
     loop {
         if !vision && conv.ocr.is_none() {
             emit(Event::Status(crate::i18n::t_current(crate::i18n::Key::ReadingCaptureText).into()));
-            match ocr::recognize_shot(shot) {
+            // Por la cola única: este hilo de respuesta espera su turno
+            // en vez de abrir un segundo motor de OCR a la vez.
+            match ocr::recognize_shot_sync(std::sync::Arc::clone(shot)) {
                 Ok(t) => {
                     if cfg.diagnostics_log {
                         diag_ocr_chars = Some(t.chars().count());
@@ -1989,7 +1991,7 @@ mod tests {
             ocr: Some("captura".into()),
             messages: vec![crate::history::Message { role: "user".into(), text: text.into(), auto: false, ..Default::default() }],
         };
-        let shot = crate::image::Shot::new(crate::image::Image { w: 1, h: 1, px: vec![0, 0, 0, 255] });
+        let shot = std::sync::Arc::new(crate::image::Shot::new(crate::image::Image { w: 1, h: 1, px: vec![0, 0, 0, 255] }));
         let cancel = Stop::new();
         let events: std::sync::Mutex<Vec<String>> = Default::default();
         let emit = |e: Event| {
@@ -2008,6 +2010,64 @@ mod tests {
         let _ = chat;
         answer_mode(&cfg, conv, &shot, &cancel, &emit, forced);
         events.into_inner().unwrap()
+    }
+
+    /// Tiempo del primer envío de un modelo sin visión hasta la
+    /// decisión tras el OCR de la captura (sin texto en caché).
+    /// La captura sintética no devuelve texto reconocible, así que el
+    /// envío sale por `VisionOffNoText` antes de HTTP, como en
+    /// producción con una captura sin texto: es justo la parte que
+    /// pasa por la cola de OCR. Mediana de 3 envíos 1920x1080. Solo a mano.
+    #[test]
+    #[ignore = "medición de tiempo de primer envío: solo a mano con --ignored -- --nocapture"]
+    fn tiempo_primer_envio_sin_vision() {
+        let _guards = answer_guard();
+        let data = std::env::temp_dir().join(format!("lc-llm-tiempo-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&data);
+        std::env::set_var("LOCALCOMPANION_DATA", &data);
+        let mut times: Vec<f64> = Vec::new();
+        for _ in 0..3 {
+            let chat = fake_server(vec![(200, sse(vec![content_delta("hola")]))]);
+            let mut cfg = test_cfg(&format!("{}/v1", chat.base));
+            cfg.use_vision = false;
+            cfg.web_search = false;
+            // Ruido sintético (la misma imagen antes y después): el OCR
+            // devuelve 0 caracteres, así que la medida cubre OCR +
+            // decisión, no la petición HTTP.
+            let mut px = Vec::new();
+            for i in 0..1920u32 * 1080 {
+                px.extend([(i % 251) as u8, ((i / 251) % 251) as u8, ((i / 631) % 251) as u8, 255]);
+            }
+            let conv = Conversation {
+                id: "llm-tiempo".into(),
+                updated: 0,
+                ocr: None,
+                messages: vec![crate::history::Message { role: "user".into(), text: "¿qué hay en la captura?".into(), auto: false, ..Default::default() }],
+            };
+            let shot = std::sync::Arc::new(crate::image::Shot::new(crate::image::Image { w: 1920, h: 1080, px }));
+            let cancel = Stop::new();
+            let events: std::sync::Mutex<Vec<String>> = Default::default();
+            let emit = |e: Event| {
+                let s = match e {
+                    Event::Status(s) => format!("status:{s}"),
+                    Event::Delta(t) => format!("delta:{t}"),
+                    Event::Sources(s) => format!("sources:{}", s.iter().map(|x| x.number.to_string()).collect::<Vec<_>>().join(",")),
+                    Event::Done => "done".into(),
+                    Event::Error(e) => format!("error:{e}"),
+                    Event::Ocr(t) => format!("ocr:{}chars", t.chars().count()),
+                    Event::VisionOffNoText { model, sees } => format!("vision_off_no_text:{model}:{sees:?}"),
+                    Event::VisionOffWithText { model, sees } => format!("vision_off_with_text:{model}:{sees:?}"),
+                };
+                events.lock().unwrap().push(s);
+            };
+            let t0 = std::time::Instant::now();
+            answer_mode(&cfg, conv, &shot, &cancel, &emit, None);
+            times.push(t0.elapsed().as_secs_f64() * 1000.0);
+            println!("tiempo primer envío sin visión: {:.1} ms; eventos={:?}", times[times.len() - 1], events.into_inner().unwrap());
+        }
+        times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!("tiempo primer envío sin visión (ms): {:?}; mediana={:.1} ms", times, times[times.len() / 2]);
+        let _ = std::fs::remove_dir_all(&data);
     }
 
     /// Servidor que marca la petición recibida y tarda 1,5 s en responder:
@@ -2476,7 +2536,7 @@ mod tests {
             ocr: Some("captura".into()),
             messages: vec![crate::history::Message { role: "user".into(), text: text.into(), auto: false, ..Default::default() }],
         };
-        let shot = crate::image::Shot::new(img);
+        let shot = std::sync::Arc::new(crate::image::Shot::new(img));
         let events: std::sync::Mutex<Vec<String>> = Default::default();
         let emit = |e: Event| {
             let s = match e {
@@ -2538,7 +2598,7 @@ mod tests {
             ocr,
             messages: vec![crate::history::Message { role: "user".into(), text: text.into(), auto: false, ..Default::default() }],
         };
-        let shot = crate::image::Shot::new(crate::image::Image { w: 1, h: 1, px: vec![0, 0, 0, 255] });
+        let shot = std::sync::Arc::new(crate::image::Shot::new(crate::image::Image { w: 1, h: 1, px: vec![0, 0, 0, 255] }));
         let events: std::sync::Mutex<Vec<String>> = Default::default();
         let emit = |e: Event| {
             let s = match e {
@@ -3605,5 +3665,63 @@ mod tests {
         assert!(events.iter().any(|e| e == "done"), "{events:?}");
         assert!(!data.join("diagnostico.log").exists());
         let _ = std::fs::remove_dir_all(&data);
+    }
+
+    fn atribucion_privada(label: &str) -> usize {
+        use windows::Win32::System::{
+            ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX},
+            Threading::GetCurrentProcess,
+        };
+        let mut counters = PROCESS_MEMORY_COUNTERS_EX::default();
+        unsafe {
+            let _ = GetProcessMemoryInfo(
+                GetCurrentProcess(),
+                &mut counters as *mut _ as *mut PROCESS_MEMORY_COUNTERS,
+                std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
+            );
+        }
+        println!("atribución llm [{label}]: privada={} MiB", counters.PrivateUsage / (1024 * 1024));
+        counters.PrivateUsage / (1024 * 1024)
+    }
+
+    /// Atribución de petición: PNG reducido, su base64, el cuerpo JSON y
+    /// una petición WinHTTP de ida y vuelta contra el servidor simulado.
+    /// Solo a mano con `-- --ignored`.
+    #[test]
+    #[ignore = "atribución de memoria: solo a mano con --ignored -- --nocapture"]
+    fn atribucion_base64_json_y_winhttp() {
+        use base64::Engine as _;
+        crate::util::trim_working_set();
+        let _ = atribucion_privada("reposo");
+        let mut px = Vec::new();
+        for i in 0..1920u32 * 1080 {
+            px.extend([(i % 251) as u8, ((i / 251) % 251) as u8, ((i / 631) % 251) as u8, 255]);
+        }
+        let shot = crate::image::Shot::new(crate::image::Image { w: 1920, h: 1080, px });
+        let png = shot.png().to_vec();
+        let _ = atribucion_privada(&format!("PNG reducido de ruido ({} bytes)", png.len()));
+        let url = format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(&png));
+        let _ = atribucion_privada(&format!("base64 ({} bytes)", url.len()));
+        let cfg = test_cfg("http://127.0.0.1:1/v1");
+        let conv = Conversation {
+            id: "atribucion".into(),
+            updated: 0,
+            ocr: Some("captura".into()),
+            messages: vec![crate::history::Message { role: "user".into(), text: "¿qué hay en la captura?".into(), auto: false, ..Default::default() }],
+        };
+        let msgs = build_messages(&cfg, &conv, Some(&url));
+        let body = chat_body(&cfg, &msgs, false).to_string();
+        let _ = atribucion_privada(&format!("cuerpo JSON ({} bytes)", body.len()));
+        let chat = fake_server(vec![(200, sse(vec![content_delta("hola")]))]);
+        let stop = Stop::new();
+        let mut seen: Vec<u8> = Vec::new();
+        let res = request(&format!("{}/v1/chat/completions", chat.base), "", Some(body.as_bytes()), &stop, &mut |_, data| {
+            seen.extend_from_slice(data);
+            true
+        });
+        assert!(res.is_ok(), "{res:?}");
+        let _ = atribucion_privada(&format!("tras WinHTTP ({} bytes recibidos)", seen.len()));
+        crate::util::trim_working_set();
+        let _ = atribucion_privada("tras trim");
     }
 }

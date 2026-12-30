@@ -808,11 +808,15 @@ fn open(owner: HWND, conv: Conversation, shot: Arc<Shot>, near: Option<RECT>) ->
     } else if crate::llm::vision_initial(&cfg, false) {
         let window_id = with(hwnd, |c| c.id).unwrap_or(WindowId::UNASSIGNED);
         let target = hwnd.0 as isize;
-        let conv_id = conv_id.clone();
-        std::thread::spawn(move || {
-            if let Ok(t) = crate::ocr::recognize_shot(&shot) {
+        // Por la cola única de OCR: con un hilo por ventana el pico era
+        // de decenas de MiB por ventana. El manejador valida que el
+        // `conv_id` siga siendo el actual, así que el retraso en cola
+        // no contamina otra captura.
+        let conv_id_ocr = conv_id.clone();
+        crate::ocr::submit(shot, Box::new(move |result| {
+            if let Ok(t) = result {
                 if !t.trim().is_empty() {
-                    let p = Box::into_raw(Box::new((window_id, conv_id, t)));
+                    let p = Box::into_raw(Box::new((window_id, conv_id_ocr, t)));
                     unsafe {
                         if PostMessageW(HWND(target as *mut _), WM_APP_OCR_DETECTED, WPARAM(0), LPARAM(p as isize)).is_err() {
                             drop(Box::from_raw(p));
@@ -820,7 +824,7 @@ fn open(owner: HWND, conv: Conversation, shot: Arc<Shot>, near: Option<RECT>) ->
                     }
                 }
             }
-        });
+        }));
     }
     refresh_capture_buttons(hwnd);
     make_thumb(hwnd);
@@ -1950,17 +1954,18 @@ fn open_text_view(hwnd: HWND) {
         let _ = SetFocus(with(hwnd, |c| c.text_view).unwrap_or_default());
     }
     if cached_ocr.is_none() {
-        let shot = shot.clone();
         let target = hwnd.0 as isize;
-        std::thread::spawn(move || {
-            let result = crate::ocr::recognize_shot(&shot).map_err(|e| e.message().to_string());
+        // Por la cola única de OCR: el resultado se aplica solo si la
+        // generación sigue vigente, así que esperar en cola es seguro.
+        crate::ocr::submit(shot.clone(), Box::new(move |result| {
+            let result = result.map_err(|e| e.message().to_string());
             let p = Box::into_raw(Box::new((window_id, gen, result)));
             unsafe {
                 if PostMessageW(HWND(target as *mut _), WM_APP_TEXT_OCR, WPARAM(0), LPARAM(p as isize)).is_err() {
                     drop(Box::from_raw(p));
                 }
             }
-        });
+        }));
     }
     if checking {
         let cfg = cfg.clone();
@@ -3873,7 +3878,7 @@ mod tests {
         user: u32,
     }
 
-    fn mem_sample(label: &str) -> MemSample {
+    fn mem_sample_quiet() -> MemSample {
         use windows::Win32::System::{
             ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX},
             Threading::{GetCurrentProcess, GetGuiResources, GR_GDIOBJECTS, GR_USEROBJECTS},
@@ -3886,12 +3891,16 @@ mod tests {
                 std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
             );
         }
-        let s = MemSample {
+        MemSample {
             private_mib: counters.PrivateUsage / (1024 * 1024),
             working_mib: counters.WorkingSetSize / (1024 * 1024),
             gdi: unsafe { GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS) },
             user: unsafe { GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS) },
-        };
+        }
+    }
+
+    fn mem_sample(label: &str) -> MemSample {
+        let s = mem_sample_quiet();
         println!("memoria [{label}]: privada={} MiB, working set={} MiB, GDI={}, USER={}", s.private_mib, s.working_mib, s.gdi, s.user);
         s
     }
@@ -3925,6 +3934,34 @@ mod tests {
         }
     }
 
+    /// Espera a TODO lo lanzado en `open`: guardados de `-full.png` y
+    /// la cola de OCR. Sin esto la muestra pilla el motor a mitad de
+    /// trabajo y 4 ventanas puede salir por encima de 8.
+    fn wait_all() {
+        wait_all_preserve();
+        crate::ocr::wait_idle();
+        drain_queue();
+    }
+
+    /// Pico mientras la cola de OCR aún trabaja (sondeo de 10 ms) y
+    /// reposo con las ventanas abiertas tras 10 s sin actividad.
+    fn peak_and_rest(label: &str) -> (MemSample, MemSample) {
+        let mut pico = mem_sample_quiet();
+        while crate::ocr::busy() {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            let s = mem_sample_quiet();
+            if s.private_mib > pico.private_mib {
+                pico = s;
+            }
+        }
+        crate::ocr::wait_idle();
+        println!("memoria [{label} pico]: privada={} MiB", pico.private_mib);
+        std::thread::sleep(std::time::Duration::from_secs(10));
+        drain_queue();
+        let reposo = mem_sample(&format!("{label} reposo tras 10 s"));
+        (pico, reposo)
+    }
+
     /// Caducidad de la reutilizable acortada solo en el test.
     fn expire_reusable() {
         let last = all_hwnds()[0];
@@ -3932,9 +3969,9 @@ mod tests {
             let _ = SetTimer(last, TIMER_HIDE, 50, None);
         }
         pump_until(std::time::Duration::from_secs(2), || all_hwnds().is_empty());
-        // Los hilos de OCR lanzados en `open` son ajenos a la ventana:
-        // dejan de retener la captura al terminar, no al destruirla.
-        std::thread::sleep(std::time::Duration::from_secs(1));
+        // Los OCR en cola son ajenos a la ventana: dejan de retener la
+        // captura al terminar, no al destruirla.
+        crate::ocr::wait_idle();
         drain_queue();
     }
 
@@ -3949,52 +3986,69 @@ mod tests {
         let mut hwnds = Vec::new();
         hwnds.push(open_memory_window());
         wait_all_preserve();
-        let one = mem_sample("1 ventana 1920x1080");
+        let (one_peak, one) = peak_and_rest("1 ventana 1920x1080");
         for _ in 0..3 {
             hwnds.push(open_memory_window());
         }
         wait_all_preserve();
-        let four = mem_sample("4 ventanas 1920x1080");
+        let (four_peak, four) = peak_and_rest("4 ventanas 1920x1080");
         for _ in 0..4 {
             hwnds.push(open_memory_window());
         }
         assert_eq!(hwnds.len(), 8, "ocho ventanas abiertas");
         wait_all_preserve();
-        let eight = mem_sample("8 ventanas 1920x1080");
+        let (eight_peak, eight) = peak_and_rest("8 ventanas 1920x1080");
         println!(
-            "memoria: coste por ventana (reposo->1) {} MiB; (4->8) {:.1} MiB/ventana",
+            "memoria: pico 1={} 4={} 8={} MiB; coste reposo por ventana (reposo->1) {} MiB; (4->8) {:.1} MiB/ventana",
+            one_peak.private_mib,
+            four_peak.private_mib,
+            eight_peak.private_mib,
             one.private_mib.saturating_sub(rest.private_mib),
             (eight.private_mib as f64 - four.private_mib as f64) / 4.0
         );
+        // Topes: el reposo con ventanas abiertas es ~2 MiB/ventana y el
+        // pico es el de UN OCR en curso (cola única), no uno por ventana.
+        assert!(rest.private_mib <= 8, "reposo: {} MiB", rest.private_mib);
+        assert!(one.private_mib <= 16, "reposo 1 ventana: {} MiB", one.private_mib);
+        assert!(four.private_mib <= 24, "reposo 4 ventanas: {} MiB", four.private_mib);
+        assert!(eight.private_mib <= 32, "reposo 8 ventanas: {} MiB", eight.private_mib);
+        assert!(one_peak.private_mib <= 200, "pico 1 ventana: {} MiB", one_peak.private_mib);
+        assert!(four_peak.private_mib <= 200, "pico 4 ventanas: {} MiB", four_peak.private_mib);
+        assert!(eight_peak.private_mib <= 200, "pico 8 ventanas: {} MiB", eight_peak.private_mib);
         // Cerrar todas sin borrador: queda una sola reutilizable.
         for h in hwnds.clone() {
             close_window(h);
         }
-        wait_all_preserve();
-        let _after_close = mem_sample("tras cerrar todas");
+        wait_all();
+        let after_close = mem_sample("tras cerrar todas");
+        assert!(
+            after_close.private_mib < rest.private_mib + 16,
+            "tras cerrar no vuelve a menos de 16 MiB del reposo: {} -> {} MiB",
+            rest.private_mib, after_close.private_mib
+        );
         assert_eq!(all_hwnds().len(), 1, "una cerrada reutilizable");
         expire_reusable();
-        wait_all_preserve();
+        wait_all();
         let after_expiry = mem_sample("tras vencer el plazo de 60 s (acortado)");
         assert!(all_hwnds().is_empty(), "sin ventanas tras la caducidad");
         // 50 aperturas y cierres seguidos: sin crecimiento sostenido.
         // El heap compromete páginas en las primeras aperturas y las
         // reutiliza después: se compara tras un calentamiento de 10,
         // no contra el reposo sin ventanas.
-        wait_all_preserve();
+        wait_all();
         let _antes_loop = mem_sample("antes de 50 aperturas/cierres");
         for _ in 0..10 {
             let h = open_memory_window();
             close_window(h);
         }
-        wait_all_preserve();
+        wait_all();
         let warm = mem_sample("tras 10 aperturas/cierres (calentamiento)");
         for _ in 0..40 {
             let h = open_memory_window();
             close_window(h);
         }
         expire_reusable();
-        wait_all_preserve();
+        wait_all();
         let after_loop = mem_sample("tras 50 aperturas/cierres y caducidad");
         assert!(
             after_loop.private_mib <= warm.private_mib + 16,
@@ -4017,6 +4071,150 @@ mod tests {
         assert!(after_expiry.user <= rest.user + 32, "USER tras caducidad: {} -> {}", rest.user, after_expiry.user);
         destroy_current();
         let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    /// Tiempo de `open()` con una captura 1920x1080: mediana de 5
+    /// aperturas, sin esperar a guardados ni OCR (ambos son asíncronos).
+    /// Solo a mano con `-- --ignored -- --nocapture`.
+    #[test]
+    #[ignore = "medición de tiempo de open: solo a mano con --ignored -- --nocapture"]
+    fn tiempo_open_mediana() {
+        let (data_dir, _lock) = test_data_dir("tiempo-open");
+        destroy_current();
+        drain_queue();
+        let mut times: Vec<f64> = Vec::new();
+        for _ in 0..5 {
+            let t0 = std::time::Instant::now();
+            let h = open_memory_window();
+            times.push(t0.elapsed().as_secs_f64() * 1000.0);
+            close_window(h);
+        }
+        times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!("tiempo open (ms): {:?}; mediana={:.1} ms", times, times[times.len() / 2]);
+        destroy_current();
+        crate::ocr::wait_idle();
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    /// Atribución sin ventanas: BGRA vivo, PNG reducido y PNG completo,
+    /// uno a la vez, con el resto soltado y `trim_working_set` entre pasos.
+    /// Solo a mano con `-- --ignored`.
+    #[test]
+    #[ignore = "atribución de memoria: solo a mano con --ignored -- --nocapture"]
+    fn atribucion_piezas_imagen() {
+        trim_working_set();
+        let _reposo = mem_sample("atribución: reposo");
+        let shot = Arc::new(Shot::new(synthetic_image(1920, 1080)));
+        let _bgra = mem_sample("atribución: solo BGRA 1920x1080");
+        let reducido = shot.png().to_vec();
+        let _bgra_reducido = mem_sample(&format!("atribución: BGRA + PNG reducido ({} bytes)", reducido.len()));
+        drop(reducido);
+        let completo = shot.with_img(|i| i.to_png()).expect("BGRA vivo");
+        let _bgra_completo = mem_sample(&format!("atribución: BGRA + PNG completo ({} bytes)", completo.len()));
+        drop(completo);
+        drop(shot);
+        trim_working_set();
+        let _suelto = mem_sample("atribución: tras soltar todo + trim");
+    }
+
+    /// Atribución de ventana: 1x1 (controles, RichEdit y fuentes) frente a
+    /// 1920x1080 tras `wait_all_preserve` (con los hilos de OCR aún
+    /// corriendo: es la cifra del pico, no del reposo). Solo a mano.
+    #[test]
+    #[ignore = "atribución de memoria: solo a mano con --ignored -- --nocapture"]
+    fn atribucion_ventana() {
+        let (data_dir, _lock) = test_data_dir("atribucion-ventana");
+        destroy_current();
+        drain_queue();
+        trim_working_set();
+        let _reposo = mem_sample("atribución ventana: reposo");
+        let h = open(HWND::default(), Conversation::new(), Arc::new(Shot::new(Image { w: 1, h: 1, px: vec![0, 0, 0, 255] })), None).expect("ventana 1x1");
+        drain_queue();
+        let _una_1x1 = mem_sample("atribución ventana: 1 ventana 1x1");
+        close_window(h);
+        destroy_current();
+        trim_working_set();
+        let _tras_1x1 = mem_sample("atribución ventana: tras cerrar 1x1 + trim");
+        let h = open_memory_window();
+        wait_all_preserve();
+        drain_queue();
+        let _una_grande = mem_sample("atribución ventana: 1 ventana 1920x1080 tras preserve (OCR en curso)");
+        close_window(h);
+        destroy_current();
+        let _tras_grande = mem_sample("atribución ventana: tras cerrar 1920x1080");
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    /// Pico y residuo de un solo OCR sobre el `-full.png` ya guardado:
+    /// sondea la privada cada 10 ms mientras el hilo vive. Solo a mano.
+    #[test]
+    #[ignore = "atribución de OCR: solo a mano con --ignored -- --nocapture"]
+    fn atribucion_ocr_un_hilo() {
+        let d = std::env::temp_dir().join(format!("lc-atrib-ocr1-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let shot = Arc::new(Shot::new(synthetic_image(1920, 1080)));
+        let _ = shot.preserve_full_async(&d.join("1-full.png"));
+        shot.wait_preserve();
+        trim_working_set();
+        let _antes = mem_sample("atribución OCR: tras preserve, BGRA suelto");
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = done.clone();
+        let run = Arc::clone(&shot);
+        let handle = std::thread::spawn(move || {
+            let _ = crate::ocr::recognize_shot(&run);
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+        let mut pico = 0usize;
+        while !done.load(std::sync::atomic::Ordering::Relaxed) {
+            pico = pico.max(mem_sample("atribución OCR: en curso").private_mib);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let _ = handle.join();
+        trim_working_set();
+        let _despues = mem_sample("atribución OCR: tras terminar + trim");
+        println!("atribución OCR: pico durante el OCR = {pico} MiB");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Lo mismo con cuatro OCR a la vez: si el pico cuádruplica al de un
+    /// hilo, el coste es por hilo (copias ampliadas), no el motor. Solo a mano.
+    #[test]
+    #[ignore = "atribución de OCR: solo a mano con --ignored -- --nocapture"]
+    fn atribucion_ocr_cuatro_hilos() {
+        let d = std::env::temp_dir().join(format!("lc-atrib-ocr4-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let mut shots = Vec::new();
+        for i in 0..4 {
+            let shot = Arc::new(Shot::new(synthetic_image(1920, 1080)));
+            let _ = shot.preserve_full_async(&d.join(format!("{i}-full.png")));
+            shot.wait_preserve();
+            shots.push(shot);
+        }
+        trim_working_set();
+        let _antes = mem_sample("atribución OCR x4: tras preserve");
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut handles = Vec::new();
+        for shot in shots {
+            let f = done.clone();
+            handles.push(std::thread::spawn(move || {
+                let _ = crate::ocr::recognize_shot(&shot);
+                f.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }));
+        }
+        let mut pico = 0usize;
+        while done.load(std::sync::atomic::Ordering::Relaxed) < 4 {
+            pico = pico.max(mem_sample("atribución OCR x4: en curso").private_mib);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        for h in handles {
+            let _ = h.join();
+        }
+        trim_working_set();
+        let _despues = mem_sample("atribución OCR x4: tras terminar + trim");
+        println!("atribución OCR x4: pico con 4 hilos a la vez = {pico} MiB");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// Orden Z real de `hwnds` de arriba a abajo, recorriendo con

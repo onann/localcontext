@@ -18,7 +18,7 @@ pub(super) fn update_window_title(hwnd: HWND) {
 
 pub(super) fn is_reusable_hidden(hwnd: HWND) -> bool {
     !unsafe { IsWindowVisible(hwnd).as_bool() }
-        && with(hwnd, |c| c.window_state == WindowState::Closed && c.hidden_reusable && c.cancel.is_none() && window_text(c.input).is_empty()).unwrap_or(false)
+        && with(hwnd, |c| c.window_state == WindowState::Closed && c.cancel.is_none() && window_text(c.input).is_empty()).unwrap_or(false)
 }
 
 pub(super) fn reusable_hidden() -> Option<HWND> {
@@ -167,7 +167,7 @@ pub fn restore_after_capture(success: bool) -> bool {
         }
         let insert_after = insert_after.unwrap_or(HWND_TOP);
         // Sin orden Z guardado (foto creada a mano en pruebas): chats
-        // y luego Ajustes, como antes.
+        // y luego Ajustes.
         let order = if snap.z.is_empty() {
             let mut v: Vec<HWND> = snap.chats.iter().map(|c| c.hwnd).collect();
             if let Some(s) = snap.settings {
@@ -202,7 +202,7 @@ pub fn restore_after_capture(success: bool) -> bool {
 }
 
 pub(super) fn show_chat(hwnd: HWND) {
-    if let Some(h) = with(hwnd, |c| { c.hidden_reusable = false; c.window_state = WindowState::Open; c.hwnd }) {
+    if let Some(h) = with(hwnd, |c| { c.window_state = WindowState::Open; c.hwnd }) {
         touch(hwnd);
         unsafe {
             let _ = KillTimer(h, TIMER_HIDE);
@@ -270,11 +270,6 @@ pub(super) fn close_window(hwnd: HWND) {
         destroy_chat(hwnd);
         return;
     }
-    for h in all_hwnds() {
-        if h != hwnd {
-            with(h, |c| c.hidden_reusable = false);
-        }
-    }
     // Sin borrador queda oculta reutilizable, pero como `hide_chat`:
     // suelta la captura sin comprimir y la miniatura, y programa el
     // trim a 2 s y la destrucción a 60 s si sigue oculta e inactiva.
@@ -283,7 +278,6 @@ pub(super) fn close_window(hwnd: HWND) {
     }
     with(hwnd, |c| {
         c.window_state = WindowState::Closed;
-        c.hidden_reusable = true;
         c.thumb = None;
     });
     unsafe {
@@ -445,7 +439,6 @@ pub(super) fn open(owner: HWND, conv: Conversation, shot: Arc<Shot>, near: Optio
         c.partial.clear();
         c.dirty = false;
         c.thumb = None;
-        c.hidden_reusable = false;
         c.window_state = WindowState::Open;
         c.pending_sources.clear();
         c.pending_direct = false;
@@ -648,7 +641,7 @@ pub(super) fn create(owner: HWND, conv: &Conversation) -> Option<HWND> {
                     gen: next_gen(), cancel: None, partial: String::new(), pending_sources: Vec::new(), pending_direct: false,
                     last_forced: None, stashed_prev: None, start: 0, dirty: false,
                     search_template: Config::load().browser_search_url,
-                    sel_range: CHARRANGE::default(), sel_text: String::new(), hidden_reusable: false, window_state: WindowState::Open,
+                    sel_range: CHARRANGE::default(), sel_text: String::new(), window_state: WindowState::Open,
                 },
             );
         });

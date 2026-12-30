@@ -1,6 +1,8 @@
 use super::*;
 use super::{window::*, layout::*, selection::*};
 
+/// Cancela la lectura en curso (si la hay) y descarta su estado: los
+/// resultados con la generación anterior no se aplican.
 pub(super) fn cancel_text_reading(hwnd: HWND) {
     cancel_text_ocr(hwnd);
     with(hwnd, |c| {

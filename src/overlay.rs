@@ -637,6 +637,7 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::image::test_helpers::real_icon;
     fn r(l: i32, t: i32, rr: i32, b: i32) -> RECT {
         RECT { left: l, top: t, right: rr, bottom: b }
     }
@@ -797,48 +798,7 @@ mod tests {
     /// miniatura como exactamente este recorte.
     const DEMO_SEL: RECT = RECT { left: 88, top: 178, right: 800, bottom: 338 };
 
-    /// Mezcla una imagen BGRA con alfa sobre `bg` (RGB) antes de
-    /// reescalar: `resized` promedia solo RGB e ignora el alfa, y
-    /// `SetDIBitsToDevice` con `DIB_RGB_COLORS` también lo ignora, así
-    /// que sin esta mezcla las zonas transparentes saldrían negras.
-    fn blend_over(src: &Image, bg: [u8; 3]) -> Image {
-        let mut px = Vec::with_capacity(src.px.len());
-        for p in src.px.as_chunks::<4>().0 {
-            let a = p[3] as u32;
-            let mix = |c: u8, bg_c: u8| ((c as u32 * a + bg_c as u32 * (255 - a) + 127) / 255) as u8;
-            px.extend_from_slice(&[mix(p[0], bg[2]), mix(p[1], bg[1]), mix(p[2], bg[0]), 255]);
-        }
-        Image { w: src.w, h: src.h, px }
-    }
 
-    /// Icono real de la app (PNG dentro de `assets/icon.ico`), la
-    /// entrada mayor (256 px), redimensionado. Se mezcla con alfa
-    /// sobre `bg` (RGB) antes de reescalar.
-    fn real_icon(size: u32, bg: [u8; 3]) -> Image {
-        let ico = std::fs::read("assets/icon.ico").expect("assets/icon.ico");
-        let count = u16::from_le_bytes([ico[4], ico[5]]) as usize;
-        let mut best: Option<Image> = None;
-        for i in 0..count {
-            let e = 6 + i * 16;
-            let (sz, off) = (u32::from_le_bytes([ico[e + 8], ico[e + 9], ico[e + 10], ico[e + 11]]) as usize,
-                            u32::from_le_bytes([ico[e + 12], ico[e + 13], ico[e + 14], ico[e + 15]]) as usize);
-            if ico[off..].starts_with(&[0x89, b'P', b'N', b'G']) {
-                let mut reader = png::Decoder::new(&ico[off..off + sz]).read_info().expect("cabecera del icono");
-                let mut buf = vec![0u8; reader.output_buffer_size()];
-                let info = reader.next_frame(&mut buf).expect("datos del icono");
-                let mut px = Vec::with_capacity((info.width * info.height * 4) as usize);
-                for p in buf[..(info.width * info.height * 4) as usize].as_chunks::<4>().0 {
-                    px.extend_from_slice(&[p[2], p[1], p[0], p[3]]);
-                }
-                let img = Image { w: info.width, h: info.height, px };
-                if best.as_ref().is_none_or(|b: &Image| img.w * img.h > b.w * b.h) {
-                    best = Some(img);
-                }
-            }
-        }
-        let best = best.expect("sin PNG en assets/icon.ico");
-        blend_over(&best, bg).resized(size, size)
-    }
 
     fn blit_icon(dc: HDC, img: &Image, x: i32, y: i32) {
         unsafe {

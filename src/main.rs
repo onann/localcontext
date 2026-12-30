@@ -9,6 +9,8 @@ mod diag;
 mod eval;
 mod harness;
 mod hdr;
+#[cfg(feature = "hdr-probe")]
+mod hdr_probe;
 mod hdr_helper;
 mod history;
 mod hotkey;

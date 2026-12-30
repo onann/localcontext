@@ -5,7 +5,6 @@ use super::{window::*, layout::*, request::*, selection::*};
 /// consulta `EM_EXSETSEL(-1, -1)` que se usaba antes dependía de lo que
 /// RichEdit hiciera con ese rango no documentado y podía devolver 0 con
 /// el contenido ya insertado.
-
 pub(super) fn text_end_raw(view: HWND) -> i32 {
     let gle = GETTEXTLENGTHEX { flags: GTL_DEFAULT, codepage: 1200 };
     send(view, EM_GETTEXTLENGTHEX, &gle as *const _ as usize, 0) as i32
@@ -353,9 +352,6 @@ pub(super) fn refresh_capture_buttons(hwnd: HWND) {
 }
 
 // ---------- Vista «Seleccionar texto» ----------
-
-/// Cancela la lectura en curso (si la hay) y descarta su estado: los
-/// resultados con la generación anterior no se aplican.
 
 pub(super) unsafe fn round_rect(dc: HDC, r: &RECT, color: COLORREF, radius: i32) {
     let (b, p) = (CreateSolidBrush(color), CreatePen(PS_SOLID, 1, color));

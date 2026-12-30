@@ -2199,12 +2199,16 @@ pub fn stop_all() {
 /// «Borrar historial»: corta y destruye todas las ventanas, para que
 /// ninguna conserve en memoria una conversación ya borrada del disco.
 pub fn forget() {
+    // Primero restaura lo ocultado para capturar (Ajustes y chats): si
+    // la foto se borrara sin restaurar, Ajustes no volvería nunca.
+    // Sin foto no hace nada; con foto, los chats restaurados se
+    // destruyen abajo y Ajustes queda visible.
+    let _ = restore_after_capture(false);
     for hwnd in all_hwnds() {
         stop_text_reading(hwnd);
         stop(hwnd);
         destroy_chat(hwnd);
     }
-    CAPTURE_SNAPSHOT.with(|s| *s.borrow_mut() = None);
     DRAFTS.with(|d| d.borrow_mut().clear());
 }
 
@@ -3918,6 +3922,26 @@ mod tests {
             "la nueva queda arriba y el orden Z real de las restauradas se conserva"
         );
         destroy_current();
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn forget_restaura_lo_oculto_para_capturar_antes_de_destruir() {
+        let (data_dir, _lock) = test_data_dir("forget-restore");
+        let hwnd = open(HWND::default(), Conversation::new(), Arc::new(Shot::new(synthetic_image(480, 240))), None).expect("chat abierto");
+        crate::settings::open(HWND::default());
+        let settings = crate::settings::window();
+        assert!(!settings.0.is_null(), "Ajustes abierto");
+        unsafe {
+            let _ = SetWindowPos(hwnd, None, -4000, -2000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            let _ = SetWindowPos(settings, None, -4000, -2000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        hide_for_capture();
+        assert!(!unsafe { IsWindowVisible(settings).as_bool() }, "Ajustes oculto para capturar");
+        forget();
+        assert!(unsafe { IsWindowVisible(settings).as_bool() }, "forget restaura Ajustes antes de destruir los chats");
+        assert!(all_hwnds().is_empty(), "los chats se destruyen");
+        unsafe { let _ = DestroyWindow(settings); }
         let _ = std::fs::remove_dir_all(&data_dir);
     }
 

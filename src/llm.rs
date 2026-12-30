@@ -22,7 +22,11 @@ use std::{
 const BOLD_INSTRUCTION: &str = "Marca en negrita los nombres propios, productos, términos técnicos y códigos de error que merezca la pena buscar, sin abusar.";
 use windows::{
     core::{w, HSTRING, PCWSTR, PWSTR},
-    Win32::Networking::WinHttp::*,
+    Win32::{
+        Foundation::{CloseHandle, GetLastError, HANDLE},
+        Networking::WinHttp::*,
+        System::Threading::{CreateEventW, ResetEvent, SetEvent, WaitForSingleObject},
+    },
 };
 
 pub enum Event {
@@ -85,7 +89,7 @@ fn transcribe_body(cfg: &Config, image_url: &str) -> Value {
 
 /// Lee el texto de la imagen (PNG ya ampliada por el llamador) y lo emite
 /// como texto plano. Sin `tools`, sin búsqueda y sin tocar `conv`.
-pub fn transcribe_text(cfg: &Config, png: &[u8], cancel: &AtomicBool, emit: &dyn Fn(TextEvent)) {
+pub fn transcribe_text(cfg: &Config, png: &[u8], stop: &Stop, emit: &dyn Fn(TextEvent)) {
     if cfg.model.trim().is_empty() {
         return emit(TextEvent::Error(crate::i18n::t_current(crate::i18n::Key::NoModelChosen).into()));
     }
@@ -99,7 +103,7 @@ pub fn transcribe_text(cfg: &Config, png: &[u8], cancel: &AtomicBool, emit: &dyn
     let mut truncated = false;
     let mut stream_err: Option<Vec<u8>> = None;
     let mut err = Vec::new();
-    let res = request(&join(&cfg.endpoint, "chat/completions"), &cfg.api_key(), Some(body.as_bytes()), &mut |status, data| {
+    let res = request(&join(&cfg.endpoint, "chat/completions"), &cfg.api_key(), Some(body.as_bytes()), stop, &mut |status, data| {
         if status != 200 {
             err.extend(data);
             return err.len() < 64 * 1024;
@@ -122,9 +126,9 @@ pub fn transcribe_text(cfg: &Config, png: &[u8], cancel: &AtomicBool, emit: &dyn
                 }
             }
         });
-        !cancel.load(Ordering::Relaxed)
+        !stop.requested()
     });
-    if cancel.load(Ordering::Relaxed) {
+    if stop.requested() {
         return;
     }
     let status = match (res, stream_err) {
@@ -226,7 +230,7 @@ pub(crate) fn probe_lock(key: &str) -> std::sync::Arc<Mutex<()>> {
 /// Lo declarado por `/v1/models` para el modelo, desde la caché de
 /// sesión o, con `probe_declared`, consultándolo y guardándolo en
 /// esa caché. `None` si el servidor no lo dice o falla la consulta.
-fn declared_vision_for(cfg: &crate::config::Config, probe_declared: bool) -> Option<bool> {
+fn declared_vision_for(cfg: &crate::config::Config, probe_declared: bool, stop: Option<&Stop>) -> Option<bool> {
     let vkey = format!("{}|{}", cfg.endpoint, cfg.model);
     if let Some(v) = declared_known(&vkey) {
         return Some(v);
@@ -234,7 +238,15 @@ fn declared_vision_for(cfg: &crate::config::Config, probe_declared: bool) -> Opt
     if !probe_declared {
         return None;
     }
-    let v = models_json(cfg).ok().and_then(|m| declared_vision(&m, &cfg.model));
+    let local;
+    let stop = match stop {
+        Some(s) => s,
+        None => {
+            local = Stop::new();
+            &local
+        }
+    };
+    let v = models_json(cfg, stop).ok().and_then(|m| declared_vision(&m, &cfg.model));
     if let Some(v) = v {
         vision_declared_set(&vkey, v);
     }
@@ -258,7 +270,7 @@ pub(crate) fn vision_initial(cfg: &crate::config::Config, probe_declared: bool) 
     if let Some(v) = checked_vision(cfg, &vkey) {
         return v;
     }
-    declared_vision_for(cfg, probe_declared).unwrap_or(true)
+    declared_vision_for(cfg, probe_declared, None).unwrap_or(true)
 }
 
 /// Activa el envío de la imagen releyendo la configuración del disco
@@ -314,17 +326,219 @@ fn handle(h: *mut c_void) -> Result<Handle, String> {
     }
 }
 
-/// Petición síncrona. `on_data` recibe el cuerpo a medida que llega; si devuelve `false` se corta.
-/// `timeouts` es (resolver, conectar, enviar, recibir) en milisegundos.
+/// Cancelación compartida entre el hilo que hace la petición y el hilo
+/// de interfaz que pulsa «Parar».
+///
+/// WinHTTP en modo asíncrono (`WINHTTP_FLAG_ASYNC`) avisa por
+/// `WinHttpSetStatusCallback` y las llamadas devuelven de inmediato,
+/// así que el hilo de la petición espera sobre un evento auto-reiniciable
+/// y puede despertar en cuanto se pide la parada. Cerrar un handle
+/// síncrono desde otro hilo mientras una llamada está en curso es una
+/// carrera; por eso el handle de petición solo se cierra desde el
+/// hilo de la petición, o desde `request` si no hay ninguna llamada
+/// en curso (estado protegido por un cerrojo). El slot garantiza un
+/// único cierre: quien lo saca del slot es quien lo cierra.
+pub struct Stop {
+    requested: AtomicBool,
+    state: Mutex<StopState>,
+}
+struct StopState {
+    req: Option<*mut c_void>,
+    in_call: bool,
+    event: Option<HANDLE>,
+    /// El handle ya se ha cerrado (por `request` o por el propio hilo):
+    /// no se debe tocar de nuevo ni re-registrarlo.
+    closed: bool,
+}
+impl Stop {
+    pub fn new() -> Self {
+        Self {
+            requested: AtomicBool::new(false),
+            state: Mutex::new(StopState { req: None, in_call: false, event: None, closed: false }),
+        }
+    }
+    pub fn requested(&self) -> bool {
+        self.requested.load(Ordering::Relaxed)
+    }
+    /// Pide la parada: si no hay llamada en curso, cierra el handle de
+    /// petición y despierta al hilo que espera; si la hay, el propio
+    /// hilo la cerrará al volver de la llamada (ver `end`).
+    pub fn request(&self) {
+        self.requested.store(true, Ordering::Relaxed);
+        let (req, event) = {
+            let mut s = self.state.lock().unwrap();
+            let req = if s.in_call { None } else { s.req.take() };
+            if req.is_some() {
+                s.closed = true;
+            }
+            (req, s.event)
+        };
+        unsafe {
+            if let Some(r) = req {
+                let _ = WinHttpCloseHandle(r);
+            }
+            if let Some(e) = event {
+                let _ = SetEvent(e);
+            }
+        }
+    }
+    fn reset_slot(&self) {
+        let mut s = self.state.lock().unwrap();
+        s.req = None;
+        s.in_call = false;
+        s.closed = false;
+    }
+    fn register(&self, req: *mut c_void) {
+        let mut s = self.state.lock().unwrap();
+        s.req = Some(req);
+        s.in_call = false;
+        s.closed = false;
+    }
+    /// Saca el handle del slot marcándolo cerrado; quien lo recibe es
+    /// quien lo cierra (único cierre posible).
+    fn take_for_close(&self) -> Option<*mut c_void> {
+        let mut s = self.state.lock().unwrap();
+        let req = s.req.take();
+        if req.is_some() {
+            s.closed = true;
+        }
+        req
+    }
+    fn is_closed(&self) -> bool {
+        self.state.lock().unwrap().closed
+    }
+    fn set_event(&self, event: HANDLE) {
+        self.state.lock().unwrap().event = Some(event);
+    }
+    fn clear_event(&self) {
+        self.state.lock().unwrap().event = None;
+    }
+    fn begin(&self, req: *mut c_void) {
+        let mut s = self.state.lock().unwrap();
+        s.req = Some(req);
+        s.in_call = true;
+    }
+    /// Marca el fin de una llamada: si la parada se pidió durante la
+    /// llamada, saca el handle del slot para que el hilo de la petición
+    /// lo cierre él (único cierre posible en ese caso).
+    fn end(&self) -> Option<*mut c_void> {
+        let mut s = self.state.lock().unwrap();
+        s.in_call = false;
+        if self.requested.load(Ordering::Relaxed) {
+            let req = s.req.take();
+            if req.is_some() {
+                s.closed = true;
+            }
+            req
+        } else {
+            None
+        }
+    }
+}
+unsafe impl Send for Stop {}
+unsafe impl Sync for Stop {}
+
+#[derive(Default)]
+struct AsyncInner {
+    send_done: bool,
+    headers_done: bool,
+    data_done: bool,
+    data_avail: u32,
+    read_done: bool,
+    read_len: u32,
+    error: Option<String>,
+}
+struct AsyncState {
+    inner: Mutex<AsyncInner>,
+    buf: Vec<u8>,
+    event: HANDLE,
+}
+impl AsyncState {
+    fn reset(&self, data: bool) {
+        let mut g = self.inner.lock().unwrap();
+        if data {
+            g.data_done = false;
+            g.data_avail = 0;
+            g.read_done = false;
+            g.read_len = 0;
+        } else {
+            g.send_done = false;
+            g.headers_done = false;
+        }
+        g.error = None;
+    }
+    fn wait_for(&self, stop: &Stop, pred: impl Fn(&AsyncInner) -> bool) -> bool {
+        while !stop.requested() {
+            if pred(&self.inner.lock().unwrap()) {
+                return true;
+            }
+            if self.inner.lock().unwrap().error.is_some() {
+                return false;
+            }
+            unsafe {
+                let _ = WaitForSingleObject(self.event, 50);
+                let _ = ResetEvent(self.event);
+            }
+        }
+        false
+    }
+    fn error(&self) -> Option<String> {
+        self.inner.lock().unwrap().error.clone()
+    }
+}
+
+unsafe extern "system" fn status_callback(
+    _h: *mut c_void,
+    context: usize,
+    status: u32,
+    _info: *mut c_void,
+    len: u32,
+) {
+    if context == 0 {
+        return;
+    }
+    let Some(state) = (context as *mut AsyncState).as_mut() else { return };
+    let mut g = state.inner.lock().unwrap();
+    match status {
+        WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE => {
+            g.send_done = true;
+        }
+        WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE => {
+            g.headers_done = true;
+        }
+        WINHTTP_CALLBACK_STATUS_DATA_AVAILABLE => {
+            g.data_done = true;
+            g.data_avail = len;
+        }
+        WINHTTP_CALLBACK_STATUS_READ_COMPLETE => {
+            g.read_done = true;
+            g.read_len = len;
+        }
+        WINHTTP_CALLBACK_STATUS_REQUEST_ERROR => {
+            g.error = Some(format!("WinHTTP error {}", GetLastError().0));
+        }
+        _ => return,
+    }
+    drop(g);
+    let _ = SetEvent(state.event);
+}
+
+/// Petición WinHTTP asíncrona. `on_data` recibe el cuerpo a medida que
+/// llega; si devuelve `false` se corta. `timeouts` es (resolver,
+/// conectar, enviar, recibir) en milisegundos. Con `stop` pedido, el
+/// handle de petición se cierra de verdad (por el propio hilo o por
+/// `request` si no hay llamada en curso) y se devuelve error.
 pub(crate) fn request_ext(
     url: &str,
     method: &str,
     body: Option<&[u8]>,
     headers: &[(&str, &str)],
     timeouts: (u32, u32, u32, u32),
+    stop: &Stop,
     on_data: &mut dyn FnMut(u16, &[u8]) -> bool,
 ) -> Result<u16, String> {
     let e = |e: windows::core::Error| e.message().trim().to_string();
+    stop.reset_slot();
     unsafe {
         let wurl: Vec<u16> = url.encode_utf16().collect();
         let mut c = URL_COMPONENTS {
@@ -338,82 +552,183 @@ pub(crate) fn request_ext(
         let part = |p: PWSTR, n: u32| HSTRING::from_wide(std::slice::from_raw_parts(p.0, n as usize)).unwrap_or_default();
         let host = part(c.lpszHostName, c.dwHostNameLength);
         let mut path = part(c.lpszUrlPath, c.dwUrlPathLength).to_string_lossy();
-        // La query va en ExtraInfo: sin ella, GET con ?userId= perdería el parámetro.
         if c.dwExtraInfoLength != u32::MAX {
             path.push_str(&part(c.lpszExtraInfo, c.dwExtraInfoLength).to_string_lossy());
         }
-
-        let session = handle(WinHttpOpen(w!("LocalCompanion"), WINHTTP_ACCESS_TYPE_NO_PROXY, PCWSTR::null(), PCWSTR::null(), 0))?;
+        let session = handle(WinHttpOpen(w!("LocalCompanion"), WINHTTP_ACCESS_TYPE_NO_PROXY, PCWSTR::null(), PCWSTR::null(), WINHTTP_FLAG_ASYNC))?;
         WinHttpSetTimeouts(session.0, timeouts.0 as i32, timeouts.1 as i32, timeouts.2 as i32, timeouts.3 as i32).map_err(e)?;
         let conn = handle(WinHttpConnect(session.0, &host, c.nPort, 0))?;
         let flags = if c.nScheme == WINHTTP_INTERNET_SCHEME_HTTPS { WINHTTP_FLAG_SECURE } else { WINHTTP_OPEN_REQUEST_FLAGS(0) };
         let verb: Vec<u16> = method.encode_utf16().collect();
         let verb_w = HSTRING::from_wide(&verb).unwrap_or_default();
         let path_w = HSTRING::from(&path);
-        let req = handle(WinHttpOpenRequest(conn.0, &verb_w, &path_w, PCWSTR::null(), PCWSTR::null(), std::ptr::null(), flags))?;
+        let req = WinHttpOpenRequest(conn.0, &verb_w, &path_w, PCWSTR::null(), PCWSTR::null(), std::ptr::null(), flags);
+        if req.is_null() {
+            return Err(windows::core::Error::from_win32().message());
+        }
+        stop.register(req);
+        // Llamada protegida: `end` cierra el handle si la parada se
+        // pidió durante la llamada; si no, lo guarda en el slot.
+        macro_rules! call {
+            ($expr:expr) => {{
+                stop.begin(req);
+                let r = $expr;
+                if let Some(h) = stop.end() {
+                    let _ = WinHttpCloseHandle(h);
+                }
+                r.map_err(e)
+            }};
+        }
+        // Si la parada se pidió entre dos llamadas (sin llamada en
+        // curso), cierra aquí el handle y aborta: la limpieza final
+        // lo verá ya cerrado y no lo tocará de nuevo.
+        macro_rules! bail_if_cancelled {
+            () => {
+                if stop.requested() {
+                    if let Some(h) = stop.take_for_close() {
+                        let _ = WinHttpCloseHandle(h);
+                    }
+                    return Err("cancelled".into());
+                }
+            };
+        }
+        let event = CreateEventW(None, false, false, None).map_err(|er| {
+            if let Some(h) = stop.take_for_close() {
+                let _ = WinHttpCloseHandle(h);
+            }
+            er.message().trim().to_string()
+        })?;
+        stop.set_event(event);
+        let state_ptr = Box::into_raw(Box::new(AsyncState {
+            inner: Mutex::new(AsyncInner::default()),
+            buf: vec![0u8; 16 * 1024],
+            event,
+        }));
+        let state = &mut *state_ptr;
         // Sin redirecciones automáticas: una clave no debe acabar en otro host.
-        let policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
-        let policy_bytes = policy.to_ne_bytes();
-        WinHttpSetOption(Some(req.0 as *const c_void), WINHTTP_OPTION_REDIRECT_POLICY, Some(&policy_bytes[..])).map_err(e)?;
-
-        let mut header_text = String::new();
-        for (k, v) in headers {
-            header_text += &format!("{k}: {v}\r\n");
-        }
-        let headers: Vec<u16> = header_text.encode_utf16().collect();
-        let n = body.map_or(0, <[u8]>::len) as u32;
-        WinHttpSendRequest(req.0, Some(&headers), body.map(|b| b.as_ptr() as *const c_void), n, n, 0).map_err(e)?;
-        WinHttpReceiveResponse(req.0, std::ptr::null_mut()).map_err(e)?;
-
-        let (mut status, mut len) = (0u32, 4u32);
-        WinHttpQueryHeaders(
-            req.0,
-            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-            PCWSTR::null(),
-            Some(&mut status as *mut _ as *mut c_void),
-            &mut len,
-            std::ptr::null_mut(),
-        )
-        .map_err(e)?;
-        if (300..400).contains(&status) {
-            return Err(crate::i18n::t_current(crate::i18n::Key::ServerRedirect).replace("{}", &status.to_string()));
-        }
-
-        let mut buf = vec![0u8; 16 * 1024];
-        loop {
-            // Con QueryDataAvailable cada token llega en cuanto lo manda el servidor.
-            let (mut avail, mut read) = (0u32, 0u32);
-            WinHttpQueryDataAvailable(req.0, &mut avail).map_err(e)?;
-            if avail == 0 {
-                return Ok(status as u16);
+        call!(WinHttpSetOption(
+            Some(req as *const c_void),
+            WINHTTP_OPTION_REDIRECT_POLICY,
+            Some(&WINHTTP_OPTION_REDIRECT_POLICY_NEVER.to_ne_bytes()[..])
+        ))?;
+        bail_if_cancelled!();
+        let result: Result<u16, String> = (|| {
+            // `WinHttpSetStatusCallback` devuelve el callback previo,
+            // no un `Result`: se protege a mano como las demás llamadas.
+            // La callback recibe el estado por `dwContext`, que se fija
+            // con WINHTTP_OPTION_CONTEXT antes de instalarla.
+            let ctx = (state_ptr as usize).to_ne_bytes();
+            call!(WinHttpSetOption(
+                Some(req as *const c_void),
+                WINHTTP_OPTION_CONTEXT_VALUE,
+                Some(&ctx[..])
+            ))?;
+            stop.begin(req);
+            let _prev = WinHttpSetStatusCallback(req, Some(status_callback), WINHTTP_CALLBACK_FLAG_ALL_NOTIFICATIONS, 0usize);
+            if let Some(h) = stop.end() {
+                let _ = WinHttpCloseHandle(h);
             }
-            WinHttpReadData(req.0, buf.as_mut_ptr() as *mut c_void, avail.min(buf.len() as u32), &mut read).map_err(e)?;
-            if read == 0 || !on_data(status as u16, &buf[..read as usize]) {
-                return Ok(status as u16);
+            bail_if_cancelled!();
+            let mut header_text = String::new();
+            for (k, v) in headers {
+                header_text += &format!("{k}: {v}\r\n");
             }
+            let header_w: Vec<u16> = header_text.encode_utf16().collect();
+            let n = body.map_or(0, <[u8]>::len) as u32;
+            state.reset(false);
+            call!(WinHttpSendRequest(req, Some(&header_w), body.map(|b| b.as_ptr() as *const c_void), n, n, 0))?;
+            bail_if_cancelled!();
+            if !state.wait_for(stop, |g| g.send_done) {
+                return Err(state.error().unwrap_or_else(|| "cancelled".into()));
+            }
+            state.reset(false);
+            call!(WinHttpReceiveResponse(req, std::ptr::null_mut()))?;
+            bail_if_cancelled!();
+            if !state.wait_for(stop, |g| g.headers_done) {
+                return Err(state.error().unwrap_or_else(|| "cancelled".into()));
+            }
+            let (mut status, mut len) = (0u32, 4u32);
+            call!(WinHttpQueryHeaders(
+                req,
+                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                PCWSTR::null(),
+                Some(&mut status as *mut _ as *mut c_void),
+                &mut len,
+                std::ptr::null_mut(),
+            ))?;
+            bail_if_cancelled!();
+            if (300..400).contains(&status) {
+                return Err(crate::i18n::t_current(crate::i18n::Key::ServerRedirect).replace("{}", &status.to_string()));
+            }
+            loop {
+                state.reset(true);
+                call!(WinHttpQueryDataAvailable(req, std::ptr::null_mut()))?;
+                bail_if_cancelled!();
+                if !state.wait_for(stop, |g| g.data_done) {
+                    return Err(state.error().unwrap_or_else(|| "cancelled".into()));
+                }
+                let avail = state.inner.lock().unwrap().data_avail;
+                if avail == 0 {
+                    return Ok(status as u16);
+                }
+                let want = avail.min(state.buf.len() as u32);
+                state.reset(true);
+                // El `avail` ya vino del callback: no se pasa el `buf`
+                // de nuevo a `reset` (se pierde). Se guarda en el inner
+                // antes de la lectura.
+                state.inner.lock().unwrap().data_avail = avail;
+                call!(WinHttpReadData(req, state.buf.as_mut_ptr() as *mut c_void, want, std::ptr::null_mut()))?;
+                bail_if_cancelled!();
+                if !state.wait_for(stop, |g| g.read_done) {
+                    return Err(state.error().unwrap_or_else(|| "cancelled".into()));
+                }
+                let read = state.inner.lock().unwrap().read_len;
+                if read == 0 || !on_data(status as u16, &state.buf[..read as usize]) {
+                    return Ok(status as u16);
+                }
+            }
+        })();
+        // Limpieza: si el handle ya se cerró (por `request` o por el
+        // propio hilo al volver de una llamada), no se toca; si no, se
+        // quita el callback y se cierra aquí (una sola vez).
+        if !stop.is_closed() {
+            stop.begin(req);
+            let _ = WinHttpSetStatusCallback(req, None, 0, 0);
+            if let Some(h) = stop.end().or_else(|| stop.take_for_close()) {
+                let _ = WinHttpCloseHandle(h);
+            }
+            drop(Box::from_raw(state_ptr));
+        } else {
+            // El callback ya no puede dispararse sobre un handle
+            // cerrado; se filtra el estado para no tocar memoria que
+            // WinHTTP pudiera aún referenciar.
+            std::mem::forget(Box::from_raw(state_ptr));
         }
+        stop.clear_event();
+        let _ = CloseHandle(event);
+        result
     }
 }
 
 /// Petición del modelo: POST con JSON y la clave del endpoint, 5 minutos para
 /// que llama-swap pueda cargar el modelo antes de responder.
-fn request(url: &str, key: &str, body: Option<&[u8]>, on_data: &mut dyn FnMut(u16, &[u8]) -> bool) -> Result<u16, String> {
+fn request(url: &str, key: &str, body: Option<&[u8]>, stop: &Stop, on_data: &mut dyn FnMut(u16, &[u8]) -> bool) -> Result<u16, String> {
     let mut owned = vec![("Content-Type".to_string(), "application/json".to_string())];
     if !key.is_empty() {
         owned.push(("Authorization".to_string(), format!("Bearer {key}")));
     }
     let headers: Vec<(&str, &str)> = owned.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
     let method = if body.is_some() { "POST" } else { "GET" };
-    request_ext(url, method, body, &headers, (4000, 4000, 30_000, 300_000), on_data)
+    request_ext(url, method, body, &headers, (4000, 4000, 30_000, 300_000), stop, on_data)
 }
 
 fn join(endpoint: &str, path: &str) -> String {
     format!("{}/{path}", endpoint.trim().trim_end_matches('/'))
 }
 
-fn models_json(cfg: &Config) -> Result<Value, String> {
+fn models_json(cfg: &Config, stop: &Stop) -> Result<Value, String> {
     let mut body = Vec::new();
-    let status = request(&join(&cfg.endpoint, "models"), &cfg.api_key(), None, &mut |_, d| {
+    let status = request(&join(&cfg.endpoint, "models"), &cfg.api_key(), None, stop, &mut |_, d| {
         body.extend(d);
         body.len() < 4 << 20
     })?;
@@ -447,7 +762,8 @@ fn model_aliases(m: &Value) -> Vec<String> {
 }
 
 pub fn list_models_with_vision(cfg: &Config) -> Result<Vec<ModelInfo>, String> {
-    let v = models_json(cfg)?;
+    let stop = Stop::new();
+    let v = models_json(cfg, &stop)?;
     Ok(v["data"]
         .as_array()
         .into_iter()
@@ -521,39 +837,22 @@ pub enum VisionCheck {
 /// La llama «Comprobar» en Ajustes y, si el servidor declara solo texto,
 /// la primera captura de `answer_mode_search`.
 pub fn probe_vision(cfg: &Config) -> VisionCheck {
-    let nunca = AtomicBool::new(false);
-    probe_vision_with_cancel(cfg, &nunca)
+    let stop = Stop::new();
+    probe_vision_with_cancel(cfg, &stop)
 }
 
-/// Como `probe_vision`, pero vigilando `cancel` mientras el modelo
-/// puede estar cargándose (~1 min): la petición corre en un hilo y el
-/// hilo principal la corta al pulsar «Parar» sin esperar a la red.
-/// El hilo desacoplado termina solo cuando el servidor responde.
-pub(crate) fn probe_vision_with_cancel(cfg: &Config, cancel: &AtomicBool) -> VisionCheck {
-    if cancel.load(Ordering::Relaxed) {
+/// Como `probe_vision`, pero con `stop` mientras el modelo puede estar
+/// cargándose (~1 min): la petición corre en el propio hilo con la
+/// WinHTTP asíncrona, así que «Parar» cierra la conexión de verdad
+/// sin hilo desacoplado que la abandonase.
+pub(crate) fn probe_vision_with_cancel(cfg: &Config, stop: &Stop) -> VisionCheck {
+    if stop.requested() {
         return VisionCheck::Cancelled;
     }
-    let cfg = cfg.clone();
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = tx.send(probe_vision_inner(&cfg));
-    });
-    loop {
-        match rx.recv_timeout(std::time::Duration::from_millis(50)) {
-            Ok(result) => return result,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                if cancel.load(Ordering::Relaxed) {
-                    return VisionCheck::Cancelled;
-                }
-            }
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                return VisionCheck::Error(crate::i18n::t_current(crate::i18n::Key::VisionCheckStopped).into());
-            }
-        }
-    }
+    probe_vision_inner(cfg, stop)
 }
 
-fn probe_vision_inner(cfg: &Config) -> VisionCheck {
+fn probe_vision_inner(cfg: &Config, stop: &Stop) -> VisionCheck {
     let mut px = Vec::with_capacity(128 * 128 * 4);
     for _row in 0..128 {
         for x in 0..128u32 {
@@ -575,12 +874,17 @@ fn probe_vision_inner(cfg: &Config) -> VisionCheck {
     })
     .to_string();
     let mut data = Vec::new();
-    let status = match request(&join(&cfg.endpoint, "chat/completions"), &cfg.api_key(), Some(body.as_bytes()), &mut |_, d| {
+    let status = match request(&join(&cfg.endpoint, "chat/completions"), &cfg.api_key(), Some(body.as_bytes()), stop, &mut |_, d| {
         data.extend(d);
         data.len() < 4 << 20
     }) {
         Ok(s) => s,
-        Err(e) => return VisionCheck::Error(crate::i18n::t_current(crate::i18n::Key::VisionCheckFailed).replace("{}", &e.to_string())),
+        Err(e) => {
+            if stop.requested() {
+                return VisionCheck::Cancelled;
+            }
+            return VisionCheck::Error(crate::i18n::t_current(crate::i18n::Key::VisionCheckFailed).replace("{}", &e.to_string()));
+        }
     };
     if status != 200 {
         return if rejects_images(status, &data) {
@@ -614,15 +918,15 @@ fn probe_vision_inner(cfg: &Config) -> VisionCheck {
 /// `save_vision_checked`. `Some(true)`/`Some(false)` solo si está
 /// comprobado o se acaba de comprobar; `None` si es error o cancelada,
 /// o si lo declarado no es solo texto (el llamador intenta la IA).
-pub(crate) fn probe_vision_if_declared_text(cfg: &Config, cancel: &AtomicBool) -> Option<bool> {
+pub(crate) fn probe_vision_if_declared_text(cfg: &Config, stop: &Stop) -> Option<bool> {
     let vkey = format!("{}|{}", cfg.endpoint, cfg.model);
     if let Some(v) = checked_vision(cfg, &vkey) {
         return Some(v);
     }
-    if declared_vision_for(cfg, true) != Some(false) {
+    if declared_vision_for(cfg, true, Some(stop)) != Some(false) {
         return None;
     }
-    if cancel.load(Ordering::Relaxed) {
+    if stop.requested() {
         return None;
     }
     let lock = probe_lock(&vkey);
@@ -631,7 +935,7 @@ pub(crate) fn probe_vision_if_declared_text(cfg: &Config, cancel: &AtomicBool) -
             Ok(guard) => break guard,
             Err(std::sync::TryLockError::Poisoned(e)) => break e.into_inner(),
             Err(std::sync::TryLockError::WouldBlock) => {
-                if cancel.load(Ordering::Relaxed) {
+                if stop.requested() {
                     return None;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(20));
@@ -641,7 +945,7 @@ pub(crate) fn probe_vision_if_declared_text(cfg: &Config, cancel: &AtomicBool) -
     if let Some(v) = checked_vision(cfg, &vkey) {
         return Some(v);
     }
-    match probe_vision_with_cancel(cfg, cancel) {
+    match probe_vision_with_cancel(cfg, stop) {
         VisionCheck::Yes => {
             save_vision_checked(&cfg.endpoint, &cfg.model, true);
             Some(true)
@@ -864,11 +1168,11 @@ pub fn answer_mode(
     cfg: &Config,
     conv: Conversation,
     shot: &Shot,
-    cancel: &AtomicBool,
+    stop: &Stop,
     emit: &dyn Fn(Event),
     forced: Option<harness::Mode>,
 ) {
-    answer_mode_search(cfg, conv, shot, cancel, emit, forced, None)
+    answer_mode_search(cfg, conv, shot, stop, emit, forced, None)
 }
 
 /// Búsqueda inyectable: devuelve resultados y el nombre del proveedor.
@@ -882,7 +1186,7 @@ pub(crate) fn answer_mode_search<'a>(
     cfg: &Config,
     mut conv: Conversation,
     shot: &Shot,
-    cancel: &AtomicBool,
+    stop: &Stop,
     emit: &dyn Fn(Event),
     forced: Option<harness::Mode>,
     search: Option<&'a SearchFn<'a>>,
@@ -913,8 +1217,8 @@ pub(crate) fn answer_mode_search<'a>(
         false
     } else if let Some(v) = checked_vision(cfg, &vkey) {
         v
-    } else if declared_vision_for(cfg, true) == Some(false) {
-        if cancel.load(Ordering::Relaxed) {
+    } else if declared_vision_for(cfg, true, Some(stop)) == Some(false) {
+        if stop.requested() {
             let _ = shot.preserve_full(&crate::history::full_path(&conv.id));
             write_turn_trace(cfg, trace_started, mode, &[], "", &[], "cancelled");
             return;
@@ -928,7 +1232,7 @@ pub(crate) fn answer_mode_search<'a>(
                 Ok(guard) => break guard,
                 Err(std::sync::TryLockError::Poisoned(e)) => break e.into_inner(),
                 Err(std::sync::TryLockError::WouldBlock) => {
-                    if cancel.load(Ordering::Relaxed) {
+                    if stop.requested() {
                         let _ = shot.preserve_full(&crate::history::full_path(&conv.id));
                         write_turn_trace(cfg, trace_started, mode, &[], "", &[], "cancelled");
                         return;
@@ -942,7 +1246,7 @@ pub(crate) fn answer_mode_search<'a>(
             v
         } else {
             emit(Event::Status(crate::i18n::t_current(crate::i18n::Key::CheckingVision).into()));
-            match probe_vision_with_cancel(cfg, cancel) {
+            match probe_vision_with_cancel(cfg, stop) {
                 VisionCheck::Yes => {
                     save_vision_checked(&cfg.endpoint, &cfg.model, true);
                     true
@@ -1008,7 +1312,7 @@ pub(crate) fn answer_mode_search<'a>(
             shot.release_img();
         }
         let _preserve_guard = PreserveGuard { shot };
-        if cancel.load(Ordering::Relaxed) {
+        if stop.requested() {
             write_turn_trace(cfg, trace_started, mode, &[], "", &[], "cancelled");
             return;
         }
@@ -1049,7 +1353,7 @@ pub(crate) fn answer_mode_search<'a>(
         let mut trace_attempts: Vec<crate::trace::Attempt> = Vec::new();
         let mut turn_text = String::new();
         while round < spec.max_rounds {
-            if cancel.load(Ordering::Relaxed) {
+            if stop.requested() {
                 write_turn_trace(cfg, trace_started, mode, &trace_attempts, &turn_text, &sources, "cancelled");
                 return;
             }
@@ -1058,7 +1362,7 @@ pub(crate) fn answer_mode_search<'a>(
             let body = chat_body(cfg, &messages, with_tools).to_string();
             let (mut sse, mut err, mut stream_err, mut got, mut round_text, mut calls) =
                 (Sse::default(), Vec::new(), None, false, String::new(), BTreeMap::new());
-            let res = request(&join(&cfg.endpoint, "chat/completions"), &cfg.api_key(), Some(body.as_bytes()), &mut |status, data| {
+            let res = request(&join(&cfg.endpoint, "chat/completions"), &cfg.api_key(), Some(body.as_bytes()), stop, &mut |status, data| {
                 if status != 200 {
                     err.extend(data);
                     return err.len() < 64 * 1024;
@@ -1079,9 +1383,9 @@ pub(crate) fn answer_mode_search<'a>(
                         emit(Event::Delta(t.into()));
                     }
                 });
-                !cancel.load(Ordering::Relaxed)
+                !stop.requested()
             });
-            if cancel.load(Ordering::Relaxed) {
+            if stop.requested() {
                 write_turn_trace(cfg, trace_started, mode, &trace_attempts, &turn_text, &sources, "cancelled");
                 return;
             }
@@ -1112,7 +1416,7 @@ pub(crate) fn answer_mode_search<'a>(
                     })).collect::<Vec<_>>(),
                 }));
                 for call in &calls {
-                    if cancel.load(Ordering::Relaxed) {
+                    if stop.requested() {
                         write_turn_trace(cfg, trace_started, mode, &trace_attempts, &turn_text, &sources, "cancelled");
                         return;
                     }
@@ -1131,7 +1435,7 @@ pub(crate) fn answer_mode_search<'a>(
                                 let started = Instant::now();
                                 let outcome = match search {
                                     Some(f) => f(&q),
-                                    None => search::search_traced(cfg, &q),
+                                    None => search::search_traced(cfg, &q, stop),
                                 };
                                 match outcome {
                                     Ok((r, provider)) => {
@@ -1160,7 +1464,7 @@ pub(crate) fn answer_mode_search<'a>(
                         }
                     };
                     messages.push(json!({"role": "tool", "tool_call_id": call.id, "content": content}));
-                    if cancel.load(Ordering::Relaxed) {
+                    if stop.requested() {
                         write_turn_trace(cfg, trace_started, mode, &trace_attempts, &turn_text, &sources, "cancelled");
                         return;
                     }
@@ -1248,7 +1552,7 @@ mod tests {
     }
 
     fn run_transcribe(cfg: Config, png: Vec<u8>) -> Vec<String> {
-        let cancel = AtomicBool::new(false);
+        let cancel = Stop::new();
         let events: Mutex<Vec<String>> = Default::default();
         let emit = |e: TextEvent| {
             let s = match e {
@@ -1490,7 +1794,7 @@ mod tests {
             messages: vec![crate::history::Message { role: "user".into(), text: text.into(), auto: false, ..Default::default() }],
         };
         let shot = crate::image::Shot::new(crate::image::Image { w: 1, h: 1, px: vec![0, 0, 0, 255] });
-        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let cancel = Stop::new();
         let events: std::sync::Mutex<Vec<String>> = Default::default();
         let emit = |e: Event| {
             let s = match e {
@@ -1581,7 +1885,7 @@ mod tests {
                     ..Default::default()
                 }],
             };
-            let cancel = AtomicBool::new(false);
+            let cancel = Stop::new();
             let events: Mutex<Vec<String>> = Default::default();
             let emit = |e: Event| {
                 let s = match e {
@@ -1740,7 +2044,8 @@ mod tests {
     #[test]
     fn redirect_is_a_clear_error() {
         let fake = fake_server(vec![(302, "found".into())]);
-        let err = request(&format!("{}/x", fake.base), "", None, &mut |_, _| true).unwrap_err();
+        let stop = Stop::new();
+        let err = request(&format!("{}/x", fake.base), "", None, &stop, &mut |_, _| true).unwrap_err();
         assert!(err.contains("302"), "{err}");
     }
 
@@ -1944,7 +2249,8 @@ mod tests {
             }
             let _ = tx.send(());
         });
-        assert_eq!(request(&url, "", Some(b"{}"), &mut |_, _| false), Ok(200));
+        let stop = Stop::new();
+        assert_eq!(request(&url, "", Some(b"{}"), &stop, &mut |_, _| false), Ok(200));
         assert!(rx.recv_timeout(std::time::Duration::from_secs(3)).is_ok(), "la conexión sigue abierta");
     }
 
@@ -1963,11 +2269,11 @@ mod tests {
     }
     static DATA_COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-    fn do_answer(cfg: Config, _chat: &Fake, forced: Option<harness::Mode>, text: &str, cancel: &AtomicBool) -> Vec<String> {
+    fn do_answer(cfg: Config, _chat: &Fake, forced: Option<harness::Mode>, text: &str, cancel: &Stop) -> Vec<String> {
         do_answer_shot(cfg, _chat, forced, text, cancel, crate::image::Image { w: 1, h: 1, px: vec![0, 0, 0, 255] })
     }
 
-    fn do_answer_shot(cfg: Config, _chat: &Fake, forced: Option<harness::Mode>, text: &str, cancel: &AtomicBool, img: crate::image::Image) -> Vec<String> {
+    fn do_answer_shot(cfg: Config, _chat: &Fake, forced: Option<harness::Mode>, text: &str, cancel: &Stop, img: crate::image::Image) -> Vec<String> {
         let conv = Conversation {
             id: "llm-cycle".into(),
             updated: 0,
@@ -2003,7 +2309,7 @@ mod tests {
 
     fn run_in_dir(cfg: Config, chat: &Fake, forced: Option<harness::Mode>, text: &str, data: &std::path::Path) -> Vec<String> {
         std::env::set_var("LOCALCOMPANION_DATA", data);
-        let cancel = AtomicBool::new(false);
+        let cancel = Stop::new();
         do_answer(cfg, chat, forced, text, &cancel)
     }
 
@@ -2029,7 +2335,7 @@ mod tests {
     /// Como `do_answer`, pero con el OCR de la captura dado: `Some("")`
     /// es el caso sin texto legible, que los demás helpers no cubren
     /// (fijan `Some("captura")`).
-    fn do_answer_ocr(cfg: Config, _chat: &Fake, forced: Option<harness::Mode>, text: &str, cancel: &AtomicBool, ocr: Option<String>) -> Vec<String> {
+    fn do_answer_ocr(cfg: Config, _chat: &Fake, forced: Option<harness::Mode>, text: &str, cancel: &Stop, ocr: Option<String>) -> Vec<String> {
         let conv = Conversation {
             id: "llm-cycle".into(),
             updated: 0,
@@ -2057,7 +2363,7 @@ mod tests {
 
     fn run_in_dir_ocr(cfg: Config, chat: &Fake, forced: Option<harness::Mode>, text: &str, data: &std::path::Path, ocr: Option<String>) -> Vec<String> {
         std::env::set_var("LOCALCOMPANION_DATA", data);
-        let cancel = AtomicBool::new(false);
+        let cancel = Stop::new();
         do_answer_ocr(cfg, chat, forced, text, &cancel, ocr)
     }
 
@@ -2430,6 +2736,161 @@ mod tests {
         let _ = std::fs::remove_dir_all(&data);
     }
 
+    /// Servidor que no responde (o responde a medias) y registra el
+    /// instante en que la conexión del cliente se cierra de verdad.
+    fn close_detect_server(phase: &'static str) -> (String, std::sync::Arc<std::sync::Mutex<Option<std::time::Instant>>>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let closed_at: std::sync::Arc<std::sync::Mutex<Option<std::time::Instant>>> = Default::default();
+        let seen = closed_at.clone();
+        std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else { return };
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+            let mut raw = Vec::new();
+            let mut byte = [0u8; 1];
+            let mut content_len = 0usize;
+            loop {
+                if stream.read(&mut byte).unwrap_or(0) == 0 { return; }
+                raw.push(byte[0]);
+                if raw.ends_with(b"\r\n\r\n") {
+                    for line in String::from_utf8_lossy(&raw).lines() {
+                        if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                    break;
+                }
+            }
+            let mut body_bytes = vec![0u8; content_len];
+            if content_len > 0 && stream.read_exact(&mut body_bytes).is_err() { return; }
+            match phase {
+                "after_headers" => {
+                    let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n");
+                }
+                "mid_text" => {
+                    let chunk = format!("data: {}\n\n", content_delta("parcial"));
+                    let _ = stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n", chunk.len(), chunk).as_bytes());
+                }
+                _ => {}
+            }
+            // Sin cabeceras (o a medias): esperar el cierre del cliente.
+            let mut b = [0u8; 1];
+            loop {
+                match stream.read(&mut b) {
+                    Ok(0) | Err(_) => {
+                        *seen.lock().unwrap() = Some(std::time::Instant::now());
+                        return;
+                    }
+                    Ok(_) => continue,
+                }
+            }
+        });
+        (base, closed_at)
+    }
+
+    fn request_closes_on_stop(phase: &'static str) {
+        let (base, closed_at) = close_detect_server(phase);
+        let url = format!("{base}/v1/chat/completions");
+        let stop = Stop::new();
+        let (res, elapsed) = std::thread::scope(|scope| {
+            let handle = scope.spawn(|| {
+                let started = std::time::Instant::now();
+                let r = request(&url, "", Some(b"{}"), &stop, &mut |_, _| true);
+                (r, started.elapsed())
+            });
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            stop.request();
+            handle.join().unwrap()
+        });
+        assert!(res.is_err(), "{phase}: {res:?}");
+        assert!(elapsed < std::time::Duration::from_secs(1), "{phase}: {elapsed:?}");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while closed_at.lock().unwrap().is_none() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(closed_at.lock().unwrap().is_some(), "{phase}: el servidor no vio el cierre");
+    }
+
+    #[test]
+    fn transcribe_stop_closes_and_returns_promptly() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else { return };
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+            let mut raw = Vec::new();
+            let mut byte = [0u8; 1];
+            let mut content_len = 0usize;
+            loop {
+                if stream.read(&mut byte).unwrap_or(0) == 0 { return; }
+                raw.push(byte[0]);
+                if raw.ends_with(b"\r\n\r\n") {
+                    for line in String::from_utf8_lossy(&raw).lines() {
+                        if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                    break;
+                }
+            }
+            let mut body_bytes = vec![0u8; content_len];
+            if content_len > 0 { let _ = stream.read_exact(&mut body_bytes); }
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+            let body = sse(vec![content_delta("hola")]);
+            let _ = stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes());
+        });
+        let png = crate::image::Image { w: 10, h: 10, px: vec![0; 100 * 4] }.to_png();
+        let mut cfg = test_cfg(&format!("{base}/v1"));
+        cfg.use_vision = true;
+        let stop = Stop::new();
+        let (events, elapsed) = std::thread::scope(|scope| {
+            let handle = scope.spawn(|| {
+                let started = std::time::Instant::now();
+                let events: std::sync::Mutex<Vec<String>> = Default::default();
+                let emit = |e: TextEvent| {
+                    if let TextEvent::Done(t) = e {
+                        events.lock().unwrap().push(t);
+                    }
+                };
+                transcribe_text(&cfg, &png, &stop, &emit);
+                (events.into_inner().unwrap(), started.elapsed())
+            });
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            stop.request();
+            handle.join().unwrap()
+        });
+        assert!(elapsed < std::time::Duration::from_secs(1), "{elapsed:?}");
+        assert!(events.is_empty(), "{events:?}");
+    }
+
+    #[test]
+    fn stop_before_headers_closes_connection() {
+        request_closes_on_stop("before_headers");
+    }
+
+    #[test]
+    fn stop_after_headers_without_data_closes_connection() {
+        request_closes_on_stop("after_headers");
+    }
+
+    #[test]
+    fn stop_mid_text_closes_connection() {
+        request_closes_on_stop("mid_text");
+    }
+
+    #[test]
+    fn stop_twice_is_safe_and_request_stays_cancelled() {
+        let (base, _closed) = close_detect_server("before_headers");
+        let url = format!("{base}/v1/chat/completions");
+        let stop = Stop::new();
+        stop.request();
+        stop.request();
+        let res = request(&url, "", Some(b"{}"), &stop, &mut |_, _| true);
+        assert!(res.is_err());
+    }
+
     #[test]
     fn cancel_during_auto_probe_stops_without_saving_or_chat() {
         use std::io::{Read, Write};
@@ -2477,7 +2938,7 @@ mod tests {
         let mut cfg = test_cfg(&format!("{base}/v1"));
         cfg.use_vision = true;
         cfg.web_search = false;
-        let cancel = AtomicBool::new(false);
+        let cancel = Stop::new();
         let (events, elapsed) = std::thread::scope(|scope| {
             let handle = scope.spawn(|| {
                 let started = std::time::Instant::now();
@@ -2485,7 +2946,7 @@ mod tests {
                 (ev, started.elapsed())
             });
             std::thread::sleep(std::time::Duration::from_millis(250));
-            cancel.store(true, Ordering::Relaxed);
+            cancel.request();
             handle.join().unwrap()
         });
         assert!(elapsed < std::time::Duration::from_millis(1000), "la cancelación tardó {elapsed:?}");
@@ -2542,7 +3003,7 @@ mod tests {
         let mut cfg = test_cfg(&format!("{base}/v1"));
         cfg.use_vision = true;
         cfg.web_search = false;
-        let cancel = AtomicBool::new(false);
+        let cancel = Stop::new();
         let (events, elapsed) = std::thread::scope(|scope| {
             let handle = scope.spawn(|| {
                 let started = std::time::Instant::now();
@@ -2557,7 +3018,7 @@ mod tests {
                 (ev, started.elapsed())
             });
             std::thread::sleep(std::time::Duration::from_millis(250));
-            cancel.store(true, Ordering::Relaxed);
+            cancel.request();
             handle.join().unwrap()
         });
         assert!(elapsed < std::time::Duration::from_millis(1000), "la cancelación tardó {elapsed:?}");
@@ -2581,7 +3042,8 @@ mod tests {
         let _guards = answer_guard();
         let data = unique_data_dir();
         std::env::set_var("LOCALCOMPANION_DATA", &data);
-        let cancel = AtomicBool::new(true);
+        let cancel = Stop::new();
+        cancel.request();
         let events = do_answer_shot(
             cfg.clone(),
             &fake,
@@ -2652,8 +3114,8 @@ mod tests {
         let mut cfg = test_cfg(&format!("{base}/v1"));
         cfg.use_vision = true;
         cfg.web_search = false;
-        let first_cancel = AtomicBool::new(false);
-        let second_cancel = AtomicBool::new(false);
+        let first_cancel = Stop::new();
+        let second_cancel = Stop::new();
         let dummy = Fake { base: base.clone(), requests: requests.clone() };
         let (first_events, second_events, second_elapsed) = std::thread::scope(|scope| {
             let first = scope.spawn(|| {
@@ -2674,7 +3136,7 @@ mod tests {
             // La segunda debe estar ya esperando el cerrojo cuando se
             // pulsa «Parar»: no debe esperar a que acabe la sonda.
             std::thread::sleep(std::time::Duration::from_millis(250));
-            second_cancel.store(true, Ordering::Relaxed);
+            second_cancel.request();
             let (second_events, second_elapsed) = second.join().unwrap();
             (first.join().unwrap(), second_events, second_elapsed)
         });

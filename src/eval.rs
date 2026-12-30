@@ -17,11 +17,7 @@ use crate::{
     llm::{self, Event},
 };
 use serde::Deserialize;
-use std::{
-    sync::atomic::AtomicBool,
-    sync::Mutex,
-    time::Instant,
-};
+use std::{sync::Mutex, time::Instant};
 
 #[derive(Deserialize)]
 struct Case {
@@ -143,7 +139,7 @@ fn run_case(cfg: &Config, case: &Case, index: usize) -> (bool, bool, Vec<usize>,
         messages,
     };
     let shot = crate::image::Shot::new(crate::image::Image { w: 1, h: 1, px: vec![0, 0, 0, 255] });
-    let cancel = AtomicBool::new(false);
+    let cancel = llm::Stop::new();
     let text = Mutex::new(String::new());
     let queries = Mutex::new(Vec::<String>::new());
     let results: Vec<crate::search::SearchResult> = case

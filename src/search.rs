@@ -4,7 +4,7 @@
 //! A internet solo sale el texto de la consulta (máximo 300 caracteres), nunca
 //! la imagen ni el OCR. Cada clave se envía únicamente a su propio proveedor.
 
-use crate::{config::Config, links::is_safe_http_url, llm::request_ext};
+use crate::{config::Config, links::is_safe_http_url, llm::{request_ext, Stop}};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -56,9 +56,10 @@ fn collect_with_timeouts(
     body: Option<&[u8]>,
     headers: &[(&str, &str)],
     timeouts: (u32, u32, u32, u32),
+    stop: &Stop,
 ) -> Result<(u16, Vec<u8>), String> {
     let mut data = Vec::new();
-    let status = request_ext(url, method, body, headers, timeouts, &mut |_, d| {
+    let status = request_ext(url, method, body, headers, timeouts, stop, &mut |_, d| {
         data.extend(d);
         data.len() < 8 << 20
     })?;
@@ -66,8 +67,8 @@ fn collect_with_timeouts(
 }
 
 /// Recoge el cuerpo completo con el timeout de búsqueda.
-fn collect(method: &str, url: &str, body: Option<&[u8]>, headers: &[(&str, &str)]) -> Result<(u16, Vec<u8>), String> {
-    collect_with_timeouts(method, url, body, headers, TIMEOUTS)
+fn collect(method: &str, url: &str, body: Option<&[u8]>, headers: &[(&str, &str)], stop: &Stop) -> Result<(u16, Vec<u8>), String> {
+    collect_with_timeouts(method, url, body, headers, TIMEOUTS, stop)
 }
 
 fn auth_headers(key: &str) -> Vec<(String, String)> {
@@ -111,7 +112,15 @@ fn finish(results: Vec<SearchResult>, provider: &str) -> Result<Vec<SearchResult
     Ok(results.into_iter().take(MAX_RESULTS).collect())
 }
 
+/// Envoltorio sin parada para llamantes externos; el flujo principal usa
+/// la variante `*_stop` con el `Stop` de la petición.
+#[allow(dead_code)]
 pub fn tavily_search(base: &str, key: &str, query: &str) -> Result<Vec<SearchResult>, String> {
+    let stop = Stop::new();
+    tavily_search_stop(base, key, query, &stop)
+}
+
+fn tavily_search_stop(base: &str, key: &str, query: &str, stop: &Stop) -> Result<Vec<SearchResult>, String> {
     let query = limit_query(query);
     if query.is_empty() {
         return Err(crate::i18n::t_current(crate::i18n::Key::SearchEmptyQuery).into());
@@ -123,7 +132,7 @@ pub fn tavily_search(base: &str, key: &str, query: &str) -> Result<Vec<SearchRes
     }))
     .map_err(|e| e.to_string())?;
     let headers = auth_headers(key);
-    let (status, data) = collect("POST", &join(base, "search"), Some(&body), &refs(&headers))?;
+    let (status, data) = collect("POST", &join(base, "search"), Some(&body), &refs(&headers), stop)?;
     let v = parse_json(status, &data, "Tavily")?;
     let results = v["results"]
         .as_array()
@@ -132,14 +141,22 @@ pub fn tavily_search(base: &str, key: &str, query: &str) -> Result<Vec<SearchRes
     finish(results, "Tavily")
 }
 
+/// Envoltorio sin parada para llamantes externos; el flujo principal usa
+/// la variante `*_stop` con el `Stop` de la petición.
+#[allow(dead_code)]
 pub fn firecrawl_search(base: &str, key: &str, query: &str) -> Result<Vec<SearchResult>, String> {
+    let stop = Stop::new();
+    firecrawl_search_stop(base, key, query, &stop)
+}
+
+fn firecrawl_search_stop(base: &str, key: &str, query: &str, stop: &Stop) -> Result<Vec<SearchResult>, String> {
     let query = limit_query(query);
     if query.is_empty() {
         return Err(crate::i18n::t_current(crate::i18n::Key::SearchEmptyQuery).into());
     }
     let body = serde_json::to_vec(&json!({"query": query, "limit": MAX_RESULTS})).map_err(|e| e.to_string())?;
     let headers = auth_headers(key);
-    let (status, data) = collect("POST", &join(base, "v2/search"), Some(&body), &refs(&headers))?;
+    let (status, data) = collect("POST", &join(base, "v2/search"), Some(&body), &refs(&headers), stop)?;
     let v = parse_json(status, &data, "Firecrawl")?;
     if v.get("success").and_then(Value::as_bool) == Some(false) {
         return Err(crate::i18n::t_current(crate::i18n::Key::FirecrawlError).into());
@@ -179,9 +196,10 @@ fn camofox_call(
     path: &str,
     body: Option<&[u8]>,
     timeouts: (u32, u32, u32, u32),
+    stop: &Stop,
 ) -> Result<(u16, Vec<u8>), String> {
     let headers = camofox_headers(key);
-    collect_with_timeouts(method, &join(base, path), body, &refs(&headers), timeouts)
+    collect_with_timeouts(method, &join(base, path), body, &refs(&headers), timeouts, stop)
 }
 
 /// Timeouts de una llamada Camofox repartiendo el tiempo restante del
@@ -202,12 +220,16 @@ fn camofox_json(
     path: &str,
     body: Option<&[u8]>,
     deadline: Instant,
+    stop: &Stop,
 ) -> Result<Value, String> {
     let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
         return Err(crate::i18n::t_current(crate::i18n::Key::CamofoxDeadline).replace("{}", &CAMOFOX_DEADLINE_SECS.to_string()));
     }
-    let (status, data) = camofox_call(base, key, method, path, body, camofox_timeouts(remaining))?;
+    if stop.requested() {
+        return Err("cancelled".into());
+    }
+    let (status, data) = camofox_call(base, key, method, path, body, camofox_timeouts(remaining), stop)?;
     if matches!(status, 401 | 403) {
         return Err(crate::i18n::t_current(crate::i18n::Key::CamofoxNeedsKey).into());
     }
@@ -220,6 +242,8 @@ fn close_tab(base: &str, key: &str, tab_id: &str, user_id: &str) {
     // hasta varios segundos si el servidor se queda colgado.
     let (base, key, tab_id, user_id) = (base.to_owned(), key.to_owned(), tab_id.to_owned(), user_id.to_owned());
     std::thread::spawn(move || {
+        // Cierre best-effort sin parada: no debe esperar a «Parar».
+        let stop = Stop::new();
         let body = serde_json::to_vec(&json!({"userId": user_id})).unwrap_or_default();
         let _ = camofox_call(
             &base,
@@ -228,6 +252,7 @@ fn close_tab(base: &str, key: &str, tab_id: &str, user_id: &str) {
             &format!("tabs/{tab_id}?userId={user_id}"),
             Some(&body),
             CAMOFOX_CLOSE_TIMEOUTS,
+            &stop,
         );
     });
 }
@@ -392,8 +417,12 @@ fn parse_snapshot_snippets(snapshot: &str) -> HashMap<String, String> {
     out
 }
 
+/// Envoltorio sin parada para llamantes externos; el flujo principal usa
+/// la variante `*_stop` con el `Stop` de la petición.
+#[allow(dead_code)]
 pub fn camofox_search(base: &str, key: &str, query: &str) -> Result<Vec<SearchResult>, String> {
-    camofox_search_with_deadline(base, key, query, Duration::from_secs(CAMOFOX_DEADLINE_SECS))
+    let stop = Stop::new();
+    camofox_search_with_deadline(base, key, query, Duration::from_secs(CAMOFOX_DEADLINE_SECS), &stop)
 }
 
 fn camofox_search_with_deadline(
@@ -401,6 +430,7 @@ fn camofox_search_with_deadline(
     key: &str,
     query: &str,
     budget: Duration,
+    stop: &Stop,
 ) -> Result<Vec<SearchResult>, String> {
     let query = limit_query(query);
     let Some(base) = normalize_camofox_base(base) else {
@@ -412,7 +442,7 @@ fn camofox_search_with_deadline(
     let deadline = Instant::now() + budget;
     let user_id = "localcompanion";
     let body = serde_json::to_vec(&json!({"userId": user_id, "sessionKey": "localcompanion"})).map_err(|e| e.to_string())?;
-    let v = camofox_json(&base, key, "POST", "tabs", Some(&body), deadline)?;
+    let v = camofox_json(&base, key, "POST", "tabs", Some(&body), deadline, stop)?;
     let tab_id = v["tabId"].as_str().unwrap_or_default().to_string();
     if tab_id.is_empty() {
         return Err(crate::i18n::t_current(crate::i18n::Key::CamofoxNoTab).into());
@@ -420,16 +450,16 @@ fn camofox_search_with_deadline(
     let result = (|| -> Result<Vec<SearchResult>, String> {
         let nav = json!({"userId": user_id, "macro": "@google_search", "query": query});
         let body = serde_json::to_vec(&nav).map_err(|e| e.to_string())?;
-        let v = camofox_json(&base, key, "POST", &format!("tabs/{tab_id}/navigate"), Some(&body), deadline)?;
+        let v = camofox_json(&base, key, "POST", &format!("tabs/{tab_id}/navigate"), Some(&body), deadline, stop)?;
         if v.get("ok").and_then(Value::as_bool) == Some(false) {
             return Err(crate::i18n::t_current(crate::i18n::Key::CamofoxNavFailed).into());
         }
-        let v = camofox_json(&base, key, "GET", &format!("tabs/{tab_id}/links?userId={user_id}&limit=50"), None, deadline)?;
+        let v = camofox_json(&base, key, "GET", &format!("tabs/{tab_id}/links?userId={user_id}&limit=50"), None, deadline, stop)?;
         // El snapshot solo aporta fragmentos emparejados por URL; si
         // falla, los enlaces bastan. Pero una página de bloqueo o de
         // consentimiento sí es un fallo del proveedor.
         let mut snippets = HashMap::new();
-        if let Ok(v) = camofox_json(&base, key, "GET", &format!("tabs/{tab_id}/snapshot?userId={user_id}"), None, deadline) {
+        if let Ok(v) = camofox_json(&base, key, "GET", &format!("tabs/{tab_id}/snapshot?userId={user_id}"), None, deadline, stop) {
             if let Some(snapshot) = v["snapshot"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
                 if is_blocked_snapshot(snapshot) {
                     return Err(crate::i18n::t_current(crate::i18n::Key::CamofoxBlockedPage).into());
@@ -447,13 +477,13 @@ fn camofox_search_with_deadline(
     result
 }
 
-type Providers = Vec<(&'static str, Box<dyn Fn(&str) -> Result<Vec<SearchResult>, String>>)>;
+type Providers<'a> = Vec<(&'static str, Box<dyn Fn(&str) -> Result<Vec<SearchResult>, String> + 'a>)>;
 
 /// Prueba los proveedores en orden; salta los no configurados y pasa al
 /// siguiente ante error de red, estado no 2xx o cero resultados.
-pub(crate) fn run_providers(
+pub(crate) fn run_providers<'a>(
     query: &str,
-    providers: Providers,
+    providers: Providers<'a>,
 ) -> Result<(Vec<SearchResult>, &'static str), String> {
     let mut last = crate::i18n::t_current(crate::i18n::Key::NoSearchProvider).to_string();
     for (name, run) in &providers {
@@ -470,21 +500,24 @@ pub(crate) fn run_providers(
 /// elegido en `search_providers`, pasando al siguiente ante un fallo.
 /// Igual que `search`, pero también dice qué proveedor ha respondido
 /// (para las trazas del arnés; sin claves ni cabeceras).
-pub fn search_traced(cfg: &Config, query: &str) -> Result<(Vec<SearchResult>, &'static str), String> {
+pub fn search_traced(cfg: &Config, query: &str, stop: &Stop) -> Result<(Vec<SearchResult>, &'static str), String> {
+    if stop.requested() {
+        return Err("cancelled".into());
+    }
     let mut providers: Providers = Vec::new();
     for p in cfg.usable_search_providers() {
         match p.id.as_str() {
             "tavily" => {
                 let (base, key) = ("https://api.tavily.com".to_string(), cfg.tavily_key());
-                providers.push(("Tavily", Box::new(move |q: &str| tavily_search(&base, &key, q))));
+                providers.push(("Tavily", Box::new(move |q: &str| tavily_search_stop(&base, &key, q, stop))));
             }
             "firecrawl" => {
                 let (base, key) = (cfg.firecrawl_url.clone(), cfg.firecrawl_key());
-                providers.push(("Firecrawl", Box::new(move |q: &str| firecrawl_search(&base, &key, q))));
+                providers.push(("Firecrawl", Box::new(move |q: &str| firecrawl_search_stop(&base, &key, q, stop))));
             }
             "camofox" => {
                 let (base, key) = (cfg.camofox_url.clone(), cfg.camofox_key());
-                providers.push(("Camofox", Box::new(move |q: &str| camofox_search(&base, &key, q))));
+                providers.push(("Camofox", Box::new(move |q: &str| camofox_search_with_deadline(&base, &key, q, Duration::from_secs(CAMOFOX_DEADLINE_SECS), stop))));
             }
             _ => {}
         }
@@ -696,7 +729,7 @@ mod tests {
         let _lock = crate::config::TEST_DATA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         crate::i18n::set_from_config_value("es");
         let fake = camofox_fake(r#"{"links":[]}"#, r#"{"url":"https://example.test","snapshot":""}"#);
-        let err = camofox_search_with_deadline(&fake.base, "", "hola", Duration::ZERO).unwrap_err();
+        let err = camofox_search_with_deadline(&fake.base, "", "hola", Duration::ZERO, &Stop::new()).unwrap_err();
         assert!(err.contains("plazo"), "{err}");
         assert!(fake.requests.lock().unwrap().is_empty(), "sin plazo no se consulta");
     }
@@ -772,7 +805,8 @@ mod tests {
             ..Default::default()
         };
         assert!(cfg.set_firecrawl_key("fc-test"));
-        let out = search_traced(&cfg, "q").unwrap();
+        let stop = Stop::new();
+        let out = search_traced(&cfg, "q", &stop).unwrap();
         assert_eq!(out.0[0].title, "FC");
         assert_eq!(out.1, "Firecrawl");
         assert_eq!(good.requests.lock().unwrap().len(), 1);
@@ -786,7 +820,7 @@ mod tests {
             ..Default::default()
         };
         assert!(cfg2.set_firecrawl_key("fc-test"));
-        assert_eq!(search_traced(&cfg2, "q").unwrap().0[0].title, "FC");
+        assert_eq!(search_traced(&cfg2, "q", &stop).unwrap().0[0].title, "FC");
     }
 
     #[test]
@@ -803,7 +837,8 @@ mod tests {
         };
         assert!(cfg.set_firecrawl_key("fc-test"));
         assert!(!cfg.any_search_provider());
-        assert!(search_traced(&cfg, "q").is_err());
+        let stop = Stop::new();
+        assert!(search_traced(&cfg, "q", &stop).is_err());
         assert!(good.requests.lock().unwrap().is_empty(), "desactivado nunca se consulta");
     }
 

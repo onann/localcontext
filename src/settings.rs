@@ -1690,6 +1690,7 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 }
                 match probe.outcome {
                     llm::VisionCheck::Cancelled => {
+                        set_note(&u, crate::i18n::t_current(crate::i18n::Key::VisionCheckStopped), false);
                         update_vision_status();
                     }
                     llm::VisionCheck::Error(e) => {

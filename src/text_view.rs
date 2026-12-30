@@ -31,6 +31,8 @@ pub enum AiState {
     Streaming(String),
     Done(String),
     DoneIncomplete(String),
+    /// Parado por el usuario: se conserva lo escrito.
+    Stopped(String),
     NoText,
     Failed,
 }
@@ -110,6 +112,20 @@ impl State {
         matches!(self.ai, AiState::Pending)
     }
 
+    /// Lectura de la IA en curso: mientras tanto se ofrece «Parar».
+    pub fn is_busy(&self) -> bool {
+        matches!(self.ai, AiState::Checking | AiState::Pending | AiState::Streaming(_))
+    }
+
+    /// Detiene la lectura conservando lo escrito y descarta el resto.
+    pub fn stop_ai(&mut self) {
+        match &self.ai {
+            AiState::Streaming(t) => self.ai = AiState::Stopped(t.clone()),
+            AiState::Pending | AiState::Checking => self.ai = AiState::Stopped(String::new()),
+            _ => {}
+        }
+    }
+
     /// Botón «Activar»: envío apagado y modelo que se sabe que ve,
     /// sin lectura de IA en curso.
     pub fn show_activate(&self) -> bool {
@@ -155,7 +171,7 @@ impl State {
     /// Si la lectura de la IA está terminada bien, su texto; si no, el
     /// OCR; si no, `None`. Sin rótulos ni notas.
     pub fn copy_all_text(&self) -> Option<String> {
-        if let AiState::Done(t) | AiState::DoneIncomplete(t) = &self.ai {
+        if let AiState::Done(t) | AiState::DoneIncomplete(t) | AiState::Stopped(t) = &self.ai {
             if !t.trim().is_empty() {
                 return Some(t.trim().to_string());
             }
@@ -185,7 +201,7 @@ impl State {
             _ => None,
         };
         let ai = match &self.ai {
-            AiState::Streaming(t) | AiState::Done(t) | AiState::DoneIncomplete(t) if !t.trim().is_empty() => Some(t.trim().to_string()),
+            AiState::Streaming(t) | AiState::Done(t) | AiState::DoneIncomplete(t) | AiState::Stopped(t) if !t.trim().is_empty() => Some(t.trim().to_string()),
             _ => None,
         };
         let ai_duplicate = matches!(&ai, Some(a) if ocr.as_deref().is_some_and(|o| same_text(o, a)));
@@ -202,7 +218,7 @@ impl State {
             match &self.ai {
                 AiState::Checking => out.push(Segment::new(SegmentKind::Note, i18n::t_current(i18n::Key::CheckingVision))),
                 AiState::Pending => out.push(Segment::new(SegmentKind::Note, i18n::t_current(i18n::Key::TextReadingAi))),
-                AiState::Streaming(_) | AiState::Done(_) | AiState::DoneIncomplete(_) => {
+                AiState::Streaming(_) | AiState::Done(_) | AiState::DoneIncomplete(_) | AiState::Stopped(_) => {
                     if let Some(a) = &ai {
                         out.push(Segment::new(SegmentKind::Label, i18n::t_current(i18n::Key::TextAiLabel)));
                         out.push(Segment::new(SegmentKind::Body, a));
@@ -210,6 +226,11 @@ impl State {
                         if matches!(self.ai, AiState::DoneIncomplete(_)) {
                             out.push(Segment::new(SegmentKind::Note, i18n::t_current(i18n::Key::TextAiIncomplete)));
                         }
+                        if matches!(self.ai, AiState::Stopped(_)) {
+                            out.push(Segment::new(SegmentKind::Note, i18n::t_current(i18n::Key::AnswerStopped)));
+                        }
+                    } else if matches!(self.ai, AiState::Stopped(_)) {
+                        out.push(Segment::new(SegmentKind::Note, i18n::t_current(i18n::Key::AnswerStopped)));
                     }
                 }
                 AiState::Failed => out.push(Segment::new(SegmentKind::Note, i18n::t_current(i18n::Key::TextAiFailed))),
@@ -251,7 +272,7 @@ impl State {
 
     fn ai_is_terminal(&self) -> bool {
         matches!(self.ai, AiState::Idle | AiState::NoText | AiState::Failed)
-            || self.ai_text().is_some_and(|_| matches!(self.ai, AiState::Done(_) | AiState::DoneIncomplete(_)))
+            || self.ai_text().is_some_and(|_| matches!(self.ai, AiState::Done(_) | AiState::DoneIncomplete(_) | AiState::Stopped(_)))
     }
 }
 
@@ -526,6 +547,25 @@ mod tests {
         assert!(s.apply_event(1, TextEvent::Delta("va".into())));
         assert!(s.render_text().contains("nuva"));
         assert_eq!(s.copy_all_text(), None);
+    }
+
+    #[test]
+    fn stop_ai_conserva_lo_escrito_y_marca_detenida() {
+        let mut s = State::new(1, true, None, false);
+        s.apply_ocr(1, Ok("ocr".into()));
+        assert!(s.apply_event(1, TextEvent::Delta("par".into())));
+        assert!(s.apply_event(1, TextEvent::Delta("cial".into())));
+        assert!(s.is_busy());
+        s.stop_ai();
+        assert!(!s.is_busy());
+        assert!(s.render_text().contains("parcial"), "{}", s.render_text());
+        assert!(s.render_text().contains("ocr"), "{}", s.render_text());
+        // Marcada como detenida, sin «Lendo…» ni «Lendo coa IA…».
+        assert!(s.render_text().to_lowercase().contains("deten") || s.render_text().contains("stopped"), "{}", s.render_text());
+        assert_eq!(s.copy_all_text(), Some("parcial".to_string()));
+        // Un evento tardío de la generación vieja no revive la lectura.
+        assert!(s.apply_event(1, TextEvent::Delta("viejo".into())));
+        assert!(!s.render_text().contains("viejo"));
     }
 
     #[test]

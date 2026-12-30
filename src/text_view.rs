@@ -48,6 +48,28 @@ pub struct State {
     no_vision_note: bool,
 }
 
+/// Tipo de un segmento: cuerpo leído, rótulo de origen o nota.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SegmentKind {
+    Body,
+    Label,
+    Note,
+}
+
+/// Fragmento del render con su tipo, para darle formato en el RichEdit
+/// sin interpretar el texto leído: solo se le aplica color y negrita.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Segment {
+    pub kind: SegmentKind,
+    pub text: String,
+}
+
+impl Segment {
+    fn new(kind: SegmentKind, text: impl Into<String>) -> Self {
+        Self { kind, text: text.into() }
+    }
+}
+
 impl State {
     pub fn new(gen: usize, ai_requested: bool, vision_off_model: Option<String>, no_vision_note: bool) -> Self {
         Self::new_with_ai(
@@ -146,10 +168,18 @@ impl State {
         None
     }
 
-    /// Texto plano para el RichEdit: OCR primero y lectura de la IA
-    /// debajo en bloque rotulado. Nunca muestra `SIN_TEXTO`.
+    /// Texto plano unido por `\n\n`, solo para las aserciones de
+    /// los tests (la producción formatea los segmentos).
+    #[cfg(test)]
     pub fn render_text(&self) -> String {
-        let mut out: Vec<String> = Vec::new();
+        self.render_segments().iter().map(|s| s.text.as_str()).collect::<Vec<_>>().join("\n\n")
+    }
+
+    /// Segmentos con su tipo para el formato del RichEdit: cuerpo en el
+    /// color del tema, rótulos en acento y negrita, notas en `MUTED`.
+    /// El texto leído se inserta tal cual: solo se le aplica formato.
+    pub fn render_segments(&self) -> Vec<Segment> {
+        let mut out: Vec<Segment> = Vec::new();
         let ocr = match &self.ocr {
             OcrState::Text(t) if !t.trim().is_empty() => Some(t.trim().to_string()),
             _ => None,
@@ -160,46 +190,52 @@ impl State {
         };
         let ai_duplicate = matches!(&ai, Some(a) if ocr.as_deref().is_some_and(|o| same_text(o, a)));
         if let Some(o) = &ocr {
-            out.push(i18n::t_current(i18n::Key::TextOcrLabel).to_string());
-            out.push(o.clone());
+            out.push(Segment::new(SegmentKind::Label, i18n::t_current(i18n::Key::TextOcrLabel)));
+            out.push(Segment::new(SegmentKind::Body, o));
         } else if !matches!(self.ocr, OcrState::Pending) && self.ai_is_terminal() && self.ai_text().is_none() {
             // Sin OCR ni lectura de IA que esperar: mensaje claro.
             if !matches!(self.ai, AiState::Failed) {
-                out.push(i18n::t_current(i18n::Key::TextNoText).to_string());
+                out.push(Segment::new(SegmentKind::Note, i18n::t_current(i18n::Key::TextNoText)));
             }
         }
         if self.ai_requested() && !ai_duplicate {
             match &self.ai {
-                AiState::Checking => out.push(i18n::t_current(i18n::Key::CheckingVision).to_string()),
-                AiState::Pending => out.push(i18n::t_current(i18n::Key::TextReadingAi).to_string()),
+                AiState::Checking => out.push(Segment::new(SegmentKind::Note, i18n::t_current(i18n::Key::CheckingVision))),
+                AiState::Pending => out.push(Segment::new(SegmentKind::Note, i18n::t_current(i18n::Key::TextReadingAi))),
                 AiState::Streaming(_) | AiState::Done(_) | AiState::DoneIncomplete(_) => {
                     if let Some(a) = &ai {
-                        out.push(i18n::t_current(i18n::Key::TextAiLabel).to_string());
-                        out.push(a.clone());
-                        out.push(i18n::t_current(i18n::Key::TextAiNote).to_string());
+                        out.push(Segment::new(SegmentKind::Label, i18n::t_current(i18n::Key::TextAiLabel)));
+                        out.push(Segment::new(SegmentKind::Body, a));
+                        out.push(Segment::new(SegmentKind::Note, i18n::t_current(i18n::Key::TextAiNote)));
                         if matches!(self.ai, AiState::DoneIncomplete(_)) {
-                            out.push(i18n::t_current(i18n::Key::TextAiIncomplete).to_string());
+                            out.push(Segment::new(SegmentKind::Note, i18n::t_current(i18n::Key::TextAiIncomplete)));
                         }
                     }
                 }
-                AiState::Failed => out.push(i18n::t_current(i18n::Key::TextAiFailed).to_string()),
+                AiState::Failed => out.push(Segment::new(SegmentKind::Note, i18n::t_current(i18n::Key::TextAiFailed))),
                 _ => {}
             }
         }
         if out.is_empty() && matches!(self.ocr, OcrState::Pending) {
             // Aún no hay nada: si la IA ya va, su aviso; si no, vacío.
             if matches!(self.ai, AiState::Checking) {
-                out.push(i18n::t_current(i18n::Key::CheckingVision).to_string());
+                out.push(Segment::new(SegmentKind::Note, i18n::t_current(i18n::Key::CheckingVision)));
             } else if matches!(self.ai, AiState::Pending) {
-                out.push(i18n::t_current(i18n::Key::TextReadingAi).to_string());
+                out.push(Segment::new(SegmentKind::Note, i18n::t_current(i18n::Key::TextReadingAi)));
             }
         }
         if let Some(model) = &self.vision_off_model {
-            out.push(i18n::t_current(i18n::Key::VisionOffSuggestion).replace("{}", model));
+            // Con «Activar» visible no se manda a Ajustes: se pulsa ahí.
+            let text = if self.show_activate() {
+                i18n::t_current(i18n::Key::TextVisionOffActivate).replace("{}", model)
+            } else {
+                i18n::t_current(i18n::Key::VisionOffSuggestion).replace("{}", model)
+            };
+            out.push(Segment::new(SegmentKind::Note, &text));
         } else if self.no_vision_note && !self.ai_requested() {
-            out.push(i18n::t_current(i18n::Key::TextNoVisionNote).to_string());
+            out.push(Segment::new(SegmentKind::Note, i18n::t_current(i18n::Key::TextNoVisionNote)));
         }
-        out.join("\n\n")
+        out
     }
 
     fn ai_requested(&self) -> bool {
@@ -248,22 +284,29 @@ pub fn button_width(text: &str, dpi: u32) -> i32 {
 }
 
 /// Vista de texto: «Volver» a la izquierda, «Activar» junto a ella
-/// si hay, «Copiar todo» a la derecha; la vista ocupa el resto.
+/// si hay, «Copiar todo» a la derecha; la vista ocupa el resto. Con
+/// error en curso, la vista baja para dejar una línea fuera del texto.
 pub fn text_layout(
     client: RECT,
     dpi: u32,
     back_w: i32,
     copy_w: i32,
     activate_w: Option<i32>,
-) -> (RECT, RECT, RECT, Option<RECT>) {
+    show_error: bool,
+) -> (RECT, RECT, RECT, Option<RECT>, Option<RECT>) {
     let s = |v| scale(v, dpi);
     let (l, r) = (s(14), client.right - s(14));
     let row = RECT { left: l, top: s(10), right: r, bottom: s(38) };
+    let (view_top, error) = if show_error {
+        (s(70), Some(RECT { left: l, top: s(40), right: r, bottom: s(64) }))
+    } else {
+        (s(46), None)
+    };
     let view = RECT {
         left: l,
-        top: s(46),
+        top: view_top,
         right: r,
-        bottom: (client.bottom - s(14)).max(s(47)),
+        bottom: (client.bottom - s(14)).max(view_top + 1),
     };
     let back = RECT { left: l, top: row.top, right: l + back_w.max(1), bottom: row.bottom };
     let copy = RECT { left: (r - copy_w.max(1)).max(back.right + s(8)), top: row.top, right: r, bottom: row.bottom };
@@ -272,14 +315,14 @@ pub fn text_layout(
         let right = left + w.max(1);
         (right + s(8) <= copy.left).then_some(RECT { left, top: row.top, right, bottom: row.bottom })
     });
-    (view, back, copy, activate)
+    (view, back, copy, activate, error)
 }
 
-pub fn text_layout_measured(client: RECT, dpi: u32, activate: bool) -> (RECT, RECT, RECT, Option<RECT>) {
+pub fn text_layout_measured(client: RECT, dpi: u32, activate: bool, show_error: bool) -> (RECT, RECT, RECT, Option<RECT>, Option<RECT>) {
     let back_w = button_width(i18n::t_current(i18n::Key::TextBack), dpi);
     let copy_w = button_width(i18n::t_current(i18n::Key::TextCopyAll), dpi);
     let activate_w = activate.then(|| button_width(i18n::t_current(i18n::Key::TextActivate), dpi));
-    text_layout(client, dpi, back_w, copy_w, activate_w)
+    text_layout(client, dpi, back_w, copy_w, activate_w, show_error)
 }
 
 // ---------- RichEdit plano ----------
@@ -300,10 +343,55 @@ pub fn plain_text(view: HWND) -> String {
     String::from_utf16_lossy(&buf[..stop]).replace("\r\n", "\n")
 }
 
-/// Sustituye todo el texto por texto plano sin mover la selección ni
-/// el desplazamiento: se guardan antes y se restauran después, acotados
-/// a la nueva longitud. Sin cambios, no toca el control.
-pub fn set_plain_text_preserving(view: HWND, text: &str) {
+/// Formato de un segmento: fuente del tema (`Segoe UI`) a 200 twips
+/// (10 pt, como el cuerpo de la conversación en `\fs20`), cuerpo en
+/// `FG`, rótulos en acento y negrita, notas en `MUTED`. Sin fondo
+/// propio: el fondo de selección del control queda intacto.
+fn charformat(kind: SegmentKind) -> CHARFORMAT2W {
+    let mut cf = CHARFORMAT2W::default();
+    cf.Base.cbSize = std::mem::size_of::<CHARFORMAT2W>() as u32;
+    cf.Base.dwMask = CFM_FACE | CFM_SIZE | CFM_COLOR | CFM_BOLD;
+    cf.Base.dwEffects = if kind == SegmentKind::Label { CFE_BOLD } else { CFE_EFFECTS(0) };
+    cf.Base.yHeight = 200;
+    cf.Base.crTextColor = match kind {
+        SegmentKind::Body => FG,
+        SegmentKind::Label => ACCENT,
+        SegmentKind::Note => MUTED,
+    };
+    cf.Base.bCharSet = DEFAULT_CHARSET;
+    let face = wide("Segoe UI");
+    cf.Base.szFaceName[..face.len() - 1].copy_from_slice(&face[..face.len() - 1]);
+    cf
+}
+
+/// Rangos de caracteres del texto unido con `\n\n`: cada `\n` vale
+/// dos unidades de cursor (el RichEdit guarda `\r\n`), dentro de los
+/// segmentos y en el separador.
+fn segment_ranges(segments: &[Segment]) -> Vec<(SegmentKind, CHARRANGE)> {
+    let cp_len = |s: &str| s.encode_utf16().count() as i32 + s.chars().filter(|c| *c == '\n').count() as i32;
+    let mut out = Vec::with_capacity(segments.len());
+    let mut start = 0;
+    for (i, seg) in segments.iter().enumerate() {
+        out.push((seg.kind, CHARRANGE { cpMin: start, cpMax: start + cp_len(&seg.text) }));
+        start += cp_len(&seg.text) + if i + 1 < segments.len() { 4 } else { 0 };
+    }
+    out
+}
+
+/// Aplica el formato por defecto (cuerpo) a todo el contenido, sin
+/// tocar el texto: al crear la vista y tras cada sustitución.
+pub fn apply_default_charformat(view: HWND) {
+    let cf = charformat(SegmentKind::Body);
+    send(view, EM_SETCHARFORMAT, SCF_DEFAULT as usize, &cf as *const _ as isize);
+    send(view, EM_SETCHARFORMAT, SCF_ALL as usize, &cf as *const _ as isize);
+}
+
+/// Sustituye todo el texto por segmentos con su formato sin mover la
+/// selección ni el desplazamiento: se guardan antes y se restauran
+/// después, acotados a la nueva longitud. Sin cambios, no toca el
+/// control (el formato ya aplicado se mantiene).
+pub fn set_segments_preserving(view: HWND, segments: &[Segment]) {
+    let text = segments.iter().map(|s| s.text.as_str()).collect::<Vec<_>>().join("\n\n");
     if plain_text(view).replace('\r', "") == text.replace('\r', "") {
         return;
     }
@@ -313,9 +401,18 @@ pub fn set_plain_text_preserving(view: HWND, text: &str) {
         let mut pos = POINT::default();
         send(view, EM_GETSCROLLPOS, 0, &mut pos as *mut _ as isize);
         send(view, WM_SETREDRAW, 0, 0);
-        let w = wide(text);
+        let w = wide(&text);
         let st = SETTEXTEX { flags: ST_UNICODE, codepage: 1200 };
         send(view, EM_SETTEXTEX, &st as *const _ as usize, w.as_ptr() as isize);
+        apply_default_charformat(view);
+        for (kind, range) in segment_ranges(segments) {
+            if kind == SegmentKind::Body {
+                continue;
+            }
+            send(view, EM_EXSETSEL, 0, &range as *const _ as isize);
+            let cf = charformat(kind);
+            send(view, EM_SETCHARFORMAT, SCF_SELECTION as usize, &cf as *const _ as isize);
+        }
         let end = crate::chat::text_end_raw_pub(view);
         let clamp = |v: i32| v.clamp(0, end.max(0));
         let range = CHARRANGE { cpMin: clamp(sel.cpMin), cpMax: clamp(sel.cpMax) };
@@ -325,6 +422,18 @@ pub fn set_plain_text_preserving(view: HWND, text: &str) {
         let _ = InvalidateRect(view, None, true);
     }
 }
+
+/// Formato efectivo del primer carácter del rango, con `SCF_SELECTION`:
+/// solo para el test de contraste.
+#[cfg(test)]
+pub(crate) fn charformat_at(view: HWND, range: CHARRANGE) -> CHARFORMAT2W {
+    let mut cf = CHARFORMAT2W::default();
+    cf.Base.cbSize = std::mem::size_of::<CHARFORMAT2W>() as u32;
+    send(view, EM_EXSETSEL, 0, &range as *const _ as isize);
+    send(view, EM_GETCHARFORMAT, SCF_SELECTION as usize, &mut cf as *mut _ as isize);
+    cf
+}
+
 
 /// Pone el texto en el portapapeles como `CF_UNICODETEXT`.
 /// `Err` con el mensaje del sistema si el portapapeles no se abre
@@ -424,6 +533,9 @@ mod tests {
         let mut s = State::new(1, false, Some("mi-modelo".into()), false);
         s.apply_ocr(1, Ok("texto".into()));
         assert!(s.render_text().contains("mi-modelo"));
+        // Con «Activar» visible se pulsa ahí, no se va a Ajustes.
+        assert!(s.render_text().contains("«Activar»"), "{}", s.render_text());
+        assert!(!s.render_text().contains("Ajustes"));
         let mut s2 = State::new(1, false, None, true);
         s2.apply_ocr(1, Ok("texto".into()));
         assert!(s2.render_text().contains("pequeño") || s2.render_text().contains("Small") || s2.render_text().contains("pequeno"));
@@ -435,13 +547,19 @@ mod tests {
             for w in [360, 480] {
                 let client = RECT { left: 0, top: 0, right: scale(w, dpi), bottom: scale(420, dpi) };
                 for activate in [false, true] {
-                    let (view, back, copy, act) = text_layout_measured(client, dpi, activate);
-                    assert!(back.right < copy.left, "dpi {dpi} w {w} act {activate}: {back:?} {copy:?}");
-                    if let Some(a) = act {
-                        assert!(back.right < a.left && a.right < copy.left, "dpi {dpi} w {w}: {back:?} {a:?} {copy:?}");
+                    for show_error in [false, true] {
+                        let (view, back, copy, act, error) = text_layout_measured(client, dpi, activate, show_error);
+                        assert!(back.right < copy.left, "dpi {dpi} w {w} act {activate}: {back:?} {copy:?}");
+                        if let Some(a) = act {
+                            assert!(back.right < a.left && a.right < copy.left, "dpi {dpi} w {w}: {back:?} {a:?} {copy:?}");
+                        }
+                        assert_eq!(error.is_some(), show_error, "dpi {dpi} err {show_error}");
+                        if let Some(e) = error {
+                            assert!(e.top > back.bottom && e.bottom <= view.top, "dpi {dpi}: {e:?} {view:?}");
+                        }
+                        assert!(view.top >= back.bottom, "dpi {dpi}: {view:?} {back:?}");
+                        assert!(view.right <= client.right - scale(14, dpi));
                     }
-                    assert!(view.top >= back.bottom, "dpi {dpi}: {view:?} {back:?}");
-                    assert!(view.right <= client.right - scale(14, dpi));
                 }
             }
         }
@@ -475,6 +593,87 @@ mod tests {
     fn activar_visible_con_envio_apagado_y_modelo_con_vision() {
         let s = State::new(1, false, Some("mi-modelo".into()), false);
         assert!(s.show_activate());
+    }
+
+    /// Contraste WCAG de un `COLORREF` (0x00BBGGRR) contra otro.
+    fn contrast(a: COLORREF, b: COLORREF) -> f64 {
+        let lum = |c: COLORREF| {
+            let f = |v: u8| {
+                let v = v as f64 / 255.0;
+                if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+            };
+            0.2126 * f(c.0 as u8) + 0.7152 * f((c.0 >> 8) as u8) + 0.0722 * f((c.0 >> 16) as u8)
+        };
+        let (l1, l2) = (lum(a), lum(b));
+        (l1.max(l2) + 0.05) / (l1.min(l2) + 0.05)
+    }
+
+    /// El formato aplicado se lee con `EM_GETCHARFORMAT`: cuerpo en
+    /// `FG`, rótulo en acento y negrita, nota en `MUTED`, todos a
+    /// 200 twips y con contraste ≥ 4,5:1 contra el fondo.
+    #[test]
+    fn formato_por_segmentos_contraste_sobre_fondo() {
+        use windows::{core::w, Win32::System::LibraryLoader::LoadLibraryW};
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(|| unsafe {
+            let _ = LoadLibraryW(w!("msftedit.dll"));
+            if let Ok(parent) = CreateWindowExW(
+                WINDOW_EX_STYLE(0), w!("STATIC"), w!(""), WS_POPUP, 0, 0, 10, 10,
+                None, None, instance(), None,
+            ) {
+                if let Ok(view) = CreateWindowExW(
+                    WINDOW_EX_STYLE(0), w!("RICHEDIT50W"), w!(""),
+                    WINDOW_STYLE(WS_CHILD.0 | WS_VSCROLL.0 | (ES_MULTILINE | ES_READONLY) as u32),
+                    0, 0, 10, 10, parent, None, instance(), None,
+                ) {
+                    let _ = DestroyWindow(view);
+                }
+                let _ = DestroyWindow(parent);
+            }
+        });
+        let (parent, view) = unsafe {
+            let parent = CreateWindowExW(
+                WINDOW_EX_STYLE(0), w!("STATIC"), w!(""), WS_POPUP, 0, 0, 400, 200,
+                None, None, instance(), None,
+            )
+            .expect("ventana oculta");
+            let _ = SetWindowPos(parent, None, -2000, -2000, 400, 200, SWP_NOZORDER | SWP_NOACTIVATE);
+            let _ = ShowWindow(parent, SW_SHOWNORMAL);
+            let view = CreateWindowExW(
+                WINDOW_EX_STYLE(0), w!("RICHEDIT50W"), w!(""),
+                WINDOW_STYLE(WS_CHILD.0 | WS_VSCROLL.0 | (ES_MULTILINE | ES_READONLY) as u32),
+                0, 0, 400, 200, parent, None, instance(), None,
+            )
+            .expect("RichEdit oculto");
+            (parent, view)
+        };
+        let segments = vec![
+            Segment::new(SegmentKind::Label, "OCR de Windows"),
+            Segment::new(SegmentKind::Body, "Hola\nmundo"),
+            Segment::new(SegmentKind::Note, "Una nota atenuada"),
+        ];
+        set_segments_preserving(view, &segments);
+        let ranges = segment_ranges(&segments);
+        let checks: [(&str, usize, COLORREF, bool); 3] = [
+            ("rótulo", 0, ACCENT, true),
+            ("cuerpo", 1, FG, false),
+            ("nota", 2, MUTED, false),
+        ];
+        for (name, i, expected, bold) in checks {
+            let (kind, range) = ranges[i];
+            let cf = charformat_at(view, range);
+            assert_eq!(cf.Base.crTextColor, expected, "{name}: color {kind:?}");
+            assert_eq!(cf.Base.yHeight, 200, "{name}: tamaño");
+            assert_eq!(cf.Base.dwEffects.0 & CFE_BOLD.0 != 0, bold, "{name}: negrita");
+            assert!(contrast(cf.Base.crTextColor, BG) >= 4.5, "{name}: contraste");
+        }
+        // Sin cambios, no se reescribe: el formato se conserva.
+        set_segments_preserving(view, &segments);
+        assert_eq!(charformat_at(view, ranges[1].1).Base.crTextColor, FG);
+        unsafe {
+            let _ = DestroyWindow(view);
+            let _ = DestroyWindow(parent);
+        }
     }
 
     /// RichEdit oculto con datos ficticios: al añadir la lectura de la
@@ -518,7 +717,8 @@ mod tests {
             (parent, view)
         };
         let initial: String = (0..120).map(|i| format!("Línea ficticia {i:03} (datos de prueba)")).collect::<Vec<_>>().join("\n");
-        set_plain_text_preserving(view, &initial);
+        let body = |t: &str| vec![Segment::new(SegmentKind::Body, t.to_string())];
+        set_segments_preserving(view, &body(&initial));
         // Selección en el OCR y desplazamiento hacia abajo.
         let sel = CHARRANGE { cpMin: 3, cpMax: 9 };
         send(view, EM_EXSETSEL, 0, &sel as *const _ as isize);
@@ -535,7 +735,7 @@ mod tests {
         let (before_sel, before_pos) = read_state(view);
         assert_ne!(before_pos.y, 0, "el desplazamiento no se aplicó");
         // Llega la lectura de la IA debajo del OCR.
-        set_plain_text_preserving(view, &format!("{initial}\n\nLectura ficticia de la IA"));
+        set_segments_preserving(view, &body(&format!("{initial}\n\nLectura ficticia de la IA")));
         let (after_sel, after_pos) = read_state(view);
         assert_eq!(after_sel, before_sel, "la selección se movió");
         assert_eq!(after_pos, before_pos, "el desplazamiento se movió");

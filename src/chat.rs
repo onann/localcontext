@@ -136,9 +136,10 @@ struct Chat {
     /// OCR e IA terminados de esta captura y modelo, para no repetirlos
     /// al volver a abrir la vista. Se borra al cambiar de captura.
     text_cache: Option<TextCache>,
-    /// Aviso «Copiado» / error de «Copiar todo» en curso.
-    text_copy_feedback: Option<String>,
-    text_copy_feedback_ok: bool,
+    /// «Copiado» en el botón «Copiar todo» durante 2 s, sin tocar el texto.
+    text_copied: bool,
+    /// Error de la vista de texto en una línea fuera del texto.
+    text_error: Option<String>,
     /// Diálogo «Guardar como…» abierto: no se abre un segundo.
     dialog_open: bool,
     /// «Traducir» visible solo si el OCR de la captura es otro idioma.
@@ -555,12 +556,15 @@ fn create(owner: HWND, conv: &Conversation) -> Option<()> {
         send(text_view, EM_SETBKGNDCOLOR, 0, BG.0 as isize);
         send(text_view, EM_EXLIMITTEXT, 0, 16 << 20);
         send(text_view, EM_AUTOURLDETECT, 0, 0);
+        // Formato del tema desde el primer carácter, no el negro por
+        // defecto del RichEdit: `render_text_view` lo reaplica.
+        text_view::apply_default_charformat(text_view);
 
         CHAT.set(Some(Chat {
             hwnd, owner, view, input, send: send_b, again, sel_btn, translate_btn, enable_btn,
             save_btn, save_as_btn, copy_btn, select_text_btn, text_view, text_back_btn, text_copy_btn, text_activate_btn,
             text_state: None, text_gen: 0, text_cancel: None, text_active: false,
-            text_cache: None, text_copy_feedback: None, text_copy_feedback_ok: false, dialog_open: false,
+            text_cache: None, text_copied: false, text_error: None, dialog_open: false,
             translate_visible: false, translate_used: false, translate_text: String::new(),
             enable_visible: false, pending_vision_off: None, pending_vision_off_suggestion: None,
             font: HFONT::default(), small: HFONT::default(),
@@ -586,15 +590,25 @@ fn create(owner: HWND, conv: &Conversation) -> Option<()> {
 }
 
 fn fonts() {
-    let Some((hwnd, input, old)) = with(|c| (c.hwnd, c.input, [c.font, c.small])) else { return };
+    let Some((hwnd, input, text_view, text_active, old)) =
+        with(|c| (c.hwnd, c.input, c.text_view, c.text_active, [c.font, c.small]))
+    else { return };
     let dpi = dpi_of(hwnd);
     let (font, small) = (make_font(14, dpi, false), make_font(12, dpi, false));
     with(|c| (c.font, c.small) = (font, small));
     send(input, WM_SETFONT, font.0 as usize, 1);
+    if text_active {
+        send(text_view, WM_SETFONT, font.0 as usize, 1);
+    }
     for f in old {
         unsafe {
             let _ = DeleteObject(f);
         }
+    }
+    // Tras un cambio de escala, el formato de la vista se reaplica
+    // (con el texto intacto, `set_segments_preserving` no reescribe).
+    if text_active {
+        render_text_view();
     }
 }
 
@@ -746,7 +760,8 @@ fn layout() {
         let (show_activate, has_copy) = with(|c| c.text_state.as_ref().map(|s| (s.show_activate(), s.copy_all_text().is_some()))).flatten().unwrap_or((false, false));
         let mut c = RECT::default();
         unsafe { let _ = GetClientRect(hwnd, &mut c); }
-        let (v, b, cp, act) = text_view::text_layout_measured(c, dpi_of(hwnd), show_activate);
+        let show_error = with(|c| c.text_error.is_some()).unwrap_or(false);
+        let (v, b, cp, act, _error) = text_view::text_layout_measured(c, dpi_of(hwnd), show_activate, show_error);
         for (h, r) in [(tv, v), (back, b), (copy, cp)] {
             unsafe {
                 let _ = SetWindowPos(h, None, r.left, r.top, (r.right - r.left).max(1), (r.bottom - r.top).max(1), SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
@@ -1313,26 +1328,28 @@ fn store_text_cache_ai(ai: text_view::AiState) {
 }
 
 fn render_text_view() {
-    let Some((view, mut text)) = with(|c| {
-        c.text_state.as_ref().map(|s| {
-            let mut t = s.render_text();
-            if let Some(fb) = &c.text_copy_feedback {
-                if !t.is_empty() {
-                    t.push_str("\n\n");
-                }
-                t.push_str(fb);
-            }
-            (c.text_view, t)
-        })
+    let Some((view, segments)) = with(|c| {
+        c.text_state.as_ref().map(|s| (c.text_view, s.render_segments()))
     }).flatten() else { return };
-    let _ = &mut text;
-    text_view::set_plain_text_preserving(view, &text);
+    text_view::set_segments_preserving(view, &segments);
     // El botón «Copiar todo» se desactiva si no hay nada que copiar.
     if let Some(copy) = with(|c| c.text_copy_btn) {
         let enabled = with(|c| c.text_state.as_ref().is_some_and(|s| s.copy_all_text().is_some())).unwrap_or(false);
         unsafe {
             let _ = EnableWindow(copy, if enabled { BOOL(1) } else { BOOL(0) });
         }
+    }
+}
+
+/// Solo cambia el texto del botón «Copiar todo» («Copiado» o su texto
+/// normal): el layout mide siempre el texto normal, así que el ancho
+/// no varía, y el RichEdit no se toca.
+fn refresh_text_copy_button() {
+    let Some((btn, copied)) = with(|c| (c.text_copy_btn, c.text_copied)) else { return };
+    let key = if copied { crate::i18n::Key::TextCopied } else { crate::i18n::Key::TextCopyAll };
+    set_text(btn, crate::i18n::t_current(key));
+    unsafe {
+        let _ = InvalidateRect(btn, None, true);
     }
 }
 
@@ -1452,7 +1469,8 @@ fn close_text_view() {
         // La caché se conserva: volver a abrir no repite OCR ni IA.
         with(|c| {
             c.text_active = false;
-            c.text_copy_feedback = None;
+            c.text_copied = false;
+            c.text_error = None;
         });
         layout();
         if let Some(input) = with(|c| c.input) {
@@ -1465,21 +1483,26 @@ fn close_text_view() {
 
 fn on_text_copy_all_click() {
     let Some(text) = with(|c| c.text_state.as_ref().and_then(|s| s.copy_all_text())).flatten() else { return };
-    let result = text_view::set_clipboard_text(&text);
-    let (feedback, ok) = match result {
-        Ok(()) => (crate::i18n::t_current(crate::i18n::Key::TextCopied).into(), true),
-        Err(e) => (crate::i18n::t_current(crate::i18n::Key::TextCopyFailed).replace("{}", &e), false),
-    };
-    with(|c| {
-        c.text_copy_feedback = Some(feedback);
-        c.text_copy_feedback_ok = ok;
-    });
+    match text_view::set_clipboard_text(&text) {
+        Ok(()) => { with(|c| c.text_copied = true); }
+        Err(e) => { with(|c| c.text_error = Some(crate::i18n::t_current(crate::i18n::Key::TextCopyFailed).replace("{}", &e))); }
+    }
     if let Some(hwnd) = with(|c| c.hwnd) {
         unsafe {
             let _ = SetTimer(hwnd, TIMER_TEXT_COPY, 2_000, None);
         }
     }
-    render_text_view();
+    // Éxito: solo el botón. Error: línea fuera del texto, con hueco.
+    if with(|c| c.text_error.is_some()).unwrap_or(false) {
+        layout();
+        if let Some(hwnd) = with(|c| c.hwnd) {
+            unsafe {
+                let _ = InvalidateRect(hwnd, None, true);
+            }
+        }
+    } else {
+        refresh_text_copy_button();
+    }
 }
 
 fn on_text_activate_click() {
@@ -1508,17 +1531,20 @@ fn on_text_activate_click() {
             launch_text_ai(shot, id, cfg, gen, cancel, target);
         }
         Err(e) => {
-            // Sin fingir que se activó: aviso temporal en la vista.
-            with(|c| {
-                c.text_copy_feedback = Some(e);
-                c.text_copy_feedback_ok = false;
-            });
+            // Sin fingir que se activó: error en una línea fuera del
+            // texto, durante 2 s, como en «Copiar todo».
+            with(|c| c.text_error = Some(e));
             if let Some(hwnd) = with(|c| c.hwnd) {
                 unsafe {
                     let _ = SetTimer(hwnd, TIMER_TEXT_COPY, 2_000, None);
                 }
             }
-            render_text_view();
+            layout();
+            unsafe {
+                if let Some(h) = with(|c| c.hwnd) {
+                    let _ = InvalidateRect(h, None, true);
+                }
+            }
         }
     }
 }
@@ -1792,6 +1818,23 @@ unsafe fn paint(hwnd: HWND) {
     // se pintan por debajo: solo queda la vista y sus botones.
     with(|c| {
         if c.text_active {
+            // Error de la vista de texto, fuera del RichEdit: su hueco
+            // lo reserva `layout()` y aquí se dibuja la línea.
+            if let Some(e) = &c.text_error {
+                let mut client = RECT::default();
+                unsafe { let _ = GetClientRect(hwnd, &mut client); }
+                let show_activate = c.text_state.as_ref().is_some_and(|s| s.show_activate());
+                let (_, _, _, _, error) = text_view::text_layout_measured(client, dpi, show_activate, true);
+                if let Some(mut r) = error {
+                    let old = SelectObject(dc, c.small);
+                    SetBkMode(dc, TRANSPARENT);
+                    SetTextColor(dc, theme::WARN);
+                    let mut t = wide(e);
+                    t.pop();
+                    DrawTextW(dc, &mut t, &mut r, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS | DT_NOPREFIX);
+                    SelectObject(dc, old);
+                }
+            }
             return;
         }
         if let Some(t) = &c.thumb {
@@ -1836,10 +1879,11 @@ unsafe fn draw_button(d: &DRAWITEMSTRUCT) {
     let (mut t, mut r) = (wide(&window_text(d.hwndItem)), d.rcItem);
     t.pop();
     match d.CtlID as usize {
-        ID_SAVE | ID_SAVE_AS | ID_COPY_CAPTURE => {
+        ID_SAVE | ID_SAVE_AS | ID_COPY_CAPTURE | ID_SELECT_TEXT => {
             let glyph = match d.CtlID as usize {
                 ID_SAVE => '\u{e74e}',
                 ID_SAVE_AS => '\u{e792}',
+                ID_SELECT_TEXT => '\u{e762}',
                 _ => '\u{e8c8}',
             };
             let icon_font = unsafe { theme::icon_font(dpi) };
@@ -2312,8 +2356,17 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             WM_TIMER if wp.0 == TIMER_TEXT_COPY => {
                 let _ = KillTimer(hwnd, TIMER_TEXT_COPY);
-                with(|c| c.text_copy_feedback = None);
-                render_text_view();
+                let had_error = with(|c| {
+                    let had = c.text_error.is_some();
+                    c.text_copied = false;
+                    c.text_error = None;
+                    had
+                }).unwrap_or(false);
+                if had_error {
+                    layout();
+                }
+                refresh_text_copy_button();
+                let _ = InvalidateRect(hwnd, None, true);
                 return LRESULT(0);
             }
             WM_TIMER if wp.0 == TIMER_FLUSH => {
@@ -3132,6 +3185,17 @@ mod tests {
         }
     }
 
+    /// Píxeles claros de texto sobre el fondo oscuro: con el formato
+    /// por defecto del RichEdit saldrían negros y este conteo caería.
+    fn assert_bright_pixels(hwnd: HWND) {
+        let (bits, _, _) = capture_bits(hwnd);
+        let bright = bits.as_chunks::<4>().0
+            .iter()
+            .filter(|px| px[0] > 150 && px[1] > 150 && px[2] > 150)
+            .count();
+        assert!(bright > 100, "pocos píxeles claros de texto: {bright}");
+    }
+
     fn capture_png(hwnd: HWND, path: &std::path::Path) {
         let (mut bits, w, h) = capture_bits(hwnd);
         for px in bits.as_chunks_mut::<4>().0 {
@@ -3566,12 +3630,33 @@ mod tests {
             let rendered = with(|c| c.text_state.as_ref().map(|s| s.render_text())).flatten().unwrap_or_default();
             assert!(rendered.contains(ocr) && rendered.contains(ai_done), "{rendered}");
             capture_png(hwnd, &dir.join(format!("text-ocr-ia-{name}dpi.png")));
+            assert_bright_pixels(hwnd);
             // Vista con el envío apagado: aparece el botón «Activar».
             inject_text_view(text_view::AiState::Idle, Some("modelo-demo".into()), true, ocr);
             drain_queue();
             let activate_visible = with(|c| c.text_activate_btn).is_some_and(|h| unsafe { IsWindowVisible(h).as_bool() });
             assert!(activate_visible, "con el envío apagado y un modelo que ve, «Activar» debe verse");
             capture_png(hwnd, &dir.join(format!("text-envio-apagado-{name}dpi.png")));
+            // Mucho texto: muchas líneas de OCR y de IA, con
+            // desplazamiento posible y sin recortar el render.
+            let many: String = (0..40).map(|i| format!("Línea {i:02} del texto capturado, con contenido suficiente para envolver")).collect::<Vec<_>>().join("\n");
+            let many_ai: String = (0..40).map(|i| format!("Línea {i:02} de la lectura de la IA, también con contenido para envolver")).collect::<Vec<_>>().join("\n");
+            inject_text_view(text_view::AiState::Done(many_ai), None, false, &many);
+            drain_queue();
+            capture_png(hwnd, &dir.join(format!("text-mucho-{name}dpi.png")));
+            // Parte seleccionada en el primer párrafo.
+            if let Some(view) = with(|c| c.text_view) {
+                let sel = CHARRANGE { cpMin: 0, cpMax: 60 };
+                unsafe {
+                    let _ = SetFocus(view);
+                }
+                send(view, EM_EXSETSEL, 0, &sel as *const _ as isize);
+                unsafe {
+                    let _ = InvalidateRect(view, None, true);
+                }
+                drain_queue();
+                capture_png(hwnd, &dir.join(format!("text-seleccion-{name}dpi.png")));
+            }
             close_chat();
         }
         set_test_dpi(None);

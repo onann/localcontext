@@ -137,6 +137,7 @@ pub fn t(lang: LanguageCode, key: Key) -> &'static str {
             Key::VisionOffUnknownNoText => "The screenshot has no readable text and image sending is turned off.",
             Key::VisionOffSuggestion => "“{}” can see images, but image sending is off. Turn on “Send the image if the model supports it” in Settings to send the image.",
             Key::VisionOffSuggestionUnknown => "Image sending is off. Turn on “Send the image if the model supports it” in Settings to send the image too.",
+            Key::TextVisionOffActivate => "“{}” can see images, but image sending is off. Press “Activate” to send the image.",
             Key::EnableAndRetry => "Turn on and retry",
             Key::VisionOffTitle => "Image sending off",
             Key::VisionOffSeesSubtitle => "This model sees images, but sending is off. Turn on the “Send the image if the model supports it” switch.",
@@ -309,6 +310,7 @@ pub fn t(lang: LanguageCode, key: Key) -> &'static str {
             Key::VisionOffUnknownNoText => "En la captura no hay texto legible y el envío de la imagen está desactivado.",
             Key::VisionOffSuggestion => "«{}» puede ver imágenes, pero el envío de la imagen está desactivado. Activa «Enviar la imagen si el modelo la admite» en Ajustes para enviar la imagen.",
             Key::VisionOffSuggestionUnknown => "El envío de la imagen está desactivado. Activa «Enviar la imagen si el modelo la admite» en Ajustes para enviar también la imagen.",
+            Key::TextVisionOffActivate => "«{}» puede ver imágenes, pero el envío de la imagen está desactivado. Pulsa «Activar» para enviar la imagen.",
             Key::EnableAndRetry => "Activar y reintentar",
             Key::VisionOffTitle => "Envío de imagen desactivado",
             Key::VisionOffSeesSubtitle => "Este modelo ve imágenes, pero el envío está desactivado. Enciende el interruptor «Enviar la imagen si el modelo la admite».",
@@ -481,6 +483,7 @@ pub fn t(lang: LanguageCode, key: Key) -> &'static str {
             Key::VisionOffUnknownNoText => "Na captura non hai texto lexible e o envío da imaxe está desactivado.",
             Key::VisionOffSuggestion => "«{}» pode ver imaxes, pero o envío da imaxe está desactivado. Activa «Enviar a imaxe se o modelo a admite» en Axustes para enviar a imaxe.",
             Key::VisionOffSuggestionUnknown => "O envío da imaxe está desactivado. Activa «Enviar a imaxe se o modelo a admite» en Axustes para enviar tamén a imaxe.",
+            Key::TextVisionOffActivate => "«{}» pode ver imaxes, pero o envío da imaxe está desactivado. Preme «Activar» para enviar a imaxe.",
             Key::EnableAndRetry => "Activar e reintentar",
             Key::VisionOffTitle => "Envío de imaxe desactivado",
             Key::VisionOffSeesSubtitle => "Este modelo ve imaxes, pero o envío está desactivado. Acende o interruptor «Enviar a imaxe se o modelo a admite».",
@@ -662,6 +665,7 @@ pub enum Key {
     VisionOffUnknownNoText,
     VisionOffSuggestion,
     VisionOffSuggestionUnknown,
+    TextVisionOffActivate,
     EnableAndRetry,
     VisionOffTitle,
     VisionOffSeesSubtitle,
@@ -953,7 +957,7 @@ mod tests {
     fn all_keys_have_three_languages() {
         use Key::*;
         let keys = [
-            IdleNoModel, LookingAtCapture, ThinkingOcrOnly, ThinkingOcrOnlyOff, VisionOffCanSee, VisionOffUnknownNoText, VisionOffSuggestion, VisionOffSuggestionUnknown, EnableAndRetry, VisionOffTitle, VisionOffSeesSubtitle, VisionOffSubtitle, VisionOffMenu, ReadingCaptureText, CheckingVision,
+            IdleNoModel, LookingAtCapture, ThinkingOcrOnly, ThinkingOcrOnlyOff, VisionOffCanSee, VisionOffUnknownNoText, VisionOffSuggestion, VisionOffSuggestionUnknown, TextVisionOffActivate, EnableAndRetry, VisionOffTitle, VisionOffSeesSubtitle, VisionOffSubtitle, VisionOffMenu, ReadingCaptureText, CheckingVision,
             NoModelChosen, NoTextNoVision, NoModelNoText, OcrFailed, RequestFailed, NoTextReturned,
             NoFinalAnswer, UnknownTool, SearchLimit, SearchingWeb, SearchFailed, BadSearchQuery,
             You, Companion, Send, Stop, Save, SaveAs, Copy, Translate, TranslateTo,

@@ -1,6 +1,3 @@
-#![allow(dead_code)]
-// Se quita al conectar la ventana de búsqueda.
-
 //! Búsqueda pura en el historial: sin Win32 ni disco. Los textos se
 //! guardan limpios y con una copia normalizada (`folded`) para comparar
 //! sin importar mayúsculas ni tildes; `ñ` equivale a `n`.
@@ -232,32 +229,30 @@ fn fold_one(c: char, out: &mut String) {
 /// caracteres devuelven su forma desplegada.
 fn base_letter(c: char) -> Option<&'static str> {
     Some(match c {
-        'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' | 'ă' | 'ą' | 'ȁ' | 'ȃ' | 'ȧ' => "a",
+        'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' | 'ă' | 'ą' => "a",
         'ç' | 'ć' | 'č' | 'ĉ' | 'ċ' => "c",
         'ð' | 'ď' | 'đ' => "d",
-        'è' | 'é' | 'ê' | 'ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' | 'ȅ' | 'ȩ' => "e",
-        'ĝ' | 'ğ' | 'ġ' | 'ģ' | 'ǧ' | 'ǵ' => "g",
+        'è' | 'é' | 'ê' | 'ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' => "e",
+        'ĝ' | 'ğ' | 'ġ' | 'ģ' => "g",
         'ĥ' | 'ħ' => "h",
-        'ì' | 'í' | 'î' | 'ï' | 'ī' | 'ĭ' | 'į' | 'ı' | 'ȉ' | 'ȋ' => "i",
-        'ĵ' | 'ȷ' => "j",
+        'ì' | 'í' | 'î' | 'ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' | 'ı' => "i",
+        'ĵ' => "j",
         'ķ' | 'ĸ' => "k",
         'ĺ' | 'ļ' | 'ľ' | 'ŀ' | 'ł' => "l",
-        'ñ' | 'ń' | 'ņ' | 'ň' | 'ŉ' | 'ŋ' | 'ȵ' | 'ǹ' => "n",
-        'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'ō' | 'ŏ' | 'ő' | 'ȍ' | 'ȏ' | 'ȫ' | 'ȭ' | 'ȯ' | 'ȱ' | 'ǭ' => "o",
-        'ŕ' | 'ŗ' | 'ř' | 'ȑ' | 'ȓ' => "r",
-        'ś' | 'ŝ' | 'ş' | 'š' | 'ȥ' => "s",
-        'ţ' | 'ť' | 'ŧ' | 'ƫ' | 'ƭ' => "t",
-        'ù' | 'ú' | 'û' | 'ü' | 'ũ' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' | 'ȕ' | 'ȗ' => "u",
-        'ý' | 'ÿ' | 'ŷ' | 'ȳ' | 'ș' | 'ȝ' => "y",
-        'ź' | 'ż' | 'ž' | 'ǯ' => "z",
+        'ñ' | 'ń' | 'ņ' | 'ň' | 'ŉ' | 'ŋ' => "n",
+        'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'ō' | 'ŏ' | 'ő' => "o",
+        'ŕ' | 'ŗ' | 'ř' => "r",
+        'ś' | 'ŝ' | 'ş' | 'š' | 'ș' | 'ſ' => "s",
+        'ţ' | 'ť' | 'ŧ' | 'ț' => "t",
+        'ù' | 'ú' | 'û' | 'ü' | 'ũ' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' => "u",
+        'ŵ' => "w",
+        'ý' | 'ÿ' | 'ŷ' => "y",
+        'ź' | 'ż' | 'ž' => "z",
         'ß' => "ss",
         'æ' => "ae",
         'œ' => "oe",
         'þ' => "th",
         'ĳ' => "ij",
-        'ǳ' | 'ǆ' => "dz",
-        'ǩ' => "k",
-        'Ǳ' => "p",
         _ => return None,
     })
 }
@@ -496,6 +491,31 @@ mod tests {
         assert_eq!(marks("facturas", &Query::parse("fact factu")), vec![0..5]);
         assert_eq!(marks("banana", &Query::parse("ana nan")), vec![1..6]);
         assert_eq!(marks("hola mundo", &Query::parse("mundo hola")), vec![0..4, 5..10]);
+    }
+
+    #[test]
+    fn base_letter_rango_latin1_y_extras() {
+        // Cada letra alfabética de U+00C0..=U+017F, normalizada, queda en
+        // ASCII minúsculas (excluye `×` y `÷`, que no son letras).
+        for cp in 0xC0u32..=0x17F {
+            let c = char::from_u32(cp).unwrap();
+            if !c.is_alphabetic() {
+                continue;
+            }
+            let mut folded = String::new();
+            fold_one(c, &mut folded);
+            assert!(!folded.is_empty(), "U+{cp:04X} {c} sin normalización");
+            assert!(
+                folded.chars().all(|ch| ch.is_ascii_lowercase()),
+                "U+{cp:04X} {c} -> {folded:?} no es ASCII minúscula"
+            );
+        }
+        assert_eq!(base_letter('ș'), Some("s"));
+        assert_eq!(base_letter('ț'), Some("t"));
+        assert_eq!(base_letter('ł'), Some("l"));
+        assert_eq!(base_letter('ø'), Some("o"));
+        assert_eq!(base_letter('đ'), Some("d"));
+        assert_eq!(fold("ȘȚ ŁØĐ"), "st lod");
     }
 
     #[test]

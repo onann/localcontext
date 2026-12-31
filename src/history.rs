@@ -136,6 +136,10 @@ fn load_file(p: &Path) -> Option<Conversation> {
     serde_json::from_slice(&fs::read(p).ok()?).ok()
 }
 
+pub fn load(id: &str) -> Option<Conversation> {
+    load_file(&history_dir().join(format!("{id}.json")))
+}
+
 /// Conversaciones vigentes, de más reciente a más antigua.
 pub fn list() -> Vec<Conversation> {
     let mut v: Vec<_> = fs::read_dir(history_dir())

@@ -22,6 +22,8 @@ pub const WM_APP_TEXT_EVENT: u32 = WM_APP + 10;
 pub const WM_APP_TEXT_OCR: u32 = WM_APP + 11;
 /// Sonda de visión de la vista de texto (LPARAM: `Box<(usize, Option<bool>)>`).
 pub const WM_APP_TEXT_VISION: u32 = WM_APP + 12;
+/// Historial cargado en segundo plano (LPARAM: `Box<(usize, Vec<crate::find::Doc>)>`).
+pub const WM_APP_FIND: u32 = WM_APP + 13;
 
 // COLORREF es 0x00BBGGRR.
 pub const BG: COLORREF = COLORREF(0x201c1b);

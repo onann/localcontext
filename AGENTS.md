@@ -13,7 +13,7 @@ Rust y Win32 nativo (crate `windows` 0.58).
 - `src/menu.rs`: menú de la bandeja owner-drawn (`MF_OWNERDRAW`/`WM_DRAWITEM`), cabecera con visión desde datos ya guardados.
 - `src/theme.rs`: paleta oscura compartida y dibujo (rectángulos redondeados, iconos Fluent) de chat, ajustes y menú.
 - `src/chat.rs`: ventana de conversación, envío de peticiones al modelo, fila Guardar/Guardar como…/Copiar sobre la foto y menú contextual sobre la miniatura.
-- `src/capture_io.rs`: guardar y copiar la captura a tamaño original (resolución viva → `<id>-full.png` → `<id>.png`, carpeta por defecto vía `SHGetKnownFolderPath`, diálogo `IFileSaveDialog` y portapapeles `CF_DIB`/`CF_DIBV5`/`PNG`).
+- `src/capture_io.rs`: guardar y copiar la captura a tamaño original (la precedencia BGRA vivo → `<id>-full.png` → reducido vive en `Shot`; carpeta por defecto vía `SHGetKnownFolderPath`, diálogo `IFileSaveDialog` y portapapeles `CF_DIB`/`CF_DIBV5`/`PNG`).
 - `src/config.rs`: ajustes, carpeta de datos, `save_dir` y clave cifrada con DPAPI.
 - `src/history.rs`: conversaciones guardadas y retención de 7 días; `<id>-full.png` con el original cuando supera `MAX_SEND`.
 - `src/hotkey.rs`: interpretación de atajos como `Ctrl+Shift+Space`.

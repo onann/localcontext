@@ -228,6 +228,28 @@ impl Shot {
         }
     }
 
+    /// `Shot` reabierto del historial: `reduced_png` son los bytes de
+    /// `<id>.png` tal cual están en disco y `full_path` es dónde está
+    /// `<id>-full.png`, si lo hubo. El reducido queda solo en `png`
+    /// (sin decodificarlo a BGRA) y sin imagen viva: la precedencia
+    /// original vivo → `-full.png` → reducido se resuelve en cada uso,
+    /// decodificando el `-full.png` solo cuando hace falta y soltándolo
+    /// después. `preserve_*` no escribe nada aquí (no hay BGRA vivo),
+    /// así que un `-full.png` existente nunca se sobrescribe con el
+    /// reducido.
+    pub fn from_reopened(reduced_png: Vec<u8>, full_path: Option<PathBuf>) -> Self {
+        let png = Arc::new(OnceLock::new());
+        let _ = png.set(reduced_png);
+        Self {
+            img: Arc::new(Mutex::new(None)),
+            png,
+            full: Arc::new(Mutex::new(FullState::Unknown)),
+            full_path: Mutex::new(full_path),
+            pending: Mutex::new(None),
+            capture: CaptureInfo::unknown(),
+        }
+    }
+
     pub fn capture(&self) -> CaptureInfo {
         self.capture
     }
@@ -277,6 +299,28 @@ impl Shot {
             }
         }
         Image::from_png(self.png()).ok().map(|img| f(&img))
+    }
+
+    /// PNG a tamaño original con la misma precedencia que `with_best`:
+    /// BGRA vivo, `-full.png` (solo si decodifica) y, por último, el
+    /// PNG reducido ya en memoria. Si el original está en disco se
+    /// devuelven sus bytes tal cual, sin recodificar; la imagen
+    /// decodificada para comprobarlo se suelta al volver. `None` si no
+    /// hay nada utilizable (ni vivo, ni `-full.png` válido, ni
+    /// reducido en memoria).
+    pub fn original_png_bytes(&self) -> Option<Vec<u8>> {
+        if let Some(img) = self.img_arc() {
+            return Some(img.to_png());
+        }
+        if let Some(path) = self.full_path().filter(|p| p.is_file()) {
+            if let Ok(bytes) = fs::read(&path) {
+                if Image::from_png(&bytes).is_ok() {
+                    return Some(bytes);
+                }
+            }
+        }
+        let png = self.png();
+        if png.is_empty() { None } else { Some(png.to_vec()) }
     }
 
     /// El `Arc` de la captura sin comprimir, sin clonar los píxeles.
@@ -632,6 +676,108 @@ mod tests {
         shot.wait_preserve();
         assert!(shot.with_img(|_| ()).is_none(), "el BGRA ya se soltó");
         assert_eq!(shot.with_best(|i| (i.w, i.h, i.px == orig.px)), Some((2000, 100, true)), "la mejor imagen es el `-full.png`, no el reducido");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn reabierto_usa_el_full_y_no_el_reducido_como_vivo() {
+        let d = std::env::temp_dir().join(format!("lc-reabierto-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let orig = Image { w: 2000, h: 100, px: [9, 9, 9, 255].repeat(2000 * 100) };
+        let reduced = orig.fit(MAX_SEND, MAX_SEND).into_owned();
+        assert_eq!(reduced.w, MAX_SEND, "el reducido cabe en MAX_SEND");
+        fs::write(d.join("42-full.png"), orig.to_png()).unwrap();
+        let shot = Shot::from_reopened(reduced.to_png(), Some(d.join("42-full.png")));
+        // El modelo sigue recibiendo el reducido...
+        assert_eq!(Image::from_png(shot.png()).unwrap().w, MAX_SEND);
+        // ...pero no hay BGRA vivo: al reabrir no se decodifica el
+        // original ni se retiene el reducido como si fuera vivo.
+        assert!(shot.with_img(|_| ()).is_none(), "reabierto no retiene BGRA vivo");
+        // OCR / «Seleccionar texto» deben ver el original guardado.
+        assert_eq!(shot.with_best(|i| (i.w, i.h, i.px == orig.px)), Some((2000, 100, true)), "el reabierto debe usar el `-full.png`, no el reducido");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn reabierto_sin_full_cae_al_reducido() {
+        let d = std::env::temp_dir().join(format!("lc-reabierto-sin-full-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let orig = Image { w: 2000, h: 100, px: [9, 9, 9, 255].repeat(2000 * 100) };
+        let reduced = orig.fit(MAX_SEND, MAX_SEND).into_owned();
+        // No se escribe ningún `-full.png`: la ruta se conoce, el fichero no existe.
+        let shot = Shot::from_reopened(reduced.to_png(), Some(d.join("43-full.png")));
+        assert_eq!(Image::from_png(shot.png()).unwrap().w, MAX_SEND);
+        assert_eq!(shot.with_best(|i| i.w), Some(MAX_SEND));
+        assert_eq!(Image::from_png(&shot.original_png_bytes().unwrap()).unwrap().w, MAX_SEND);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn reabierto_con_full_corrupto_cae_al_reducido() {
+        let d = std::env::temp_dir().join(format!("lc-reabierto-corrupto-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let orig = Image { w: 2000, h: 100, px: [9, 9, 9, 255].repeat(2000 * 100) };
+        let reduced = orig.fit(MAX_SEND, MAX_SEND).into_owned();
+        fs::write(d.join("44-full.png"), b"no es un png").unwrap();
+        let shot = Shot::from_reopened(reduced.to_png(), Some(d.join("44-full.png")));
+        assert_eq!(shot.with_best(|i| i.w), Some(MAX_SEND), "el `-full.png` corrupto no debe tapar el reducido");
+        assert_eq!(Image::from_png(&shot.original_png_bytes().unwrap()).unwrap().w, MAX_SEND);
+        // Tampoco se sobrescribe el fichero corrupto con el reducido.
+        shot.preserve_full_async(&d.join("44-full.png"));
+        assert_eq!(fs::read(d.join("44-full.png")).unwrap(), b"no es un png");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn reabierto_con_historial_borrado_usa_el_reducido_en_memoria() {
+        let d = std::env::temp_dir().join(format!("lc-reabierto-borrado-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let orig = Image { w: 2000, h: 100, px: [9, 9, 9, 255].repeat(2000 * 100) };
+        let reduced = orig.fit(MAX_SEND, MAX_SEND).into_owned();
+        fs::write(d.join("45-full.png"), orig.to_png()).unwrap();
+        let shot = Shot::from_reopened(reduced.to_png(), Some(d.join("45-full.png")));
+        // El historial se borra con el chat abierto: ya no queda fichero.
+        fs::remove_file(d.join("45-full.png")).unwrap();
+        assert_eq!(shot.with_best(|i| i.w), Some(MAX_SEND));
+        assert_eq!(Image::from_png(&shot.original_png_bytes().unwrap()).unwrap().w, MAX_SEND);
+        // Sin BGRA vivo, `preserve_*` no puede recrear el original: no
+        // debe escribir el reducido como `-full.png`.
+        shot.preserve_full_async(&d.join("45-full.png"));
+        assert!(!d.join("45-full.png").exists());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn reabierto_pequeno_no_crea_full() {
+        let d = std::env::temp_dir().join(format!("lc-reabierto-pequeno-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let small = Image { w: 100, h: 50, px: [7, 7, 7, 255].repeat(100 * 50) };
+        let shot = Shot::from_reopened(small.to_png(), Some(d.join("46-full.png")));
+        assert_eq!(shot.with_best(|i| (i.w, i.h)), Some((100, 50)));
+        assert_eq!(Image::from_png(&shot.original_png_bytes().unwrap()).unwrap().w, 100);
+        assert!(shot.preserve_full_async(&d.join("46-full.png")));
+        assert!(!d.join("46-full.png").exists());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn reabierto_no_sobrescribe_un_full_existente() {
+        let d = std::env::temp_dir().join(format!("lc-reabierto-no-sobrescribe-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        // El `-full.png` en disco guarda un original distinto del reducido.
+        let en_disco = Image { w: 2000, h: 100, px: [3, 3, 3, 255].repeat(2000 * 100) };
+        fs::write(d.join("47-full.png"), en_disco.to_png()).unwrap();
+        let reduced = Image { w: 1568, h: 78, px: [9, 9, 9, 255].repeat(1568 * 78) };
+        let shot = Shot::from_reopened(reduced.to_png(), Some(d.join("47-full.png")));
+        assert!(shot.preserve_full(&d.join("47-full.png")));
+        assert!(shot.preserve_full_async(&d.join("47-full.png")));
+        assert_eq!(Image::from_png(&fs::read(d.join("47-full.png")).unwrap()).unwrap().px, en_disco.px);
         let _ = fs::remove_dir_all(&d);
     }
 

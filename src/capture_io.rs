@@ -4,7 +4,6 @@
 
 use crate::{
     config::{data_dir, Config},
-    history,
     image::{Image, Shot},
     util::wide,
 };
@@ -36,62 +35,29 @@ use windows::{
     },
 };
 
-/// Original localizado: la imagen viva si aún se conserva, si no el
-/// PNG completo (`-full.png`) o el reducido (`<id>.png`).
-pub enum Original {
-    Live(std::sync::Arc<Image>),
-    Stored(PathBuf),
-}
-
-pub fn resolve_original_in(shot: &Shot, id: &str, dir: &Path) -> io::Result<Original> {
-    if let Some(img) = shot.img_arc() {
-        return Ok(Original::Live(img));
-    }
-    if let Some(full) = shot.full_path().filter(|p| p.is_file()) {
-        return Ok(Original::Stored(full));
-    }
-    let full = dir.join(format!("{id}-full.png"));
-    if full.is_file() {
-        return Ok(Original::Stored(full));
-    }
-    let reduced = dir.join(format!("{id}.png"));
-    if reduced.is_file() {
-        return Ok(Original::Stored(reduced));
-    }
-    Err(io::Error::new(io::ErrorKind::NotFound, crate::i18n::t_current(crate::i18n::Key::CaptureNotSaved)))
-}
-
-/// PNG a tamaño original de la conversación `id`. Si el historial se
-/// borró con el chat abierto y ya no queda ni imagen viva ni fichero,
-/// último recurso: el PNG reducido que ya está en memoria (`shot.png()`).
-pub fn original_png(shot: &Shot, id: &str) -> io::Result<Vec<u8>> {
-    match resolve_original_in(shot, id, &history::history_dir()) {
-        Ok(Original::Live(img)) => Ok(img.to_png()),
-        Ok(Original::Stored(p)) => fs::read(p),
-        Err(e) => {
-            let png = shot.png();
-            if png.is_empty() { Err(e) } else { Ok(png.to_vec()) }
-        }
-    }
+/// PNG a tamaño original: la precedencia (BGRA vivo → `-full.png` →
+/// reducido en memoria) vive en `Shot::original_png_bytes`, que
+/// también cubre el historial borrado con el chat abierto. Sin nada
+/// utilizable, error claro de «no guardada».
+pub fn original_png(shot: &Shot) -> io::Result<Vec<u8>> {
+    shot.original_png_bytes().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::NotFound, crate::i18n::t_current(crate::i18n::Key::CaptureNotSaved))
+    })
 }
 
 /// Guarda en `dir` con nombre de hora local, sin sobrescribir nunca.
-pub fn save_to_dir(shot: &Shot, id: &str, dir: &Path) -> io::Result<PathBuf> {
-    let png = original_png(shot, id)?;
+pub fn save_to_dir(shot: &Shot, dir: &Path) -> io::Result<PathBuf> {
+    let png = original_png(shot)?;
     write_unique_png(dir, &capture_file_name(), &png)
 }
 
-pub fn copy_original(shot: &Shot, id: &str, owner: HWND) -> io::Result<()> {
-    match resolve_original_in(shot, id, &history::history_dir()) {
-        Ok(Original::Live(img)) => copy_image(&img, owner),
-        Ok(Original::Stored(p)) => copy_image(&Image::from_png(&fs::read(p)?)?, owner),
-        Err(_) => {
-            let png = shot.png();
-            if png.is_empty() {
-                return Err(io::Error::new(io::ErrorKind::NotFound, crate::i18n::t_current(crate::i18n::Key::CaptureNotSaved)));
-            }
-            copy_image(&Image::from_png(png)?, owner)
-        }
+pub fn copy_original(shot: &Shot, owner: HWND) -> io::Result<()> {
+    // Misma precedencia que Guardar: `with_best` cae al reducido en
+    // memoria si el historial se borró o el `-full.png` no decodifica.
+    match shot.with_best(|img| copy_image(img, owner)) {
+        Some(Ok(())) => Ok(()),
+        Some(Err(e)) => Err(e),
+        None => Err(io::Error::new(io::ErrorKind::NotFound, crate::i18n::t_current(crate::i18n::Key::CaptureNotSaved))),
     }
 }
 
@@ -351,7 +317,6 @@ fn save_as_dialog_inner(owner: HWND, initial_dir: &Path, suggested: &str) -> Sav
 mod tests {
     use super::*;
     use crate::image::Shot;
-    use std::sync::Arc;
 
     fn img_2x2() -> Image {
         // Filas de arriba abajo: rojo, verde / azul, amarillo (BGRA).
@@ -408,13 +373,12 @@ mod tests {
 
     #[test]
     fn original_durante_el_guardado_asincrono_siempre_es_el_original() {
-        // `resolve_original_in` es lo que usan Guardar y Copiar, con un
-        // directorio explícito: sin depender de LOCALCOMPANION_DATA,
-        // que otros tests fijan en paralelo.
+        // `original_png` es lo que usan Guardar y «Guardar como…»:
+        // solo depende de lo que el `Shot` sabe, sin carpeta ni id.
         let d = std::env::temp_dir().join(format!("lc-orig-async-{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
-        let id = format!("async-{}", std::process::id());
+        let dest = d.join("async-full.png");
         let mut px = Vec::new();
         for y in 0..2000u32 {
             for x in 0..2000u32 {
@@ -422,44 +386,51 @@ mod tests {
             }
         }
         let shot = Shot::new(Image { w: 2000, h: 2000, px });
-        assert!(!shot.preserve_full_async(&d.join(format!("{id}-full.png"))), "guardado en curso");
+        assert!(!shot.preserve_full_async(&dest), "guardado en curso");
         // En cualquier momento del intervalo (imagen viva o `-full.png`
         // ya escrito) Guardar/Copiar ven el original, nunca el reducido.
         for _ in 0..5 {
-            match resolve_original_in(&shot, &id, &d).unwrap() {
-                Original::Live(img) => assert_eq!((img.w, img.h), (2000, 2000)),
-                Original::Stored(p) => {
-                    assert_eq!(p.file_name().unwrap().to_string_lossy(), format!("{id}-full.png"));
-                    assert_eq!((Image::from_png(&fs::read(&p).unwrap()).unwrap().w, Image::from_png(&fs::read(&p).unwrap()).unwrap().h), (2000, 2000));
-                }
-            }
+            let back = Image::from_png(&original_png(&shot).unwrap()).unwrap();
+            assert_eq!((back.w, back.h), (2000, 2000));
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         shot.wait_preserve();
-        match resolve_original_in(&shot, &id, &d).unwrap() {
-            Original::Stored(p) => assert_eq!(p.file_name().unwrap().to_string_lossy(), format!("{id}-full.png")),
-            Original::Live(_) => panic!("tras el guardado, el original debe ser el `-full.png`"),
-        }
+        assert_eq!(original_png(&shot).unwrap(), fs::read(&dest).unwrap(), "tras el guardado, el original es el `-full.png`");
         let _ = fs::remove_dir_all(&d);
     }
 
     #[test]
-    fn resolve_prefiere_viva_luego_full_luego_reducido() {
-        let d = std::env::temp_dir().join(format!("lc-resolve-{}", std::process::id()));
+    fn original_prefiere_vivo_luego_full_luego_reducido() {
+        let d = std::env::temp_dir().join(format!("lc-orig-prioridad-{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
-        let shot = Arc::new(Shot::new(img_2x2()));
-        assert!(matches!(resolve_original_in(&shot, "1", &d).unwrap(), Original::Live(_)));
-        drop(shot);
-        let shot = Arc::new(Shot::new(img_2x2()));
-        shot.release_img();
-        fs::write(d.join("1-full.png"), Image { w: 9, h: 9, px: vec![1; 9 * 9 * 4] }.to_png()).unwrap();
-        fs::write(d.join("1.png"), Image { w: 2, h: 2, px: vec![2; 2 * 2 * 4] }.to_png()).unwrap();
-        // Tras liberar una imagen pequeña el `-full.png` manda: es el original.
-        match resolve_original_in(&shot, "1", &d).unwrap() {
-            Original::Stored(p) => assert_eq!(p.file_name().unwrap().to_string_lossy(), "1-full.png"),
-            Original::Live(_) => panic!("no debería quedar viva"),
-        }
+        let shot = Shot::new(Image { w: 2000, h: 100, px: vec![9; 2000 * 100 * 4] });
+        assert_eq!(Image::from_png(&original_png(&shot).unwrap()).unwrap().w, 2000, "viva manda");
+        assert!(!shot.preserve_full_async(&d.join("1-full.png")));
+        shot.wait_preserve();
+        assert_eq!(Image::from_png(&original_png(&shot).unwrap()).unwrap().w, 2000, "`-full.png` manda tras soltar la viva");
+        // Sin fichero, queda el reducido en memoria, no un error.
+        fs::remove_file(d.join("1-full.png")).unwrap();
+        assert_eq!(Image::from_png(&original_png(&shot).unwrap()).unwrap().w, 1568);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn original_reabierto_usa_full_y_cae_al_reducido() {
+        let d = std::env::temp_dir().join(format!("lc-orig-reabierto-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let orig = Image { w: 2000, h: 100, px: [9, 9, 9, 255].repeat(2000 * 100) };
+        let reduced = orig.fit(1568, 1568).into_owned();
+        fs::write(d.join("2-full.png"), orig.to_png()).unwrap();
+        let shot = Shot::from_reopened(reduced.to_png(), Some(d.join("2-full.png")));
+        assert_eq!(Image::from_png(&original_png(&shot).unwrap()).unwrap().w, 2000, "Guardar tras reabrir devuelve el original");
+        fs::remove_file(d.join("2-full.png")).unwrap();
+        assert_eq!(Image::from_png(&original_png(&shot).unwrap()).unwrap().w, 1568, "sin `-full.png`, el reducido en memoria");
+        // Corrupto: también cae al reducido, no devuelve un error ni bytes rotos.
+        fs::write(d.join("3-full.png"), b"roto").unwrap();
+        let shot = Shot::from_reopened(reduced.to_png(), Some(d.join("3-full.png")));
+        assert_eq!(Image::from_png(&original_png(&shot).unwrap()).unwrap().w, 1568);
         let _ = fs::remove_dir_all(&d);
     }
 }

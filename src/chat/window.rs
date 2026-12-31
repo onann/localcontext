@@ -360,11 +360,17 @@ pub fn start(owner: HWND, img: Image, rect: RECT, capture: crate::image::Capture
 }
 
 pub fn resume(owner: HWND, conv: Conversation) {
-    let img = std::fs::read(image_path(&conv.id)).ok().and_then(|b| Image::from_png(&b).ok());
+    // Solo se leen los bytes de `<id>.png` (reducido): se comprueba
+    // que decodifica sin retener el BGRA, y el `Shot` reabierto sabe
+    // dónde está `<id>-full.png` sin decodificarlo hasta usarlo.
+    let reduced = std::fs::read(image_path(&conv.id))
+        .ok()
+        .filter(|b| Image::from_png(b).is_ok());
     // Sin imagen (borrada a mano) la conversación se puede leer, pero no continuar.
-    match img {
-        Some(i) => {
-            let _ = open(owner, conv, Arc::new(Shot::new(i)), None);
+    match reduced {
+        Some(bytes) => {
+            let full = crate::history::full_path(&conv.id);
+            let _ = open(owner, conv, Arc::new(Shot::from_reopened(bytes, Some(full))), None);
         }
         None => {
             let blank = Image { w: 1, h: 1, px: vec![0, 0, 0, 255] };

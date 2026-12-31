@@ -6,12 +6,12 @@ pub(super) fn post_capture_result(target: isize, window_id: WindowId, msg: Strin
 }
 
 pub(super) fn on_save_click(hwnd: HWND) {
-    let Some((window_id, shot, id)) = with(hwnd, |c| (c.id, c.shot.clone(), c.conv.id.clone())) else { return };
+    let Some((window_id, shot)) = with(hwnd, |c| (c.id, c.shot.clone())) else { return };
     let Some(shot) = shot else { return };
     let dir = capture_io::effective_save_dir(&Config::load());
     let target = hwnd.0 as isize;
     std::thread::spawn(move || {
-        let msg = match capture_io::save_to_dir(&shot, &id, &dir) {
+        let msg = match capture_io::save_to_dir(&shot, &dir) {
             Ok(p) => crate::i18n::t_current(crate::i18n::Key::SavedIn).replace("{}", &p.display().to_string()),
             Err(e) => crate::i18n::t_current(crate::i18n::Key::SaveFailed).replace("{}", &e.to_string()),
         };
@@ -23,9 +23,9 @@ pub(super) fn on_save_as_click(hwnd: HWND) {
     if with(hwnd, |c| c.dialog_open).unwrap_or(false) {
         return;
     }
-    let Some((hwnd, window_id, shot, id)) = with(hwnd, |c| {
+    let Some((hwnd, window_id, shot)) = with(hwnd, |c| {
         c.dialog_open = true;
-        (c.hwnd, c.id, c.shot.clone(), c.conv.id.clone())
+        (c.hwnd, c.id, c.shot.clone())
     }) else { return };
     let Some(shot) = shot else {
         with(hwnd, |c| c.dialog_open = false);
@@ -51,7 +51,7 @@ pub(super) fn on_save_as_click(hwnd: HWND) {
                 && choice.path.parent().is_some_and(|p| !p.as_os_str().is_empty());
             let target = hwnd.0 as isize;
             std::thread::spawn(move || {
-                let png = match capture_io::original_png(&shot, &id) {
+                let png = match capture_io::original_png(&shot) {
                     Ok(p) => p,
                     Err(e) => return post_capture_result(target, window_id, crate::i18n::t_current(crate::i18n::Key::SaveFailed).replace("{}", &e.to_string())),
                 };
@@ -74,11 +74,11 @@ pub(super) fn on_save_as_click(hwnd: HWND) {
 }
 
 pub(super) fn on_copy_click(hwnd: HWND) {
-    let Some((window_id, shot, id)) = with(hwnd, |c| (c.id, c.shot.clone(), c.conv.id.clone())) else { return };
+    let Some((window_id, shot)) = with(hwnd, |c| (c.id, c.shot.clone())) else { return };
     let Some(shot) = shot else { return };
     let target = hwnd.0 as isize;
     std::thread::spawn(move || {
-        let msg = match capture_io::copy_original(&shot, &id, HWND(target as *mut _)) {
+        let msg = match capture_io::copy_original(&shot, HWND(target as *mut _)) {
             Ok(()) => crate::i18n::t_current(crate::i18n::Key::ImageCopied).into(),
             Err(e) => crate::i18n::t_current(crate::i18n::Key::CopyImageFailed).replace("{}", &e.to_string()),
         };

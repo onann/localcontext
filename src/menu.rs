@@ -8,6 +8,7 @@ use windows::Win32::{
     UI::{Controls::*, HiDpi::*, WindowsAndMessaging::*},
 };
 
+pub use crate::monitors::ID_FULLSCREEN;
 pub const ID_CAPTURE: usize = 1;
 pub const ID_SETTINGS: usize = 2;
 pub const ID_AUTOSTART: usize = 3;
@@ -65,6 +66,10 @@ impl VisionState {
 pub enum Row {
     Header { model: String, vision: VisionState },
     Capture { hotkey: String },
+    FullScreenPopup,
+    FullScreenSingle,
+    FullScreenMonitor { number: usize, rect: RECT, primary: bool },
+    AllScreens { count: usize },
     HistoryPopup,
     History { title: String, time: String },
     HistoryEmpty,
@@ -84,13 +89,13 @@ thread_local! {
     static BACK: std::cell::Cell<HBRUSH> = const { std::cell::Cell::new(HBRUSH(std::ptr::null_mut())) };
     static MENU_DPI: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     static FONTS: RefCell<Option<MenuFonts>> = const { RefCell::new(None) };
-    static SUB_MENU: std::cell::Cell<HMENU> = const { std::cell::Cell::new(HMENU(std::ptr::null_mut())) };
-    static SUB_BASE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    static OPEN_MENU: std::cell::Cell<HMENU> = const { std::cell::Cell::new(HMENU(std::ptr::null_mut())) };
-    static OPEN_BASE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Rangos `(menú, inicio, fin)` dentro de `ROWS` para `menu_char`.
+    static RANGES: RefCell<Vec<(HMENU, usize, usize)>> = const { RefCell::new(Vec::new()) };
     static MENU_OPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static CURRENT_MENU: std::cell::Cell<HMENU> = const { std::cell::Cell::new(HMENU(std::ptr::null_mut())) };
     static PENDING_CAPTURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FULLSCREEN_MONITORS: RefCell<Vec<crate::monitors::Monitor>> = const { RefCell::new(Vec::new()) };
+    static PENDING_FULLSCREEN: RefCell<Option<crate::monitors::FullscreenChoice>> = const { RefCell::new(None) };
 }
 
 pub fn is_open() -> bool {
@@ -117,6 +122,10 @@ pub fn take_pending_capture() -> bool {
         c.set(false);
         pending
     })
+}
+
+pub fn take_pending_fullscreen() -> Option<crate::monitors::FullscreenChoice> {
+    PENDING_FULLSCREEN.with_borrow_mut(|p| p.take())
 }
 
 fn rows() -> Vec<Row> {
@@ -183,6 +192,7 @@ pub fn test_rows() -> Vec<Row> {
     vec![
         Row::Header { model: "modelo-ficticio".into(), vision: VisionState::Yes },
         Row::Capture { hotkey: "Ctrl+Shift+Space".into() },
+        Row::FullScreenSingle,
         Row::HistoryPopup,
         Row::OpenPopup,
         Row::Separator,
@@ -216,6 +226,7 @@ pub fn test_open_rows() -> Vec<Row> {
 fn row_id(row: &Row) -> usize {
     match row {
         Row::Capture { .. } => ID_CAPTURE,
+        Row::FullScreenSingle => ID_FULLSCREEN,
         Row::History { .. } => 0,
         Row::Settings => ID_SETTINGS,
         Row::Autostart { .. } => ID_AUTOSTART,
@@ -273,13 +284,25 @@ fn apply_dark(menu: HMENU) {
     }
 }
 
-pub fn build(owner: HWND, convs: &[Conversation], open_convs: &[Conversation], autostart: bool, hotkey: &str) -> (HMENU, HMENU, HMENU) {
+pub fn build(owner: HWND, convs: &[Conversation], open_convs: &[Conversation], autostart: bool, hotkey: &str) -> (HMENU, HMENU, HMENU, HMENU) {
     unsafe {
         MENU_DPI.set(cursor_dpi());
         let cfg = Config::load();
+        // Pantallas en cada apertura: una sola usa un renglón directo y dos
+        // o más abren un submenú, con la fila «todas» al final.
+        let monitors = crate::monitors::enumerate_monitors();
+        FULLSCREEN_MONITORS.with_borrow_mut(|v| *v = monitors.clone());
+        let mut full_rows: Vec<Row> = Vec::new();
+        if monitors.len() >= 2 {
+            for (i, mon) in monitors.iter().enumerate() {
+                full_rows.push(Row::FullScreenMonitor { number: i + 1, rect: mon.rect, primary: mon.primary });
+            }
+            full_rows.push(Row::AllScreens { count: monitors.len() });
+        }
         let main_rows = vec![
             Row::Header { model: cfg.model.clone(), vision: VisionState::from_config(&cfg) },
             Row::Capture { hotkey: hotkey.to_string() },
+            if monitors.len() >= 2 { Row::FullScreenPopup } else { Row::FullScreenSingle },
             Row::HistoryPopup,
             Row::OpenPopup,
             Row::Separator,
@@ -310,50 +333,64 @@ pub fn build(owner: HWND, convs: &[Conversation], open_convs: &[Conversation], a
         }
         ROWS.with_borrow_mut(|r| {
             *r = main_rows.clone();
+            r.extend_from_slice(&full_rows);
             r.extend_from_slice(&sub_rows);
             r.extend_from_slice(&open_rows);
         });
-        let (Ok(m), Ok(sub), Ok(open)) = (CreatePopupMenu(), CreatePopupMenu(), CreatePopupMenu()) else {
+        let (Ok(m), Ok(full), Ok(sub), Ok(open)) = (CreatePopupMenu(), CreatePopupMenu(), CreatePopupMenu(), CreatePopupMenu()) else {
             clear();
-            return (HMENU::default(), HMENU::default(), HMENU::default());
+            return (HMENU::default(), HMENU::default(), HMENU::default(), HMENU::default());
         };
-        SUB_MENU.set(sub);
-        SUB_BASE.set(main_rows.len());
-        OPEN_MENU.set(open);
-        OPEN_BASE.set(main_rows.len() + sub_rows.len());
         apply_dark(m);
+        apply_dark(full);
         apply_dark(sub);
         apply_dark(open);
         let base = main_rows.len();
         for (i, row) in main_rows.iter().enumerate() {
             let sub_h = match row {
+                Row::FullScreenPopup => Some(full),
                 Row::HistoryPopup => Some(sub),
                 Row::OpenPopup => Some(open),
                 _ => None,
             };
             insert(m, row, i, row_id(row), sub_h);
         }
+        for (j, row) in full_rows.iter().enumerate() {
+            let id = match row {
+                Row::FullScreenMonitor { .. } => crate::monitors::fullscreen_id_for_monitor(monitors.len(), j).unwrap_or(0),
+                Row::AllScreens { .. } => crate::monitors::all_screens_id(monitors.len()).unwrap_or(0),
+                _ => row_id(row),
+            };
+            insert(full, row, base + j, id, None);
+        }
+        let sub_base = base + full_rows.len();
         for (j, row) in sub_rows.iter().enumerate() {
             let id = if matches!(row, Row::History { .. }) { ID_HISTORY + j } else { row_id(row) };
-            insert(sub, row, base + j, id, None);
+            insert(sub, row, sub_base + j, id, None);
         }
-        let open_base = base + sub_rows.len();
+        let open_base = sub_base + sub_rows.len();
         for (j, row) in open_rows.iter().enumerate() {
             let id = if matches!(row, Row::Open { .. }) { ID_OPEN + j } else { row_id(row) };
             insert(open, row, open_base + j, id, None);
         }
+        RANGES.with_borrow_mut(|r| {
+            *r = vec![
+                (m, 0, base),
+                (full, base, sub_base),
+                (sub, sub_base, open_base),
+                (open, open_base, base + full_rows.len() + sub_rows.len() + open_rows.len()),
+            ];
+        });
         let _ = owner;
-        (m, sub, open)
+        (m, full, sub, open)
     }
 }
 
 pub fn clear() {
     ROWS.with_borrow_mut(|r| r.clear());
+    RANGES.with_borrow_mut(|r| r.clear());
+    FULLSCREEN_MONITORS.with_borrow_mut(|v| v.clear());
     MENU_DPI.set(0);
-    SUB_MENU.set(HMENU::default());
-    SUB_BASE.set(0);
-    OPEN_MENU.set(HMENU::default());
-    OPEN_BASE.set(0);
     clear_fonts();
     let b = BACK.get();
     if !b.0.is_null() {
@@ -366,7 +403,7 @@ pub fn clear() {
 
 pub fn show(owner: HWND, convs: &[Conversation], open_convs: &[Conversation], autostart: bool, hotkey: &str) -> usize {
     unsafe {
-        let (m, sub, open) = build(owner, convs, open_convs, autostart, hotkey);
+        let (m, full, sub, open) = build(owner, convs, open_convs, autostart, hotkey);
         if m.0.is_null() {
             return 0;
         }
@@ -378,10 +415,20 @@ pub fn show(owner: HWND, convs: &[Conversation], open_convs: &[Conversation], au
         let id = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, 0, owner, None).0 as usize;
         MENU_OPEN.with(|c| c.set(false));
         CURRENT_MENU.with(|c| c.set(HMENU::default()));
+        // Se resuelve antes de `clear()`, que borra la lista de pantallas.
+        let choice = if id != 0 {
+            FULLSCREEN_MONITORS.with_borrow(|v| crate::monitors::resolve_fullscreen_id(id, v))
+        } else {
+            None
+        };
         let _ = DestroyMenu(m);
+        let _ = DestroyMenu(full);
         let _ = DestroyMenu(sub);
         let _ = DestroyMenu(open);
         clear();
+        if let Some(choice) = choice {
+            PENDING_FULLSCREEN.with_borrow_mut(|p| *p = Some(choice));
+        }
         id
     }
 }
@@ -423,6 +470,17 @@ pub fn measure(row: &Row, dpi: u32) -> (i32, i32) {
         }
         Row::Capture { hotkey } => {
             total = s(36) + measure_text(dc, font, crate::i18n::t_current(crate::i18n::Key::SelectAreaRow)) + s(12) + measure_text(dc, small, hotkey) + s(12);
+        }
+        Row::FullScreenPopup | Row::FullScreenSingle => {
+            total = (s(36) + measure_text(dc, font, crate::i18n::t_current(crate::i18n::Key::FullScreen)) + s(34)).max(s(220));
+        }
+        Row::FullScreenMonitor { number, rect, primary } => {
+            let mon = crate::monitors::Monitor { rect: *rect, primary: *primary };
+            total = s(36) + measure_text(dc, font, &crate::monitors::screen_label(*number, *primary)) + s(12) + measure_text(dc, small, &crate::monitors::resolution_text(&mon)) + s(12);
+        }
+        Row::AllScreens { count } => {
+            let key = if *count == 2 { crate::i18n::Key::BothScreens } else { crate::i18n::Key::AllScreens };
+            total = (s(36) + measure_text(dc, font, crate::i18n::t_current(key)) + s(12)).max(s(220));
         }
         Row::HistoryPopup => {
             total = (s(36) + measure_text(dc, font, crate::i18n::t_current(crate::i18n::Key::HistoryTitle)) + s(34)).max(s(220));
@@ -466,6 +524,7 @@ pub fn measure(row: &Row, dpi: u32) -> (i32, i32) {
 fn icon_for(row: &Row) -> char {
     match row {
         Row::Capture { .. } => '\u{e722}',
+        Row::FullScreenPopup | Row::FullScreenSingle | Row::FullScreenMonitor { .. } | Row::AllScreens { .. } => '\u{e722}',
         Row::HistoryPopup => '\u{e823}',
         Row::OpenPopup => '\u{e916}',
         Row::Settings => '\u{e713}',
@@ -482,6 +541,7 @@ fn access_key(row: &Row) -> Option<char> {
     let lang = crate::i18n::current();
     match row {
         Row::Capture { .. } => Some('S'),
+        Row::FullScreenPopup | Row::FullScreenSingle => Some('P'),
         Row::HistoryPopup => Some('H'),
         Row::OpenPopup => Some(if lang == LanguageCode::En { 'O' } else { 'C' }),
         Row::CloseAll => Some(if lang == LanguageCode::Gl { 'P' } else { 'C' }),
@@ -575,6 +635,31 @@ fn layout(dc: HDC, rc: &RECT, row: &Row, active: bool, dpi: u32, underline: bool
                 Spec { rc: rr, text: hotkey.clone(), font: FontKind::Small12, color: theme::MUTED, right: true, underline: false, ellipsis: false },
             ]
         }
+        Row::FullScreenMonitor { number, rect, primary } => {
+            let mon = crate::monitors::Monitor { rect: *rect, primary: *primary };
+            let rr = right_rect(rc, measure_text(dc, small, &crate::monitors::resolution_text(&mon)), dpi);
+            vec![
+                Spec { rc: left_rect(rc, &rr, dpi), text: crate::monitors::screen_label(*number, *primary), font: FontKind::Bold13, color: theme::FG, right: false, underline: false, ellipsis: false },
+                Spec { rc: rr, text: crate::monitors::resolution_text(&mon), font: FontKind::Small12, color: theme::MUTED, right: true, underline: false, ellipsis: false },
+            ]
+        }
+        Row::FullScreenPopup | Row::FullScreenSingle | Row::AllScreens { .. } => {
+            let key = match row {
+                Row::AllScreens { count } if *count == 2 => crate::i18n::Key::BothScreens,
+                Row::AllScreens { .. } => crate::i18n::Key::AllScreens,
+                _ => crate::i18n::Key::FullScreen,
+            };
+            let right = if matches!(row, Row::FullScreenPopup) { rc.right - s(34) } else { rc.right - s(12) };
+            vec![Spec {
+                rc: RECT { left: rc.left + s(36), top: rc.top, right, bottom: rc.bottom },
+                text: mnemonic(crate::i18n::t_current(key), access_key(row), underline),
+                font: FontKind::Bold13,
+                color: theme::FG,
+                right: false,
+                underline,
+                ellipsis: false,
+            }]
+        }
         _ => {
             let label = match row {
                 Row::HistoryPopup => crate::i18n::t_current(crate::i18n::Key::HistoryTitle),
@@ -645,7 +730,7 @@ pub unsafe fn draw(dc: HDC, rc: &RECT, row: &Row, active: bool, dpi: u32, underl
         }
         theme::text(dc, f, &spec.text, &spec.rc, spec.color, flags);
     }
-    if matches!(row, Row::HistoryPopup | Row::OpenPopup) {
+    if matches!(row, Row::HistoryPopup | Row::OpenPopup | Row::FullScreenPopup) {
         let tr = RECT { left: rc.right - s(22), top: rc.top, right: rc.right - s(10), bottom: rc.bottom };
         theme::text(dc, small, "▸", &tr, theme::MUTED, DT_SINGLELINE | DT_RIGHT | DT_VCENTER | DT_NOPREFIX);
         // Zona de la flecha: que nada más (ni la flecha del sistema) se
@@ -685,12 +770,8 @@ pub fn menu_char(wp: WPARAM, lp: LPARAM) -> LRESULT {
     }
     let Some(ch) = char::from_u32((wp.0 & 0xffff) as u32) else { return LRESULT(0) };
     let all = rows();
-    let (base, end) = if !SUB_MENU.get().0.is_null() && lp.0 == SUB_MENU.get().0 as isize {
-        (SUB_BASE.get(), OPEN_BASE.get())
-    } else if !OPEN_MENU.get().0.is_null() && lp.0 == OPEN_MENU.get().0 as isize {
-        (OPEN_BASE.get(), all.len())
-    } else {
-        (0, SUB_BASE.get())
+    let Some((base, end)) = RANGES.with_borrow(|r| r.iter().find(|(h, _, _)| h.0 as isize == lp.0).map(|(_, b, e)| (*b, *e))) else {
+        return LRESULT(0);
     };
     for (offset, row) in all.iter().enumerate().skip(base).take(end.saturating_sub(base)) {
         if access_key(row).is_some_and(|key| key.eq_ignore_ascii_case(&ch)) {
@@ -797,17 +878,21 @@ mod tests {
             *r = test_rows();
             r.extend_from_slice(&test_history_rows());
         });
-        SUB_BASE.set(test_rows().len());
-        OPEN_BASE.set(test_rows().len() + test_history_rows().len());
+        RANGES.with_borrow_mut(|r| {
+            *r = vec![
+                (HMENU(0x1111 as *mut _), 0, test_rows().len()),
+                (HMENU(0x2222 as *mut _), test_rows().len(), test_rows().len() + test_history_rows().len()),
+            ];
+        });
         let main = HMENU(0x1111 as *mut _);
         let sub = HMENU(0x2222 as *mut _);
-        SUB_MENU.set(sub);
         assert_eq!(menu_char(WPARAM('s' as usize), LPARAM(main.0 as isize)), LRESULT(((MNC_EXECUTE << 16) | 1) as isize));
-        assert_eq!(menu_char(WPARAM('h' as usize), LPARAM(main.0 as isize)), LRESULT(((MNC_EXECUTE << 16) | 2) as isize));
-        assert_eq!(menu_char(WPARAM('c' as usize), LPARAM(main.0 as isize)), LRESULT(((MNC_EXECUTE << 16) | 3) as isize));
-        assert_eq!(menu_char(WPARAM('a' as usize), LPARAM(main.0 as isize)), LRESULT(((MNC_EXECUTE << 16) | 5) as isize));
-        assert_eq!(menu_char(WPARAM('i' as usize), LPARAM(main.0 as isize)), LRESULT(((MNC_EXECUTE << 16) | 6) as isize));
-        assert_eq!(menu_char(WPARAM('l' as usize), LPARAM(main.0 as isize)), LRESULT(((MNC_EXECUTE << 16) | 8) as isize));
+        assert_eq!(menu_char(WPARAM('p' as usize), LPARAM(main.0 as isize)), LRESULT(((MNC_EXECUTE << 16) | 2) as isize));
+        assert_eq!(menu_char(WPARAM('h' as usize), LPARAM(main.0 as isize)), LRESULT(((MNC_EXECUTE << 16) | 3) as isize));
+        assert_eq!(menu_char(WPARAM('c' as usize), LPARAM(main.0 as isize)), LRESULT(((MNC_EXECUTE << 16) | 4) as isize));
+        assert_eq!(menu_char(WPARAM('a' as usize), LPARAM(main.0 as isize)), LRESULT(((MNC_EXECUTE << 16) | 6) as isize));
+        assert_eq!(menu_char(WPARAM('i' as usize), LPARAM(main.0 as isize)), LRESULT(((MNC_EXECUTE << 16) | 7) as isize));
+        assert_eq!(menu_char(WPARAM('l' as usize), LPARAM(main.0 as isize)), LRESULT(((MNC_EXECUTE << 16) | 9) as isize));
         assert_eq!(menu_char(WPARAM('b' as usize), LPARAM(sub.0 as isize)), LRESULT(((MNC_EXECUTE << 16) | 3) as isize));
         assert_eq!(menu_char(WPARAM('z' as usize), LPARAM(main.0 as isize)), LRESULT(0));
         assert_eq!(menu_char(WPARAM('h' as usize), LPARAM(0)), LRESULT(0));
@@ -818,8 +903,7 @@ mod tests {
     fn menu_char_atiende_toda_tecla_de_acceso_en_cada_idioma() {
         let _lock = crate::config::TEST_DATA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         ROWS.with_borrow_mut(|r| *r = test_rows());
-        SUB_BASE.set(test_rows().len());
-        OPEN_BASE.set(test_rows().len());
+        RANGES.with_borrow_mut(|r| *r = vec![(HMENU(0x1111 as *mut _), 0, test_rows().len())]);
         for lang in ["es", "en", "gl"] {
             crate::i18n::set_from_config_value(lang);
             for row in test_rows() {
@@ -941,8 +1025,9 @@ mod tests {
     fn mnemonicos_unicos_por_menu_e_idioma() {
         let _lock = crate::config::TEST_DATA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         use crate::i18n::Key;
-        let main: [(Row, Key); 6] = [
+        let main: [(Row, Key); 7] = [
             (Row::Capture { hotkey: String::new() }, Key::SelectAreaRow),
+            (Row::FullScreenSingle, Key::FullScreen),
             (Row::HistoryPopup, Key::HistoryTitle),
             (Row::OpenPopup, Key::OpenTitle),
             (Row::Settings, Key::SettingsEllipsis),

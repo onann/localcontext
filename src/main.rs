@@ -21,6 +21,7 @@ mod links;
 mod llm;
 mod markdown;
 mod menu;
+mod monitors;
 mod ocr;
 mod overlay;
 mod search;
@@ -51,6 +52,7 @@ const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 thread_local! {
     static TASKBAR_CREATED: Cell<u32> = const { Cell::new(0) };
     static TRAY_ICON: Cell<HICON> = const { Cell::new(HICON(std::ptr::null_mut())) };
+    static PENDING_FULLSCREEN: std::cell::RefCell<Option<monitors::FullscreenChoice>> = const { std::cell::RefCell::new(None) };
 }
 
 fn main() {
@@ -185,6 +187,43 @@ unsafe fn capture(hwnd: HWND) {
     overlay::open(hwnd);
 }
 
+/// Captura de pantalla completa: valida el rectángulo guardado contra la
+/// enumeración actual y solo entonces oculta las ventanas y abre el overlay.
+fn clear_pending_fullscreen() {
+    PENDING_FULLSCREEN.with_borrow_mut(|p| *p = None);
+}
+
+unsafe fn capture_fullscreen(hwnd: HWND, choice: monitors::FullscreenChoice) {
+    // Si el atajo abrió ya la selección de zona durante los 200 ms, no
+    // se vuelve a ocultar ni se abre otro overlay: la captura pendiente
+    // se consume y se descarta.
+    if overlay::is_open() {
+        return;
+    }
+    if !chat::can_open_new() {
+        notify(hwnd, crate::i18n::t_current(crate::i18n::Key::MaxWindows));
+        return;
+    }
+    match choice {
+        monitors::FullscreenChoice::Monitor(rect) => {
+            if !monitors::rect_still_present(&monitors::enumerate_monitors(), &rect) {
+                notify(hwnd, crate::i18n::t_current(crate::i18n::Key::MonitorGone));
+                return;
+            }
+            chat::hide_for_capture();
+            overlay::open_rect(hwnd, rect);
+        }
+        monitors::FullscreenChoice::All => {
+            let rect = monitors::virtual_desktop_rect(&monitors::enumerate_monitors()).unwrap_or_else(monitors::virtual_desktop_now);
+            if rect.right <= rect.left || rect.bottom <= rect.top {
+                return;
+            }
+            chat::hide_for_capture();
+            overlay::open_rect(hwnd, rect);
+        }
+    }
+}
+
 fn autostart_enabled() -> bool {
     unsafe { RegGetValueW(HKEY_CURRENT_USER, RUN_KEY, w!("LocalCompanion"), RRF_RT_REG_SZ, None, None, None).is_ok() }
 }
@@ -220,6 +259,11 @@ unsafe fn menu(hwnd: HWND) {
     let open_convs = chat::open_consultations();
     let cfg = Config::load();
     let id = menu::show(hwnd, &convs, &open_convs, autostart_enabled(), &cfg.hotkey);
+    if let Some(choice) = menu::take_pending_fullscreen() {
+        PENDING_FULLSCREEN.with_borrow_mut(|p| *p = Some(choice));
+        SetTimer(hwnd, TIMER_CAPTURE, 200, None);
+        return;
+    }
     if menu::take_pending_capture() {
         SetTimer(hwnd, TIMER_CAPTURE, 200, None);
         return;
@@ -266,6 +310,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                         if overlay::is_open() {
                             return LRESULT(0);
                         }
+                        // Un clic izquierdo pide siempre zona: cancela una
+                        // pantalla completa elegida en los 200 ms previos.
+                        clear_pending_fullscreen();
                         let _ = SetForegroundWindow(hwnd);
                         SetTimer(hwnd, TIMER_CAPTURE, 200, None);
                     }
@@ -304,7 +351,11 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     TIMER_PURGE => history::purge(),
                     TIMER_CAPTURE => {
                         let _ = KillTimer(hwnd, TIMER_CAPTURE);
-                        capture(hwnd);
+                        if let Some(choice) = PENDING_FULLSCREEN.with_borrow_mut(|p| p.take()) {
+                            capture_fullscreen(hwnd, choice);
+                        } else {
+                            capture(hwnd);
+                        }
                     }
                     _ => {}
                 }

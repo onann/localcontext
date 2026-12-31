@@ -75,3 +75,6 @@ búsqueda habría fallado sin avisar.
   las trazas ni en el registro de diagnóstico.
 - La ventana se oculta al capturar, como las demás, y se cierra al
   borrar el historial.
+- La lista es virtual (no copia texto por fila) para que cada pulsación
+  sea instantánea también con cientos de conversaciones; a cambio, los
+  lectores de pantalla no leen cada fila.

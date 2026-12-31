@@ -15,7 +15,9 @@ Rust y Win32 nativo (crate `windows` 0.58).
 - `src/chat.rs`: ventana de conversación, envío de peticiones al modelo, fila Guardar/Guardar como…/Copiar sobre la foto y menú contextual sobre la miniatura.
 - `src/capture_io.rs`: guardar y copiar la captura a tamaño original (la precedencia BGRA vivo → `<id>-full.png` → reducido vive en `Shot`; carpeta por defecto vía `SHGetKnownFolderPath`, diálogo `IFileSaveDialog` y portapapeles `CF_DIB`/`CF_DIBV5`/`PNG`).
 - `src/config.rs`: ajustes, carpeta de datos, `save_dir` y clave cifrada con DPAPI.
-- `src/history.rs`: conversaciones guardadas y retención de 7 días; `<id>-full.png` con el original cuando supera `MAX_SEND`.
+- `src/history.rs`: conversaciones guardadas y retención de 7 días; `<id>-full.png` con el original cuando supera `MAX_SEND`; `store_ocr` añade el OCR sin cambiar `updated`.
+- `src/find.rs`: lógica pura de búsqueda en el historial (documentos, consulta normalizada, coincidencia y fragmento).
+- `src/find_window.rs`: ventana de búsqueda en el historial (caja, estado y lista; carga en hilo aparte).
 - `src/hotkey.rs`: interpretación de atajos como `Ctrl+Shift+Space`.
 - `src/harness.rs`: modos del arnés como tabla de datos (Rápido, Contrastado, Acción directa) e instrucciones con fecha local.
 - `src/image.rs`: captura, reescalado y guardado de imágenes PNG; `preserve_full` conserva el original completo antes de soltar el BGRA.
@@ -30,6 +32,7 @@ Rust y Win32 nativo (crate `windows` 0.58).
 - `src/trace.rs`: trazas JSON por línea del arnés (opción `harness_trace`, retención de 7 días).
 - `src/eval.rs`: evaluación `#[ignore]` de `evals/casos.json` contra `LC_EVAL_ENDPOINT`/`LC_EVAL_MODEL`, con búsqueda siempre simulada.
 - `docs/ARNES.md`: qué es el arnés, cómo está hecho, cómo añadir modo/herramienta/caso, trazas y ciclo de mantenimiento.
+- `docs/BUSQUEDA-HISTORIAL.md`: qué busca, teclas, texto de la imagen (OCR) y privacidad de la búsqueda en el historial.
 - `src/util.rs`: constantes, mensajes `WM_APP_*` y helpers de Win32.
 - `build.rs`: incrusta icono y manifiesto sin `rc.exe` ni `windres`.
 

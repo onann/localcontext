@@ -58,6 +58,10 @@ defecto de la tabla.
   de Windows en local y, si el modelo ve imágenes y `use_vision` está
   activo, la lectura de la IA debajo; se puede copiar todo sin abrir
   el chat ni tocar el historial. No se guarda nada en disco.
+- El texto OCR de la captura se guarda con la conversación aunque el
+  OCR termine después de la respuesta, sin cambiar su fecha.
+- La búsqueda en el historial está definida en
+  [`docs/BUSQUEDA-HISTORIAL.md`](BUSQUEDA-HISTORIAL.md).
 - Cada captura abre su propia ventana (máximo 20 abiertas a la vez):
   las abiertas y Ajustes se ocultan mientras se selecciona la zona
   para no salir en la captura y vuelven al terminar, detrás de la

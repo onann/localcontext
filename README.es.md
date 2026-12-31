@@ -32,6 +32,7 @@
 - **Tus capturas van solo al servidor que tú configures.** Si está en tu equipo, no salen de él. La búsqueda web es opcional y está desactivada por defecto; cuando se activa, solo envía la consulta.
 - **Ligera**: unos 1,13 MB de ejecutable en esta compilación de lanzamiento.
 - **Conversa, no solo describe**: haz una pregunta de seguimiento en la misma conversación.
+- **Buscar en el historial**: encuentra cualquier conversación guardada por una palabra de sus respuestas, de su imagen o de tus preguntas, y vuelve a abrirla.
 - **Funciona sin visión**: los modelos de solo texto reciben el texto extraído con el OCR de Windows, en local. La primera captura comprueba por sí sola si el modelo ve imágenes y recuerda el resultado para ese endpoint y modelo, en lugar de fiarse de lo que declara el servidor; si no ve, se usa el OCR.
 - **Seleccionar texto**: con una captura abierta, el botón «Seleccionar texto» muestra el texto leído en local con el OCR de Windows primero, y debajo la lectura de la IA cuando el modelo ve imágenes. Es de solo lectura, con «Copiar todo» y «Volver»; nada entra en el chat ni en el historial.
 - **Capturas HDR**: en un monitor con HDR activado, la captura fusiona imágenes de un proceso auxiliar para que el contenido scRGB conserve sus tonos. Si el proceso auxiliar no arranca o falla, si el selector no se puede excluir de la captura o si se agota el plazo, se usa una captura `BitBlt` sencilla. Sin un monitor HDR, `BitBlt` se usa directamente.
@@ -62,6 +63,10 @@ Aún no hay binario compilado listo: se compila desde el código.
 Cada captura abre su propia ventana, desplazada en diagonal para no tapar la barra de título de la anterior. Mientras seleccionas la siguiente zona, las ventanas abiertas (y Ajustes) se ocultan para que no salgan en la captura; si la captura es correcta vuelven detrás de la nueva, en el orden que tenían y sin tomar el foco, y si cancelas vuelven como estaban. Pueden estar abiertas como máximo **20 consultas**: con 20 abiertas, una captura nueva se rechaza hasta que cierres una.
 
 En el menú de la bandeja, «Consultas abiertas» lista las abiertas para traer cualquiera al frente, y «Cerrar todas» cierra todas; el historial se conserva y como mucho queda una ventana oculta reutilizable. Un clic izquierdo en el icono de la bandeja siempre empieza una captura nueva, haya o no consultas abiertas; un clic derecho abre el menú. «Parar» detiene solo la respuesta (o la lectura de texto) de la ventana en la que se pulsa, conservando lo ya escrito; las demás consultas siguen.
+
+## Buscar en el historial
+
+En el menú de la bandeja, «Buscar en el historial…», justo debajo de «Historial», abre una búsqueda en todas las conversaciones guardadas de los últimos 7 días. Mira en las respuestas de la IA, en el texto leído de la imagen y en tus preguntas escritas. No importan mayúsculas ni tildes, `ñ` vale por `n`, y con varias palabras tienen que estar todas, en cualquier orden. Las flechas mueven la selección sin salir de la caja, Intro (o doble clic) abre la conversación, Tab pasa entre la caja y la lista, y Esc cierra la búsqueda.
 
 ## Casos de uso
 
@@ -108,6 +113,7 @@ El chat de abajo usa capturas ficticias dibujadas por código, con respuestas co
 | --- | --- | --- |
 | Pregunta y captura | El endpoint que configures (imagen o texto de OCR) | Al enviar |
 | Consulta de búsqueda web (máx. 300 caracteres) | El proveedor de búsqueda elegido | Solo si la búsqueda web está activada y el modelo llama a `buscar_web` |
+| Texto buscado en el historial | Nunca sale del equipo ni se guarda | — |
 | Imagen o texto OCR completo | Nunca a un proveedor de búsqueda | — |
 | Enlaces del modelo | Tu navegador predeterminado | Solo al pulsar |
 | Historial y capturas | Localmente, en `%LOCALAPPDATA%\LocalCompanion` (o `LOCALCOMPANION_DATA`) | Se borran a los 7 días |

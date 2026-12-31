@@ -945,15 +945,6 @@ mod tests {
         assert!(all.is_empty(), "fallos: {all:?}");
     }
 
-    /// Posición de un carácter en la vista: `EM_POSFROMCHAR` la
-    /// devuelve codificada en el valor de retorno (palabra baja = x,
-    /// alta = y); el `POINT` del `lParam` queda en (0, 0).
-    fn char_pos(view: HWND, cp: i32) -> POINT {
-        let mut pt = POINT::default();
-        let ret = send(view, EM_POSFROMCHAR, cp as usize, &mut pt as *mut _ as isize);
-        POINT { x: (ret & 0xffff) as i16 as i32, y: ((ret >> 16) & 0xffff) as i16 as i32 }
-    }
-
     fn drain_queue() {
         unsafe {
             let mut m = MSG::default();
@@ -1675,57 +1666,6 @@ mod tests {
         assert!(unsafe { IsWindowVisible(hwnd).as_bool() });
         destroy_current();
         let _ = std::fs::remove_dir_all(&data_dir);
-    }
-
-    fn terminal_image(w: u32, h: u32) -> Image {
-        unsafe {
-            let info = crate::util::bitmap_info(w as i32, h as i32);
-            let mut bits_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
-            let bmp = CreateDIBSection(HDC::default(), &info, DIB_RGB_COLORS, &mut bits_ptr, HANDLE::default(), 0)
-                .expect("sección DIB de la terminal");
-            let dc = CreateCompatibleDC(HDC::default());
-            let old_bmp = SelectObject(dc, bmp);
-            let brush = CreateSolidBrush(COLORREF(0x1a1a1a));
-            let _ = FillRect(dc, &RECT { left: 0, top: 0, right: w as i32, bottom: h as i32 }, brush);
-            let _ = DeleteObject(brush);
-            let font = CreateFontW(-26, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, w!("Consolas"));
-            let old_font = SelectObject(dc, font);
-            let _ = SetBkMode(dc, TRANSPARENT);
-            const FG_TERM: COLORREF = COLORREF(0x00ece8e8);
-            const ERROR_TERM: COLORREF = COLORREF(0x00808aff);
-            const GREEN_TERM: COLORREF = COLORREF(0x006ec86e);
-            const MUTED_TERM: COLORREF = COLORREF(0x009a9ba5);
-            const LINES: &[(&str, COLORREF)] = &[
-                ("PS C:\\demo> cargo build", GREEN_TERM),
-                ("   Compiling demo v0.1.0 (C:\\demo)", MUTED_TERM),
-                ("error[E0599]: no method named `guardar`", ERROR_TERM),
-                (" --> src\\captura.rs:42:14", FG_TERM),
-                ("42 |     captura.guardar(ruta);", FG_TERM),
-                ("  |            ^^^^^^^ method not found", ERROR_TERM),
-                ("error: could not compile `demo` due to", ERROR_TERM),
-                ("1 previous error", ERROR_TERM),
-                ("PS C:\\demo>", GREEN_TERM),
-            ];
-            for (i, (line, color)) in LINES.iter().enumerate() {
-                let _ = SetTextColor(dc, *color);
-                let mut r = RECT {
-                    left: 28,
-                    top: 20 + i as i32 * 32,
-                    right: w as i32 - 28,
-                    bottom: 20 + i as i32 * 32 + 32,
-                };
-                let mut t = wide(line);
-                t.pop();
-                let _ = DrawTextW(dc, &mut t, &mut r, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
-            }
-            let _ = SelectObject(dc, old_font);
-            let _ = DeleteObject(font);
-            let px = std::slice::from_raw_parts(bits_ptr as *const u8, (w * h * 4) as usize).to_vec();
-            let _ = SelectObject(dc, old_bmp);
-            let _ = DeleteObject(bmp);
-            let _ = DeleteDC(dc);
-            Image { w, h, px }
-        }
     }
 
     fn zoom_view_144(view: HWND) {

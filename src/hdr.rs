@@ -180,7 +180,7 @@ pub fn convert_sc_rgb_tone(
     }
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn convert_sc_rgb(
     src: &[u8],
@@ -221,7 +221,7 @@ pub fn convert_sc_rgb(
     }
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn float_to_half(v: f32) -> u16 {
     if v.is_nan() {
         return 0x7e00;
@@ -253,7 +253,7 @@ pub fn float_to_half(v: f32) -> u16 {
     sign | ((exp + 15) as u16) << 10 | mant as u16
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn tone_map_pixel(r: f32, g: f32, b: f32, white_scrgb: f32) -> (u8, u8, u8) {
     if !white_scrgb.is_finite() || white_scrgb <= 0.0 {
         return (0, 0, 0);
@@ -505,7 +505,7 @@ pub fn capture_hdr_frames() -> Vec<(RECT, Vec<u8>, u32, u32)> {
     }
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn capture_hdr(dst: &mut [u8], dst_w: i32, dst_h: i32, origin_x: i32, origin_y: i32) -> bool {
     if dst_w <= 0 || dst_h <= 0 || dst.len() < (dst_w as usize) * (dst_h as usize) * 4 {
         return false;

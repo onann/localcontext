@@ -103,6 +103,15 @@ pub(super) fn hide_selection_button(hwnd: HWND) {
     });
 }
 
+/// Posición de un carácter en la vista: `EM_POSFROMCHAR` la
+/// devuelve codificada en el valor de retorno (palabra baja = x,
+/// alta = y); el `POINT` del `lParam` queda en (0, 0).
+pub(super) fn char_pos(view: HWND, cp: i32) -> POINT {
+    let mut pt = POINT::default();
+    let ret = send(view, EM_POSFROMCHAR, cp as usize, &mut pt as *mut _ as isize);
+    POINT { x: (ret & 0xffff) as i16 as i32, y: ((ret >> 16) & 0xffff) as i16 as i32 }
+}
+
 pub(super) fn selection_button_rect(anchor: POINT, line_bottom: i32, view: RECT, bw: i32, bh: i32, gap: i32) -> Option<RECT> {
     if anchor.x < 0 || anchor.x >= view.right - view.left || anchor.y < 0 || anchor.y >= view.bottom - view.top {
         return None;
@@ -167,7 +176,7 @@ pub(super) fn copy_visible_selection(view: HWND) {
             if !ptr.is_null() {
                 std::ptr::copy_nonoverlapping(wide_text.as_ptr(), ptr, wide_text.len());
                 let _ = GlobalUnlock(handle);
-                let _ = SetClipboardData(13, HANDLE(handle.0));
+                let _ = SetClipboardData(windows::Win32::System::Ole::CF_UNICODETEXT.0 as u32, HANDLE(handle.0));
             }
         }
         let _ = CloseClipboard();

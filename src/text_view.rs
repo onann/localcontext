@@ -175,10 +175,12 @@ impl State {
         if let Some(o) = &ocr {
             out.push(Segment::new(SegmentKind::Label, i18n::t_current(i18n::Key::TextOcrLabel)));
             out.push(Segment::new(SegmentKind::Body, o));
-        } else if !matches!(self.ocr, OcrState::Pending) && self.ai_is_terminal() && self.ai_text().is_none() {
-            if !matches!(self.ai, AiState::Failed) {
-                out.push(Segment::new(SegmentKind::Note, i18n::t_current(i18n::Key::TextNoText)));
-            }
+        } else if !matches!(self.ocr, OcrState::Pending)
+            && self.ai_is_terminal()
+            && self.ai_text().is_none()
+            && !matches!(self.ai, AiState::Failed)
+        {
+            out.push(Segment::new(SegmentKind::Note, i18n::t_current(i18n::Key::TextNoText)));
         }
         if self.ai_requested() && !ai_duplicate {
             match &self.ai {
@@ -325,7 +327,7 @@ pub fn plain_text(view: HWND) -> String {
     };
     send(view, EM_GETTEXTRANGE, 0, &tr as *const _ as isize);
     let stop = buf.iter().position(|&u| u == 0).unwrap_or(buf.len());
-    String::from_utf16_lossy(&buf[..stop]).replace("\r\n", "\n")
+    normalized_segment_text(&String::from_utf16_lossy(&buf[..stop]))
 }
 
 fn charformat(kind: SegmentKind) -> CHARFORMAT2W {
@@ -437,7 +439,7 @@ pub fn set_clipboard_text(text: &str) -> Result<(), String> {
                 } else {
                     std::ptr::copy_nonoverlapping(w.as_ptr(), ptr, w.len());
                     let _ = GlobalUnlock(handle);
-                    SetClipboardData(13, HANDLE(handle.0)).map_err(|e| e.message()).map(|_| ())
+                    SetClipboardData(windows::Win32::System::Ole::CF_UNICODETEXT.0 as u32, HANDLE(handle.0)).map_err(|e| e.message()).map(|_| ())
                 }
             }
             Err(e) => Err(e.message()),
@@ -844,6 +846,7 @@ mod tests {
         assert_eq!(after_pos, before_pos, "el desplazamiento se movió");
         assert!(plain_text(view).contains("Lectura ficticia de la IA"));
         assert!(plain_text(view).contains("Línea ficticia 000"));
+        assert!(!plain_text(view).contains('\r'), "los saltos del RichEdit se normalizan para poder comparar");
         unsafe {
             let _ = DestroyWindow(view);
             let _ = DestroyWindow(parent);

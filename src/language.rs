@@ -50,19 +50,6 @@ pub fn should_translate(text: &str, user_lang: &str) -> bool {
 }
 
 #[cfg(test)]
-pub fn language_name(code: &str) -> &'static str {
-    match code {
-        "en" => "inglés",
-        "fr" => "francés",
-        "de" => "alemán",
-        "it" => "italiano",
-        "pt" => "portugués",
-        "gl" => "gallego",
-        _ => "español",
-    }
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -89,12 +76,5 @@ mod tests {
         assert!(should_translate(en, "es"));
         assert!(!should_translate(en, "en"));
         assert!(!should_translate("Hola", "es"));
-    }
-
-    #[test]
-    fn language_names_cover_user_languages() {
-        assert_eq!(language_name("en"), "inglés");
-        assert_eq!(language_name("gl"), "gallego");
-        assert_eq!(language_name("xx"), "español");
     }
 }

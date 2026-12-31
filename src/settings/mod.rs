@@ -9,6 +9,9 @@ use windows::{
     },
 };
 
+const SS_CENTER: u32 = 1;
+const SS_CENTERIMAGE: u32 = 512;
+
 mod draw;
 mod vision;
 
@@ -454,7 +457,7 @@ fn apply_dark(hwnd: HWND) {
             &v as *const _ as *const _,
             size_of::<i32>() as u32,
         );
-        let corner: i32 = 2;
+        let corner = windows::Win32::Graphics::Dwm::DWMWCP_ROUND;
         let _ = windows::Win32::Graphics::Dwm::DwmSetWindowAttribute(
             hwnd,
             windows::Win32::Graphics::Dwm::DWMWA_WINDOW_CORNER_PREFERENCE,
@@ -553,8 +556,7 @@ extern "system" fn combo_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, u_id: u
             return DefSubclassProc(h, msg, wp, lp);
         }
         let r = DefSubclassProc(h, msg, wp, lp);
-        let from_print = msg == 133;
-        if msg != WM_PAINT && !from_print {
+        if msg != WM_PAINT {
             return r;
         }
         let mut rc = RECT::default();
@@ -564,7 +566,7 @@ extern "system" fn combo_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, u_id: u
         let dpi = ui().map(|u| u.dpi).unwrap_or_else(|| GetDpiForWindow(h));
         let s = |v| scale(v, dpi);
         let t = s(2).max(1);
-        let dc = if from_print { HDC(lp.0 as *mut _) } else { GetDC(h) };
+        let dc = GetDC(h);
         if dc.0.is_null() {
             return r;
         }
@@ -592,9 +594,7 @@ extern "system" fn combo_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, u_id: u
         let ifont = theme::icon_font(dpi);
         theme::glyph(dc, ifont, '\u{e70d}', &arrow, theme::FG);
         let _ = DeleteObject(ifont);
-        if !from_print {
-            let _ = ReleaseDC(h, dc);
-        }
+        let _ = ReleaseDC(h, dc);
         r
     }
 }
@@ -606,8 +606,7 @@ extern "system" fn edit_frame_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, u_
             return DefSubclassProc(h, msg, wp, lp);
         }
         let r = DefSubclassProc(h, msg, wp, lp);
-        let from_print = msg == 133;
-        if msg != WM_PAINT && !from_print {
+        if msg != WM_PAINT {
             return r;
         }
         let mut rc = RECT::default();
@@ -616,16 +615,14 @@ extern "system" fn edit_frame_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, u_
         }
         let dpi = ui().map(|u| u.dpi).unwrap_or_else(|| GetDpiForWindow(h));
         let t = scale(2, dpi).max(1);
-        let dc = if from_print { HDC(lp.0 as *mut _) } else { GetDC(h) };
+        let dc = GetDC(h);
         if dc.0.is_null() {
             return r;
         }
         theme::fill_rect_color(dc, &RECT { left: -4, top: -4, right: rc.right + 4, bottom: t }, theme::FIELD);
         theme::fill_rect_color(dc, &RECT { left: -4, top: -4, right: t, bottom: rc.bottom + 4 }, theme::FIELD);
         theme::fill_rect_color(dc, &RECT { left: -4, top: rc.bottom, right: rc.right + 4, bottom: rc.bottom + 4 }, theme::FIELD);
-        if !from_print {
-            let _ = ReleaseDC(h, dc);
-        }
+        let _ = ReleaseDC(h, dc);
         r
     }
 }
@@ -854,10 +851,10 @@ fn open_impl(owner: HWND, force_dpi: Option<u32>, offscreen: bool) {
         let mut providers_ui: Vec<ProviderUi> = Vec::new();
         for (i, p) in crate::config::normalize_search_providers(&cfg.search_providers).into_iter().enumerate() {
             let top = PROV_TOP + i as i32 * PROV_STEP;
-            let header = child(w!("STATIC"), &format!("{}. {}", i + 1, provider_name(&p.id)), 512, 0, 0, 200, top, 170, 32);
+            let header = child(w!("STATIC"), &format!("{}. {}", i + 1, provider_name(&p.id)), SS_CENTERIMAGE, 0, 0, 200, top, 170, 32);
             set_font(header, bold);
             b.push(header);
-            let status = child(w!("STATIC"), "", 1 | 512, 0, 0, 462, top, 130, 32);
+            let status = child(w!("STATIC"), "", SS_CENTER | SS_CENTERIMAGE, 0, 0, 462, top, 130, 32);
             set_font(status, small);
             b.push(status);
             let toggle = child(w!("BUTTON"), "", tab | BS_OWNERDRAW as u32, 0, ID_PROV_BASE + 3 * i, 592, top, 52, 32);

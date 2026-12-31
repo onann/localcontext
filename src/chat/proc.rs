@@ -61,8 +61,7 @@ pub(super) extern "system" fn view_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 } else {
                     let mut range = CHARRANGE::default();
                     let _ = send(h, EM_EXGETSEL, 0, &mut range as *mut _ as isize);
-                    let mut pt = POINT::default();
-                    let _ = send(h, EM_POSFROMCHAR, range.cpMax as usize, &mut pt as *mut _ as isize);
+                    let mut pt = char_pos(h, range.cpMax);
                     let _ = ClientToScreen(h, &mut pt);
                     show_view_menu(root(h), h, pt);
                 }

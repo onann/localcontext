@@ -98,7 +98,7 @@ fn finish(results: Vec<SearchResult>, provider: &str) -> Result<Vec<SearchResult
     Ok(results.into_iter().take(MAX_RESULTS).collect())
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn tavily_search(base: &str, key: &str, query: &str) -> Result<Vec<SearchResult>, String> {
     let stop = Stop::new();
     tavily_search_stop(base, key, query, &stop)
@@ -125,7 +125,7 @@ fn tavily_search_stop(base: &str, key: &str, query: &str, stop: &Stop) -> Result
     finish(results, "Tavily")
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn firecrawl_search(base: &str, key: &str, query: &str) -> Result<Vec<SearchResult>, String> {
     let stop = Stop::new();
     firecrawl_search_stop(base, key, query, &stop)
@@ -366,7 +366,7 @@ fn parse_snapshot_snippets(snapshot: &str) -> HashMap<String, String> {
     out
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn camofox_search(base: &str, key: &str, query: &str) -> Result<Vec<SearchResult>, String> {
     let stop = Stop::new();
     camofox_search_with_deadline(base, key, query, Duration::from_secs(CAMOFOX_DEADLINE_SECS), &stop)

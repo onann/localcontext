@@ -23,7 +23,7 @@ con paleta en dos pasadas (palettegen y paletteuse); la duración total
 se calcula de la línea de tiempo, sin un `-t` fijo. Sin dependencias
 de Python más allá de la biblioteca estándar.
 
-También: `--lang es|en` genera un solo idioma y `--sin-generar` salta
+También: `--lang=es|en` genera un solo idioma y `--sin-generar` salta
 los tests `#[ignore]` y solo monta el GIF desde `target/ui/`.
 """
 import os

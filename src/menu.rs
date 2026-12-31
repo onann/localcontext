@@ -683,20 +683,7 @@ pub fn menu_char(wp: WPARAM, lp: LPARAM) -> LRESULT {
     if lp.0 == 0 {
         return LRESULT(0);
     }
-    let ch = (wp.0 & 0xffff) as u8;
-    let key = match ch as char {
-        's' | 'S' => Some('S'),
-        'h' | 'H' => Some('H'),
-        'a' | 'A' => Some('A'),
-        'i' | 'I' => Some('I'),
-        'b' | 'B' => Some('B'),
-        'l' | 'L' => Some('L'),
-        'c' | 'C' => Some('C'),
-        'o' | 'O' => Some('O'),
-        'p' | 'P' => Some('P'),
-        _ => None,
-    };
-    let Some(key) = key else { return LRESULT(0) };
+    let Some(ch) = char::from_u32((wp.0 & 0xffff) as u32) else { return LRESULT(0) };
     let all = rows();
     let (base, end) = if !SUB_MENU.get().0.is_null() && lp.0 == SUB_MENU.get().0 as isize {
         (SUB_BASE.get(), OPEN_BASE.get())
@@ -706,7 +693,7 @@ pub fn menu_char(wp: WPARAM, lp: LPARAM) -> LRESULT {
         (0, SUB_BASE.get())
     };
     for (offset, row) in all.iter().enumerate().skip(base).take(end.saturating_sub(base)) {
-        if access_key(row) == Some(key) {
+        if access_key(row).is_some_and(|key| key.eq_ignore_ascii_case(&ch)) {
             return LRESULT(((MNC_EXECUTE << 16) | (offset - base) as u32) as isize);
         }
     }
@@ -824,6 +811,26 @@ mod tests {
         assert_eq!(menu_char(WPARAM('b' as usize), LPARAM(sub.0 as isize)), LRESULT(((MNC_EXECUTE << 16) | 3) as isize));
         assert_eq!(menu_char(WPARAM('z' as usize), LPARAM(main.0 as isize)), LRESULT(0));
         assert_eq!(menu_char(WPARAM('h' as usize), LPARAM(0)), LRESULT(0));
+        clear();
+    }
+
+    #[test]
+    fn menu_char_atiende_toda_tecla_de_acceso_en_cada_idioma() {
+        let _lock = crate::config::TEST_DATA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        ROWS.with_borrow_mut(|r| *r = test_rows());
+        SUB_BASE.set(test_rows().len());
+        OPEN_BASE.set(test_rows().len());
+        for lang in ["es", "en", "gl"] {
+            crate::i18n::set_from_config_value(lang);
+            for row in test_rows() {
+                let Some(key) = access_key(&row) else { continue };
+                for ch in [key.to_ascii_lowercase(), key.to_ascii_uppercase()] {
+                    let result = menu_char(WPARAM(ch as usize), LPARAM(0x1111));
+                    assert_eq!((result.0 as u32) >> 16, MNC_EXECUTE, "{lang}/{ch}");
+                }
+            }
+        }
+        crate::i18n::set_from_config_value("es");
         clear();
     }
 

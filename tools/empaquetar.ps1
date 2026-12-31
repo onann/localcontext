@@ -70,12 +70,19 @@ if (-not (Test-PathExists $exePath)) {
     Stop-WithError "No se generó el ejecutable: $exePath"
 }
 
-# Versión leída del propio .exe.
+# Versión leída del propio .exe, con tres partes visibles (0.1.0): el
+# .exe guarda cuatro (0.1.0.0) y aquí se descartan el cuarto componente
+# y los ceros de relleno, igual que en el instalador.
 $versionInfo = (Get-Item -LiteralPath $exePath).VersionInfo
 $version = $versionInfo.ProductVersion
 if ([string]::IsNullOrEmpty($version) -or $version -notmatch '^\d+(\.\d+)*$') {
     Stop-WithError "Versión no válida en el .exe: '$version'."
 }
+$versionParts = $version.Split('.')
+while ($versionParts.Count -lt 3) {
+    $versionParts += '0'
+}
+$version = $versionParts[0..2] -join '.'
 
 # La ruta del perfil del usuario no debe aparecer en el .exe, ni en ASCII
 # ni en UTF-16, ni con barras invertidas ni con barras.
@@ -127,6 +134,20 @@ if ([string]::IsNullOrEmpty($isccPath)) {
 }
 
 New-Item -ItemType Directory -Force -Path $salidaDir | Out-Null
+
+# Antes de generar, borra solo los artefactos anteriores de este script en
+# salida: al subir la versión, el instalador anterior quedaría y el script
+# fallaría al esperar un único instalador. Nada más de la carpeta.
+foreach ($stale in @(Get-ChildItem -LiteralPath $salidaDir -Filter 'LocalContext-Setup-*.exe' -File)) {
+    Remove-Item -LiteralPath $stale.FullName -Force
+}
+foreach ($stale in @(Get-ChildItem -LiteralPath $salidaDir -Filter 'LocalContext-*-portable.zip' -File)) {
+    Remove-Item -LiteralPath $stale.FullName -Force
+}
+$staleHashes = Join-Path $salidaDir 'SHA256SUMS.txt'
+if (Test-PathExists $staleHashes) {
+    Remove-Item -LiteralPath $staleHashes -Force
+}
 
 # ISCC lee la versión del .exe indicado en MyAppExe. Sin comillas en los
 # valores: el preprocesador de Inno Setup las interpretaría como parte del

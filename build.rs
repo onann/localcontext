@@ -142,16 +142,12 @@ fn version_parts() -> (u16, u16, u16, u16) {
     (parts[0], parts[1], parts[2], parts[3])
 }
 
+/// Valor de cadena: UTF-16 con terminador nulo, incluido en
+/// `wValueLength`, igual que escribe `rc.exe`.
 fn utf16_nul(s: &str) -> Vec<u8> {
     let mut v: Vec<u8> = s.encode_utf16().flat_map(|c| c.to_le_bytes()).collect();
     v.extend(0u16.to_le_bytes());
     v
-}
-
-/// Valor de cadena: UTF-16 con terminador nulo, incluido en
-/// `wValueLength`, igual que escribe `rc.exe`.
-fn utf16(s: &str) -> Vec<u8> {
-    utf16_nul(s)
 }
 
 /// Rellena `b` hasta el siguiente múltiplo de 4 bytes.
@@ -222,7 +218,7 @@ fn version_info() -> Vec<u8> {
                 k,
                 1,
                 (v.encode_utf16().count() + 1) as u16,
-                &utf16(v),
+                &utf16_nul(v),
                 &[],
             )
         })
@@ -230,10 +226,12 @@ fn version_info() -> Vec<u8> {
     // Idioma en-US (0x0409), juego de caracteres Unicode (0x04b0).
     let table = version_node("040904B0", 1, 0, &[], &entries);
     let string_file_info = version_node("StringFileInfo", 1, 0, &[], &[table]);
+    // Traducción: idioma y juego de caracteres como dos u16 (4 bytes en
+    // total, 09 04 B0 04), no como dos u32.
     let mut translation = Vec::new();
-    translation.extend(0x0409u32.to_le_bytes());
-    translation.extend(0x04b0u32.to_le_bytes());
-    let var = version_node("Translation", 0, 0, &translation, &[]);
+    translation.extend(0x0409u16.to_le_bytes());
+    translation.extend(0x04b0u16.to_le_bytes());
+    let var = version_node("Translation", 0, 4, &translation, &[]);
     let var_file_info = version_node("VarFileInfo", 1, 0, &[], &[var]);
     version_node(
         "VS_VERSION_INFO",

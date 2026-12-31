@@ -29,25 +29,34 @@ carpeta de Cargo, la de rustup y la del repositorio, calculadas al ejecutar.
 Comprueba que el `.exe` no contiene la ruta del perfil del usuario y, si
 aparece, se detiene sin generar nada.
 
+Antes de generar, el script borra de `target\paquete\salida\` solo los
+artefactos anteriores de este mismo script: `LocalContext-Setup-*.exe`,
+`LocalContext-*-portable.zip` y `SHA256SUMS.txt`. Así, al subir la versión
+no queda un instalador antiguo que haga fallar el paso que espera un único
+instalador.
+
 En `target\paquete\salida\` deja:
 
 - `LocalContext-Setup-<versión>.exe`: instalador de Inno Setup, solo para el
   usuario, x64, Windows 10 o posterior. Inglés, español y gallego según el
-  idioma del sistema.
+  idioma del sistema, sin preguntar si coincide con el suyo. Deja un único
+  acceso directo en el Menú Inicio (`{autoprograms}\LocalContext`), sin
+  carpeta de programa ni acceso al desinstalador.
 - `LocalContext-<versión>-portable.zip`: solo `localcontext.exe` y `LICENSE`,
   en la raíz del ZIP.
 - `SHA256SUMS.txt`: hashes SHA-256 de los dos archivos anteriores.
 
 La versión sale del propio `.exe` (`VS_VERSIONINFO`), nunca se escribe a mano
-en el script de Inno Setup.
+en el script de Inno Setup, y se muestra siempre con tres partes: `0.1.0` en
+el nombre del instalador, `AppVersion`, `UninstallDisplayName` y el ZIP
+(aunque el `.exe` guarde cuatro partes, `0.1.0.0`).
 
 ## Cómo subir la versión
 
 1. Cambia `version` en `Cargo.toml` y actualiza `Cargo.lock` con
    `cargo update -p localcontext` o con una compilación normal.
 2. Ejecuta de nuevo `tools\empaquetar.ps1`. Los nombres de archivo llevan la
-   nueva versión (la del `exe`, con cuatro partes: `0.1.0` se ve como
-   `0.1.0.0`).
+   nueva versión (la del `exe`, con tres partes visibles: `0.1.0`).
 3. No toques el `AppId` de `installer\localcontext.iss`: es fijo y
    identifica la instalación; cambiarlo rompería las actualizaciones.
 
@@ -60,13 +69,18 @@ máquina de pruebas y no en la de trabajo:
 2. Marcar «Iniciar con Windows» en una instalación nueva y comprobar el
    valor `LocalContext` en
    `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
-3. Actualizar con la app abierta: el instalador debe cerrarla y seguir, y
-   no debe tocar el valor de inicio con Windows que elijas dentro de la app.
-4. Desinstalar conservando los datos: la carpeta de datos
-   (`%LOCALAPPDATA%\LocalContext`) debe seguir intacta.
+3. Actualizar con la app abierta: el instalador debe cerrarla y seguir, la
+   casilla «Iniciar con Windows» no debe aparecer y no debe tocar el valor
+   de inicio con Windows que elijas dentro de la app.
+4. Desinstalar conservando los datos: tras cerrar la app y confirmar la
+   desinstalación, la pregunta de borrar datos sale con «No» por defecto y
+   la carpeta de datos (`%LOCALAPPDATA%\LocalContext`) debe seguir intacta.
 5. Desinstalar borrando los datos: la carpeta de datos desaparece, pero las
    capturas de `Imágenes\LocalContext` no se tocan.
-6. Desinstalar en silencio: nunca borra los datos del usuario.
+6. Desinstalar en silencio: nunca pregunta ni borra los datos del usuario.
+7. Con una instancia de pruebas (`LocalContext-test`) abierta, instalar o
+   actualizar no debe cerrarla: el cierre busca clase y título, no solo la
+   clase.
 
 ## Aviso de SmartScreen
 

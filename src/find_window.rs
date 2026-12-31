@@ -137,6 +137,11 @@ pub fn open(owner: HWND) {
     open_impl(owner, None, false);
 }
 
+#[cfg(test)]
+pub(crate) fn open_offscreen() {
+    open_impl(HWND::default(), Some(96), true);
+}
+
 pub fn close() {
     let hwnd = window();
     if !hwnd.0.is_null() {
@@ -551,6 +556,7 @@ extern "system" fn edit_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, u_id: us
                     let mut rc = RECT::default();
                     let _ = GetClientRect(h, &mut rc);
                     let mut t = wide(i18n::t_current(i18n::Key::FindPlaceholder));
+                    t.pop();
                     let _ = DrawTextW(dc, &mut t, &mut rc, DT_LEFT | DT_NOPREFIX);
                     SelectObject(dc, old);
                     ReleaseDC(h, dc);
@@ -1312,5 +1318,62 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    #[ignore = "medición: solo a mano con --ignored --nocapture en release"]
+    fn tiempo_de_pulsacion() {
+        use std::time::Instant;
+        let _guard = test_guard();
+        let dir = setup(&_guard, "es");
+        let vocab = [
+            "factura", "importe", "captura", "imagen", "texto", "respuesta", "pregunta", "precio", "fecha", "usuario",
+            "modelo", "pantalla", "boton", "ventana", "archivo", "proyecto", "documento", "servicio", "cliente", "resumen",
+        ];
+        for i in 0..500usize {
+            let mut messages = Vec::new();
+            for m in 0..6 {
+                let mut text = String::new();
+                for k in 0..200 {
+                    text.push_str(vocab[(i + m * 3 + k) % vocab.len()]);
+                    text.push(' ');
+                }
+                if m == 0 {
+                    text.push_str("factura ");
+                }
+                messages.push(msg(if m % 2 == 0 { "assistant" } else { "user" }, &text, false));
+            }
+            write_conv(&dir, &format!("c{i}"), 1_700_000_000 + i as u64, Some("texto de la imagen"), messages);
+        }
+        let start = Instant::now();
+        let hwnd = open_find(96);
+        wait_loaded();
+        println!("cargar 500 conversaciones: {:?}, filas={}", start.elapsed(), list_count());
+        assert_eq!(list_count(), 500);
+        let (edit, _, list) = hwnds();
+        // Se limpia fuera de la medida para que cada repetición cambie
+        // el texto y dispare el filtrado; se mide `set_text` más
+        // `UpdateWindow` de la lista.
+        let medir = |consulta: &str| {
+            let mut times = Vec::new();
+            for _ in 0..20 {
+                set_text(edit, "");
+                drain_queue();
+                let t = Instant::now();
+                set_text(edit, consulta);
+                let _ = unsafe { UpdateWindow(list) };
+                times.push(t.elapsed());
+                drain_queue();
+            }
+            times.sort();
+            (times[times.len() / 2], *times.last().unwrap(), list_count())
+        };
+        let (mediana, maximo, filas) = medir("factura");
+        println!("«factura»: mediana {:?}, máximo {:?}, filas={}", mediana, maximo, filas);
+        assert_eq!(filas, 500);
+        let (mediana, maximo, filas) = medir("palabranadie");
+        println!("«palabranadie»: mediana {:?}, máximo {:?}, filas={}", mediana, maximo, filas);
+        assert_eq!(filas, 0);
+        close_find(hwnd);
     }
 }

@@ -1737,12 +1737,11 @@ mod tests {
     fn forget_restaura_lo_oculto_para_capturar_antes_de_destruir() {
         let (data_dir, _lock) = test_data_dir("forget-restore");
         let hwnd = open(HWND::default(), Conversation::new(), Arc::new(Shot::new(synthetic_image(480, 240))), None).expect("chat abierto");
-        crate::settings::open(HWND::default());
+        crate::settings::open_offscreen();
         let settings = crate::settings::window();
         assert!(!settings.0.is_null(), "Ajustes abierto");
         unsafe {
             let _ = SetWindowPos(hwnd, None, -4000, -2000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-            let _ = SetWindowPos(settings, None, -4000, -2000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         }
         hide_for_capture();
         assert!(!unsafe { IsWindowVisible(settings).as_bool() }, "Ajustes oculto para capturar");
@@ -1756,12 +1755,9 @@ mod tests {
     #[test]
     fn ocultar_y_restaurar_busqueda_para_capturar() {
         let (data_dir, _lock) = test_data_dir("find-hide");
-        crate::find_window::open(HWND::default());
+        crate::find_window::open_offscreen();
         let find = crate::find_window::window();
         assert!(!find.0.is_null(), "búsqueda abierta");
-        unsafe {
-            let _ = SetWindowPos(find, None, -4000, -2000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-        }
         hide_for_capture();
         assert!(!unsafe { IsWindowVisible(find).as_bool() }, "la búsqueda se oculta para capturar");
         assert!(restore_after_capture(false), "había foto");
@@ -1774,15 +1770,11 @@ mod tests {
     #[test]
     fn ocultar_y_restaurar_ajustes_y_busqueda_en_orden_z() {
         let (data_dir, _lock) = test_data_dir("find-settings-z");
-        crate::settings::open(HWND::default());
+        crate::settings::open_offscreen();
         let settings = crate::settings::window();
-        crate::find_window::open(HWND::default());
+        crate::find_window::open_offscreen();
         let find = crate::find_window::window();
         assert!(!settings.0.is_null() && !find.0.is_null(), "Ajustes y búsqueda abiertos");
-        unsafe {
-            let _ = SetWindowPos(settings, None, -4000, -2000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-            let _ = SetWindowPos(find, HWND_TOP, -4000, -2000, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-        }
         let before = z_order_top_to_bottom(&[find, settings]);
         assert_eq!(before, vec![find, settings], "la búsqueda queda por encima");
         hide_for_capture();
@@ -1799,11 +1791,8 @@ mod tests {
     #[test]
     fn restaurar_no_falla_si_busqueda_se_cierra_oculta() {
         let (data_dir, _lock) = test_data_dir("find-hide-closed");
-        crate::find_window::open(HWND::default());
+        crate::find_window::open_offscreen();
         let find = crate::find_window::window();
-        unsafe {
-            let _ = SetWindowPos(find, None, -4000, -2000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-        }
         hide_for_capture();
         assert!(!unsafe { IsWindowVisible(find).as_bool() }, "oculta para capturar");
         unsafe { let _ = DestroyWindow(find); }

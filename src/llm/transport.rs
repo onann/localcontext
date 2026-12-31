@@ -265,7 +265,7 @@ fn shared_session() -> Result<*mut c_void, String> {
     if let Some(s) = g.as_ref() {
         return Ok(s.0);
     }
-    let h = unsafe { WinHttpOpen(w!("LocalCompanion"), WINHTTP_ACCESS_TYPE_NO_PROXY, PCWSTR::null(), PCWSTR::null(), WINHTTP_FLAG_ASYNC) };
+    let h = unsafe { WinHttpOpen(w!("LocalContext"), WINHTTP_ACCESS_TYPE_NO_PROXY, PCWSTR::null(), PCWSTR::null(), WINHTTP_FLAG_ASYNC) };
     if h.is_null() {
         return Err(windows::core::Error::from_win32().message());
     }

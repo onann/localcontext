@@ -188,7 +188,7 @@ fn eval_casos_contra_endpoint_configurado() {
         .unwrap_or_else(|| panic!("LC_EVAL_MODEL no está definida: la evaluación exige el modelo en una variable de entorno"));
     let data = std::env::temp_dir().join(format!("lc-eval-{}", std::process::id()));
     let _ = std::fs::create_dir_all(&data);
-    std::env::set_var("LOCALCOMPANION_DATA", &data);
+    std::env::set_var("LOCALCONTEXT_DATA", &data);
     let cfg = Config {
         endpoint,
         model,

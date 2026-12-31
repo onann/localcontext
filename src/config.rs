@@ -3,10 +3,10 @@ use std::{
     collections::HashMap,
     fs,
     io::{self, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Mutex,
+        Mutex, OnceLock,
     },
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -128,11 +128,64 @@ pub static TEST_DATA_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 static CONFIG_WRITE_LOCK: Mutex<()> = Mutex::new(());
 
+/// Carpeta fijada por la migración explícita de arranque. `data_dir()`
+/// nunca migra por su cuenta: solo la consulta si ya se fijó.
+static MIGRATED_DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
+
 pub fn data_dir() -> PathBuf {
-    if let Some(d) = std::env::var_os("LOCALCOMPANION_DATA") {
+    if let Some(d) = std::env::var_os("LOCALCONTEXT_DATA") {
         return d.into();
     }
-    PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("LocalCompanion")
+    if let Some(dir) = MIGRATED_DATA_DIR.get() {
+        return dir.clone();
+    }
+    fallback_data_dir()
+}
+
+#[cfg(test)]
+fn fallback_data_dir() -> PathBuf {
+    // En tests sin LOCALCONTEXT_DATA nunca se usa %LOCALAPPDATA%.
+    std::env::temp_dir().join(format!("localcontext-test-data-{}", std::process::id()))
+}
+
+#[cfg(not(test))]
+fn fallback_data_dir() -> PathBuf {
+    PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("LocalContext")
+}
+
+/// Migración de arranque, llamada una sola vez desde `main()` tras descartar
+/// una instancia vieja y obtener el mutex de instancia única. Fija el
+/// resultado (nueva, o vieja si no se pudo mover) para toda la sesión.
+/// Con `LOCALCONTEXT_DATA` definida no hace nada.
+pub fn migrate_data_dir_on_startup() {
+    if std::env::var_os("LOCALCONTEXT_DATA").is_some() || MIGRATED_DATA_DIR.get().is_some() {
+        return;
+    }
+    let base = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default());
+    if base.as_os_str().is_empty() {
+        return;
+    }
+    let _ = MIGRATED_DATA_DIR.set(migrate_data_dir(
+        &base.join("LocalContext"),
+        &base.join("LocalCompanion"),
+    ));
+}
+
+/// Mueve la carpeta de datos de LocalCompanion a LocalContext si procede.
+/// Solo mueve cuando la nueva no existe y la vieja sí; nunca sobrescribe
+/// ni borra nada. Si el movimiento falla, devuelve la vieja para seguir
+/// usándola en esta sesión.
+pub fn migrate_data_dir(new_dir: &Path, legacy_dir: &Path) -> PathBuf {
+    if new_dir.exists() || !legacy_dir.exists() || new_dir == legacy_dir {
+        return new_dir.to_path_buf();
+    }
+    if let Some(parent) = new_dir.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    match fs::rename(legacy_dir, new_dir) {
+        Ok(()) => new_dir.to_path_buf(),
+        Err(_) => legacy_dir.to_path_buf(),
+    }
 }
 
 static TMP_SEQ: AtomicUsize = AtomicUsize::new(0);
@@ -476,6 +529,109 @@ mod tests {
     }
 
     #[test]
+    fn data_dir_sin_variable_usa_temporal_del_proceso_no_localappdata() {
+        let _lock = TEST_DATA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = std::env::var_os("LOCALCONTEXT_DATA");
+        std::env::remove_var("LOCALCONTEXT_DATA");
+        let dir = data_dir();
+        assert_eq!(
+            dir,
+            std::env::temp_dir().join(format!("localcontext-test-data-{}", std::process::id()))
+        );
+        if let Some(appdata) = std::env::var_os("LOCALAPPDATA") {
+            assert_ne!(dir, PathBuf::from(appdata).join("LocalContext"), "nunca la carpeta de datos real");
+            assert_eq!(dir.file_name().unwrap().to_string_lossy(), format!("localcontext-test-data-{}", std::process::id()));
+        }
+        match prev {
+            Some(v) => std::env::set_var("LOCALCONTEXT_DATA", v),
+            None => std::env::remove_var("LOCALCONTEXT_DATA"),
+        }
+    }
+
+    #[test]
+    fn consultar_data_dir_no_mueve_ni_crea_nada() {
+        let _lock = TEST_DATA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_data = std::env::var_os("LOCALCONTEXT_DATA");
+        let prev_appdata = std::env::var_os("LOCALAPPDATA");
+        let root = std::env::temp_dir().join(format!("lc-data-dir-no-mueve-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let legacy = root.join("LocalCompanion");
+        fs::create_dir_all(&legacy).unwrap();
+        fs::write(legacy.join("config.json"), b"viejo").unwrap();
+        std::env::set_var("LOCALAPPDATA", &root);
+        std::env::remove_var("LOCALCONTEXT_DATA");
+        let _ = data_dir();
+        assert_eq!(fs::read(legacy.join("config.json")).unwrap(), b"viejo");
+        assert!(!root.join("LocalContext").exists(), "consultar no debe crear ni mover");
+        match prev_data {
+            Some(v) => std::env::set_var("LOCALCONTEXT_DATA", v),
+            None => std::env::remove_var("LOCALCONTEXT_DATA"),
+        }
+        match prev_appdata {
+            Some(v) => std::env::set_var("LOCALAPPDATA", v),
+            None => std::env::remove_var("LOCALAPPDATA"),
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn migrate_data_dir_mueve_la_vieja_si_no_hay_nueva() {
+        let root = std::env::temp_dir().join(format!("lc-mig-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let legacy = root.join("LocalCompanion");
+        let new = root.join("LocalContext");
+        fs::create_dir_all(&legacy).unwrap();
+        fs::write(legacy.join("config.json"), b"viejo").unwrap();
+        assert_eq!(migrate_data_dir(&new, &legacy), new);
+        assert_eq!(fs::read(new.join("config.json")).unwrap(), b"viejo");
+        assert!(!legacy.exists(), "la vieja se mueve, no se copia");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn migrate_data_dir_no_toca_nada_si_ya_existe_la_nueva() {
+        let root = std::env::temp_dir().join(format!("lc-mig-ambas-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let legacy = root.join("LocalCompanion");
+        let new = root.join("LocalContext");
+        fs::create_dir_all(&legacy).unwrap();
+        fs::create_dir_all(&new).unwrap();
+        fs::write(legacy.join("config.json"), b"viejo").unwrap();
+        fs::write(new.join("config.json"), b"nuevo").unwrap();
+        assert_eq!(migrate_data_dir(&new, &legacy), new);
+        assert_eq!(fs::read(new.join("config.json")).unwrap(), b"nuevo");
+        assert_eq!(fs::read(legacy.join("config.json")).unwrap(), b"viejo");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn migrate_data_dir_sin_vieja_devuelve_la_nueva_sin_crearla() {
+        let root = std::env::temp_dir().join(format!("lc-mig-sin-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let new = root.join("LocalContext");
+        assert_eq!(migrate_data_dir(&new, &root.join("LocalCompanion")), new);
+        assert!(!new.exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn migrate_data_dir_si_no_se_puede_mover_usa_la_vieja() {
+        // El padre de la nueva es un fichero: ni create_dir_all ni rename
+        // pueden crear el destino y no debe perderse el acceso a la vieja.
+        let root = std::env::temp_dir().join(format!("lc-mig-fallo-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let legacy = root.join("LocalCompanion");
+        fs::create_dir_all(&legacy).unwrap();
+        fs::write(legacy.join("config.json"), b"viejo").unwrap();
+        fs::write(root.join("bloqueante"), b"x").unwrap();
+        let new = root.join("bloqueante").join("LocalContext");
+        assert_eq!(migrate_data_dir(&new, &legacy), legacy);
+        assert_eq!(fs::read(legacy.join("config.json")).unwrap(), b"viejo");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn unique_tmp_path_termina_en_tmp_y_es_unico() {
         let dest = std::path::Path::new("C:\\datos\\Captura 2026-01-01.png");
         let a = unique_tmp_path(dest);
@@ -505,10 +661,10 @@ mod tests {
     #[test]
     fn update_concurrent_no_lose_fields() {
         let _lock = TEST_DATA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let dir = std::env::temp_dir().join(format!("localcompanion-update-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("localcontext-update-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        std::env::set_var("LOCALCOMPANION_DATA", &dir);
+        std::env::set_var("LOCALCONTEXT_DATA", &dir);
         Config::default().save().unwrap();
         let barrier = std::sync::Arc::new(std::sync::Barrier::new(6));
         fn run_updates(barrier: &std::sync::Arc<std::sync::Barrier>, f: impl Fn(&mut Config) + Send + Sync) {
@@ -538,7 +694,7 @@ mod tests {
         assert_eq!(c.ui_language, "gl");
         assert!(c.web_search);
         assert_eq!(c.vision_checked.get("http://127.0.0.1:9931/v1|m"), Some(&true));
-        std::env::remove_var("LOCALCOMPANION_DATA");
+        std::env::remove_var("LOCALCONTEXT_DATA");
         let _ = fs::remove_dir_all(&dir);
     }
 

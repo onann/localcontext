@@ -1,12 +1,12 @@
-"""Prueba de interfaz de LocalCompanion contra un servidor OpenAI falso local.
+"""Prueba de interfaz de LocalContext contra un servidor OpenAI falso local.
 
-Arranca la app con LOCALCOMPANION_DATA apuntando a target\\e2e\\data, abre una
+Arranca la app con LOCALCONTEXT_DATA apuntando a target\\e2e\\data, abre una
 ventana de prueba y verifica captura, respuesta con vision, OCR, historial,
 ajustes y cierre limpio. Las capturas PNG quedan en target\\e2e y se
 conservan: solo se borra target\\e2e\\data, al empezar y al terminar.
 
-Uso: python tools\\e2e.py target\\release\\localcompanion.exe [--portapapeles]
-(Sin ruta, usa `target\\release\\localcompanion.exe` junto a este script.)
+Uso: python tools\\e2e.py target\\release\\localcontext.exe [--portapapeles]
+(Sin ruta, usa `target\\release\\localcontext.exe` junto a este script.)
 
 Con `--portapapeles` (por defecto desactivado: toca el portapapeles del
 usuario) «Copiar» se comprueba leyendo `CF_DIB` y «PNG» y comparando
@@ -120,7 +120,7 @@ class _Tee:
     def __getattr__(self,k):return getattr(self.orig,k)
 sys.stdout=_Tee(sys.stdout);sys.stderr=_Tee(sys.stderr)
 check_fullscreen()
-CLIPBOARD='--portapapeles' in sys.argv[1:];_exe_args=[a for a in sys.argv[1:] if a!='--portapapeles'];exe=os.path.abspath(_exe_args[0] if _exe_args else os.path.join(os.path.dirname(here),'target','release','localcompanion.exe'));data=os.path.join(out,'data');shutil.rmtree(data,ignore_errors=True);os.makedirs(data)
+CLIPBOARD='--portapapeles' in sys.argv[1:];_exe_args=[a for a in sys.argv[1:] if a!='--portapapeles'];exe=os.path.abspath(_exe_args[0] if _exe_args else os.path.join(os.path.dirname(here),'target','release','localcontext.exe'));data=os.path.join(out,'data');shutil.rmtree(data,ignore_errors=True);os.makedirs(data)
 def grab(h):
     r=W.RECT();u.GetWindowRect(h,C.byref(r));w,hh=r.right-r.left,r.bottom-r.top;s=u.GetDC(None);d=g.CreateCompatibleDC(s);b=g.CreateCompatibleBitmap(s,w,hh);g.SelectObject(d,b);u.PrintWindow(h,d,PW_RENDERFULLCONTENT)
     bi=struct.pack('<IiiHHIIiiII',40,w,-hh,1,32,0,0,0,0,0,0)+b'\0'*16;buf=C.create_string_buffer(w*hh*4);g.GetDIBits(d,b,0,hh,buf,bi,0);return w,hh,buf.raw
@@ -265,8 +265,8 @@ def _cleanup_test_processes():
 atexit.register(_cleanup_test_processes)
 if '--selftest-dialogo' not in sys.argv[1:]:
     tk=subprocess.Popen([sys.executable,'-c',"import ctypes;ctypes.windll.shcore.SetProcessDpiAwareness(2)\nimport tkinter as t;r=t.Tk();r.title('LCTestTarget');r.geometry('520x220+300+300');r.attributes('-topmost',1)\nt.Label(r,text='Error E0599: metodo no encontrado\\nFactura 48213  Total 129,95',font=('Segoe UI',16),bg='white').pack(expand=1,fill='both');r.mainloop()"])
-    conf('vis',save_dir=os.path.join(data,'guardados'));t0=time.time();app=subprocess.Popen([exe],env={**os.environ,'LOCALCOMPANION_DATA':data})
-    main=wait(lambda:find_one('LocalCompanionMain','LocalCompanion-test'));print('arranque ms',round((time.time()-t0)*1000))
+    conf('vis',save_dir=os.path.join(data,'guardados'));t0=time.time();app=subprocess.Popen([exe],env={**os.environ,'LOCALCONTEXT_DATA':data})
+    main=wait(lambda:find_one('LocalContextMain','LocalContext-test'));print('arranque ms',round((time.time()-t0)*1000))
     tg=wait(lambda:find_one(title='LCTestTarget',pid=tk.pid));time.sleep(.5)
     vx,vy=u.GetSystemMetrics(SM_XVIRTUALSCREEN),u.GetSystemMetrics(SM_YVIRTUALSCREEN);r=W.RECT();u.GetWindowRect(tg,C.byref(r));R=(r.left+10-vx,r.top+35-vy,r.right-10-vx,r.bottom-10-vy)
     class MC(C.Structure):_fields_=[('cb',C.c_uint),('f',C.c_uint)]+[(f'x{i}',C.c_size_t) for i in range(8)]+[('priv',C.c_size_t)]
@@ -275,11 +275,11 @@ if '--selftest-dialogo' not in sys.argv[1:]:
     mem('reposo')
 def refresh_main():
     global main
-    main=wait(lambda:find_one('LocalCompanionMain','LocalCompanion-test'))
+    main=wait(lambda:find_one('LocalContextMain','LocalContext-test'))
     return main
-ov=lambda:find_one('LocalCompanionOverlay')
+ov=lambda:find_one('LocalContextOverlay')
 def chat():
-    return next((h for h in find_top('LocalCompanionChat') if u.IsWindowVisible(h)),None)
+    return next((h for h in find_top('LocalContextChat') if u.IsWindowVisible(h)),None)
 vis=lambda:chat() is not None
 L=lambda x,y:(y&0xffff)<<16|(x&0xffff)
 def norm(a,b):return (min(a[0],b[0]),min(a[1],b[1]),max(a[0],b[0]),max(a[1],b[1]))
@@ -302,11 +302,11 @@ def outside_diff(before,after,sel,infl=3):
     return n,first
 def close_visible_chats():
     for _ in range(3):
-        visible=[h for h in find_top('LocalCompanionChat') if u.IsWindowVisible(h)]
+        visible=[h for h in find_top('LocalContextChat') if u.IsWindowVisible(h)]
         if not visible:return True
         for h in visible:u.PostMessageW(h,WM_CLOSE,0,0)
-        if wait(lambda:not any(u.IsWindowVisible(h) for h in find_top('LocalCompanionChat')),t=3):return True
-    return not any(u.IsWindowVisible(h) for h in find_top('LocalCompanionChat'))
+        if wait(lambda:not any(u.IsWindowVisible(h) for h in find_top('LocalContextChat')),t=3):return True
+    return not any(u.IsWindowVisible(h) for h in find_top('LocalContextChat'))
 def capture(cancel=False,drag=False,rect=None,close_prev=True):
     check_fullscreen()
     if time.time()>DEADLINE:sys.exit('TIEMPO AGOTADO: límite global de 240 s alcanzado; cerrando todo')
@@ -464,7 +464,7 @@ def set_language(st,name):
     u.SendMessageW(lc,CB_SETCURSEL,idx,0);time.sleep(.05)
     u.PostMessageW(st,WM_COMMAND,CBN_SELCHANGE<<16,lc);return True
 def vision_card(st):
-    return next((c for c in children(st,'LocalCompanionVisionCard')),None)
+    return next((c for c in children(st,'LocalContextVisionCard')),None)
 # RichEdit: selección con EM_SETSEL (sin punteros; EM_EXSETSEL y
 # EM_STREAMOUT llevan punteros/callbacks que no se traducen entre
 # procesos con SendMessage).
@@ -726,7 +726,7 @@ try:
     conf('slow');capture();check('streaming en curso',wait(lambda:len(view())>400) and not idle());u.PostMessageW(chat(),WM_COMMAND,ID_SEND,0);check('Parar',wait(idle));check('conexión cerrada',wait(lambda:reqs[-1]=='closed'));check('parcial guardado',len(convs()[-1]['messages'])==2)
     mem('con conversación')
     u.PostMessageW(chat(),WM_CLOSE,0,0);wait(lambda:not vis());time.sleep(3.1)
-    check('memoria oculta tras 3 s: la ventana cerrada sigue en memoria',bool(find_top('LocalCompanionChat')) and not any(u.IsWindowVisible(h) for h in find_top('LocalCompanionChat')))
+    check('memoria oculta tras 3 s: la ventana cerrada sigue en memoria',bool(find_top('LocalContextChat')) and not any(u.IsWindowVisible(h) for h in find_top('LocalContextChat')))
     mem('oculta tras 3 s')
     u.PostMessageW(main,WM_APP_TRAY,0,0x205);time.sleep(.6)
     wins=wait(lambda:menu_windows() or None)
@@ -816,7 +816,7 @@ try:
     e=find_edit()
     if e:u.PostMessageW(e,WM_KEYDOWN,VK_ESCAPE,0)
     check('búsqueda: Esc en la caja cierra la ventana',bool(find_h) and wait(lambda:not u.IsWindow(find_h)))
-    subprocess.run([exe],env={**os.environ,'LOCALCOMPANION_DATA':data},timeout=5);ov_ok=bool(wait(ov));check('segunda instancia captura',ov_ok)
+    subprocess.run([exe],env={**os.environ,'LOCALCONTEXT_DATA':data},timeout=5);ov_ok=bool(wait(ov));check('segunda instancia captura',ov_ok)
     if ov_ok:u.PostMessageW(ov(),WM_KEYDOWN,VK_ESCAPE,0)
     check('reaparece el chat al cancelar',ov_ok and wait(vis))
     check('sigue viva',app.poll() is None)
@@ -828,17 +828,17 @@ try:
     nav_lang=press_and_highlight(mwin,hmain_lang,settings_pos,u.GetMenuItemCount(hmain_lang)+2) if mwin and hmain_lang and settings_pos is not None else False
     check('idioma: navegación a Ajustes por MFS_HILITE',nav_lang)
     if nav_lang:u.PostMessageW(mwin,WM_KEYDOWN,VK_RETURN,0)
-    st_lang=wait(lambda:find_one('LocalCompanionSettings'))
+    st_lang=wait(lambda:find_one('LocalContextSettings'))
     check('idioma: Ajustes abierto sin reiniciar',bool(st_lang))
     if st_lang:
         time.sleep(.5)
         check('idioma: combo de idioma localizado',set_language(st_lang,'English'))
         click_by_text(st_lang,'Button','Guardar',1)
-        check('idioma: Guardar cierra Ajustes',wait(lambda:not find_one('LocalCompanionSettings')))
+        check('idioma: Guardar cierra Ajustes',wait(lambda:not find_one('LocalContextSettings')))
         check('idioma: Guardar guarda ui_language=en',read_cfg().get('ui_language')=='en',str(read_cfg().get('ui_language')))
         check('idioma en: botones del chat en inglés sin reiniciar',wait(lambda:vis() and {'Send','Save','Save as…','Copy','New screenshot'}<=set(txt(b) for b in children(chat(),'Button'))),str([txt(b) for b in children(chat(),'Button')] if vis() else None))
     p=C.POINTER(C.c_char);u.PostMessageW(main,WM_DESTROY,0,0);check('sale limpia',wait(lambda:app.poll()==0))
-    conf('');app=subprocess.Popen([exe],env={**os.environ,'LOCALCOMPANION_DATA':data});refresh_main();st=wait(lambda:find_one('LocalCompanionSettings'));check('sin modelo abre Ajustes',st);time.sleep(.8);shot(st,'settings.png')
+    conf('');app=subprocess.Popen([exe],env={**os.environ,'LOCALCONTEXT_DATA':data});refresh_main();st=wait(lambda:find_one('LocalContextSettings'));check('sin modelo abre Ajustes',st);time.sleep(.8);shot(st,'settings.png')
     model=wait(lambda:model_combo(st))
     check('ajustes: lista de modelos cargada',bool(model) and bool(wait(lambda:u.SendMessageW(model,CB_GETCOUNT,0,0)==5)),'combo no localizado' if not model else f'count={u.SendMessageW(model,CB_GETCOUNT,0,0)}')
     for name,exp in [('vis','Tiene visión'),('txt','Visión sin confirmar'),('decl','Visión sin confirmar')]:
@@ -868,12 +868,12 @@ try:
     if up_btn:u.PostMessageW(st,WM_COMMAND,107,up_btn)
     time.sleep(.3)
     click_by_text(st,'Button','Guardar',1)
-    check('ajustes: Guardar cierra Ajustes tras reordenar',wait(lambda:not find_one('LocalCompanionSettings')))
+    check('ajustes: Guardar cierra Ajustes tras reordenar',wait(lambda:not find_one('LocalContextSettings')))
     check('ajustes: reordenar guarda search_providers',[p['id'] for p in read_cfg().get('search_providers',[])]==['tavily','camofox','firecrawl'],str(read_cfg().get('search_providers')))
     saved_provs=read_cfg().get('search_providers',[])
     app.kill();wait(lambda:app.poll() is not None)
-    conf('',search_providers=saved_provs);app=subprocess.Popen([exe],env={**os.environ,'LOCALCOMPANION_DATA':data});refresh_main()
-    st=wait(lambda:find_one('LocalCompanionSettings'));check('sin modelo reabre Ajustes tras reordenar',st);time.sleep(.5)
+    conf('',search_providers=saved_provs);app=subprocess.Popen([exe],env={**os.environ,'LOCALCONTEXT_DATA':data});refresh_main()
+    st=wait(lambda:find_one('LocalContextSettings'));check('sin modelo reabre Ajustes tras reordenar',st);time.sleep(.5)
     click_by_text(st,'Button','Búsqueda web',32);time.sleep(.3)
     def top_of(h):
         r=W.RECT();u.GetWindowRect(h,C.byref(r));return r.top
@@ -889,10 +889,10 @@ try:
     check('diagnóstico: interruptor localizado y visible en «Captura y chat»',bool(ok_nav and diag_btn),f'nav={ok_nav} btn={diag_btn}')
     if diag_btn:u.PostMessageW(st,WM_COMMAND,BN_CLICKED<<16|ID_DIAG_ON,diag_btn)
     click_by_text(st,'Button','Guardar',1)
-    check('diagnóstico: Guardar cierra Ajustes',wait(lambda:not find_one('LocalCompanionSettings')))
+    check('diagnóstico: Guardar cierra Ajustes',wait(lambda:not find_one('LocalContextSettings')))
     check('diagnóstico: Guardar guarda diagnostics_log',read_cfg().get('diagnostics_log') is True,read_cfg())
     app.kill();wait(lambda:app.poll() is not None)
-    conf('vis',diagnostics_log=True);app=subprocess.Popen([exe],env={**os.environ,'LOCALCOMPANION_DATA':data});refresh_main()
+    conf('vis',diagnostics_log=True);app=subprocess.Popen([exe],env={**os.environ,'LOCALCONTEXT_DATA':data});refresh_main()
     capture();check('diagnóstico: respuesta con registro activo',wait(lambda:idle()))
     diag_path=os.path.join(data,'diagnostico.log')
     def diag_last():
@@ -918,7 +918,7 @@ try:
         check('texto Parar: lo leído sigue visible',wait(lambda:'Seat Ibiza' in text_view_text()),text_view_text())
     before=diag_last()
     conf('vis');capture();check('diagnóstico apagado: turno sin registro',wait(lambda:idle()) and diag_last()==before)
-    def chats_visible():return [h for h in find_top('LocalCompanionChat') if u.IsWindowVisible(h)]
+    def chats_visible():return [h for h in find_top('LocalContextChat') if u.IsWindowVisible(h)]
     def view_h(h):
         r=children(h,'RICHEDIT50W');return txt(r[0]) if r else ''
     def inp_h(h):return u.FindWindowExW(h,None,'Edit',None)
@@ -944,7 +944,7 @@ try:
     check('varias: la segunda responde',bool(second) and wait(lambda:'para más datos' in view_h(second) and idle_h(second)) and len(reqs)>n,view_h(second) if second else 'sin segunda')
     rects_before={h:rect_h(h) for h in chats_visible()}
     u.PostMessageW(main,WM_APP_CAPTURE,0,0);ov_open=wait(ov)
-    check('varias: las ventanas se ocultan para capturar',bool(ov_open) and not any(u.IsWindowVisible(h) for h in find_top('LocalCompanionChat')),str(find_top('LocalCompanionChat')))
+    check('varias: las ventanas se ocultan para capturar',bool(ov_open) and not any(u.IsWindowVisible(h) for h in find_top('LocalContextChat')),str(find_top('LocalContextChat')))
     if ov_open:u.PostMessageW(ov(),WM_KEYDOWN,VK_ESCAPE,0)
     check('varias: al cancelar vuelven visibles y en su sitio',wait(lambda:not ov() and len(rects_before)==len(chats_visible()) and all(u.IsWindowVisible(h) and rect_h(h)==r for h,r in rects_before.items())),str({h:rect_h(h) for h in rects_before}))
     conf('slow');len_antes={first:len(view_h(first)),second:len(view_h(second))}
@@ -1023,7 +1023,7 @@ try:
         primera_tray_intacta=wait(lambda:bool(first_tray) and u.IsWindowVisible(first_tray) and view_h(first_tray)==view_tray,t=3)
         check('bandeja: la primera sigue intacta',primera_tray_intacta,f"visible={bool(first_tray) and bool(u.IsWindowVisible(first_tray))} texto igual={bool(first_tray) and view_h(first_tray)==view_tray} texto={view_h(first_tray) if first_tray else 'sin primera'}")
     u.PostMessageW(main,WM_APP_TRAY,0,WM_LBUTTONUP);u.PostMessageW(main,WM_APP_TRAY,0,WM_LBUTTONUP)
-    check('bandeja: doble clic deja un solo selector',wait(ov) and len(find_top('LocalCompanionOverlay'))==1,str(find_top('LocalCompanionOverlay')))
+    check('bandeja: doble clic deja un solo selector',wait(ov) and len(find_top('LocalContextOverlay'))==1,str(find_top('LocalContextOverlay')))
     if ov():u.PostMessageW(ov(),WM_KEYDOWN,VK_ESCAPE,0)
     check('bandeja: al cancelar el doble clic vuelven las consultas',wait(lambda:not ov() and bool(first_tray) and u.IsWindowVisible(first_tray)))
     close_visible_chats()

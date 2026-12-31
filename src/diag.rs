@@ -157,9 +157,9 @@ mod tests {
     #[test]
     fn disabled_writes_nothing() {
         let _lock = crate::config::TEST_DATA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let dir = std::env::temp_dir().join(format!("localcompanion-diag-off-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("localcontext-diag-off-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        std::env::set_var("LOCALCOMPANION_DATA", &dir);
+        std::env::set_var("LOCALCONTEXT_DATA", &dir);
         let cfg = crate::config::Config { diagnostics_log: false, ..Default::default() };
         record(&cfg, &record_with(1));
         assert!(!path().exists());
@@ -169,9 +169,9 @@ mod tests {
     #[test]
     fn enabled_writes_one_json_line() {
         let _lock = crate::config::TEST_DATA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let dir = std::env::temp_dir().join(format!("localcompanion-diag-on-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("localcontext-diag-on-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        std::env::set_var("LOCALCOMPANION_DATA", &dir);
+        std::env::set_var("LOCALCONTEXT_DATA", &dir);
         let cfg = crate::config::Config { diagnostics_log: true, ..Default::default() };
         record(&cfg, &record_with(1_700_000_000));
         let content = fs::read_to_string(path()).unwrap();
@@ -186,9 +186,9 @@ mod tests {
     #[test]
     fn purge_filters_by_ts_and_clear_removes_both() {
         let _lock = crate::config::TEST_DATA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let dir = std::env::temp_dir().join(format!("localcompanion-diag-purge-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("localcontext-diag-purge-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        std::env::set_var("LOCALCOMPANION_DATA", &dir);
+        std::env::set_var("LOCALCONTEXT_DATA", &dir);
         let t = now();
         let _ = fs::create_dir_all(&dir);
         fs::write(path(), format!("{{\"ts\":{}}}\n{{\"ts\":{}}}\n", t - RETENTION_SECS - 60, t)).unwrap();
@@ -205,9 +205,9 @@ mod tests {
     #[test]
     fn append_preserves_existing_and_expired_lines() {
         let _lock = crate::config::TEST_DATA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let dir = std::env::temp_dir().join(format!("localcompanion-diag-append-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("localcontext-diag-append-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        std::env::set_var("LOCALCOMPANION_DATA", &dir);
+        std::env::set_var("LOCALCONTEXT_DATA", &dir);
         let cfg = crate::config::Config { diagnostics_log: true, ..Default::default() };
         let _ = fs::create_dir_all(&dir);
         fs::write(path(), format!("{{\"ts\":{}}}\n", now() - RETENTION_SECS - 60)).unwrap();
@@ -222,9 +222,9 @@ mod tests {
     #[test]
     fn write_rotates_over_one_megabyte() {
         let _lock = crate::config::TEST_DATA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let dir = std::env::temp_dir().join(format!("localcompanion-diag-rot-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("localcontext-diag-rot-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        std::env::set_var("LOCALCOMPANION_DATA", &dir);
+        std::env::set_var("LOCALCONTEXT_DATA", &dir);
         let cfg = crate::config::Config { diagnostics_log: true, ..Default::default() };
         let _ = fs::create_dir_all(&dir);
         let big = format!("{{\"ts\":{},\"pad\":\"{}\"}}\n", now(), "x".repeat((MAX_BYTES - 64) as usize));

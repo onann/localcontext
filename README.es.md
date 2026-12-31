@@ -1,8 +1,8 @@
 <p align="center">
-  <img src="assets/icon.svg" width="96" height="96" alt="Icono de LocalCompanion">
+  <img src="assets/icon.svg" width="96" height="96" alt="Icono de LocalContext">
 </p>
 
-<h1 align="center">LocalCompanion</h1>
+<h1 align="center">LocalContext</h1>
 
 <h3 align="center">Señala cualquier cosa de tu pantalla. Tu IA local te dice qué es.</h3>
 
@@ -45,7 +45,7 @@ Aún no hay binario compilado listo: se compila desde el código.
 
    ```powershell
    cargo build --release
-   .\target\release\localcompanion.exe
+   .\target\release\localcontext.exe
    ```
 
 2. **Arrancar un servidor de modelo.** Vale cualquier servidor compatible con OpenAI, por ejemplo `llama-server` con visión:
@@ -116,7 +116,7 @@ El chat de abajo usa capturas ficticias dibujadas por código, con respuestas co
 | Texto buscado en el historial | Nunca sale del equipo ni se guarda | — |
 | Imagen o texto OCR completo | Nunca a un proveedor de búsqueda | — |
 | Enlaces del modelo | Tu navegador predeterminado | Solo al pulsar |
-| Historial y capturas | Localmente, en `%LOCALAPPDATA%\LocalCompanion` (o `LOCALCOMPANION_DATA`) | Se borran a los 7 días |
+| Historial y capturas | Localmente, en `%LOCALAPPDATA%\LocalContext` (o `LOCALCONTEXT_DATA`) | Se borran a los 7 días |
 | Claves de API | Guardadas cifradas con DPAPI, solo descifrables por tu usuario de Windows | — |
 | Registro de diagnóstico (`diagnostics_log`, Ajustes > Captura, apagado por defecto) | Localmente, en la carpeta de datos (`diagnostico.log`): una línea JSON por turno con metadatos — modelo, si se envió imagen y su tamaño, método de captura, código HTTP y tiempos. Nunca capturas, textos reconocidos, preguntas, respuestas, consultas, títulos de ventana, claves ni cabeceras. Rota a 1 MB, caduca a los 7 días y se borra con el historial | Solo si está activado |
 
@@ -150,7 +150,7 @@ cargo build --release
 
 `Cargo.lock` se versiona. El target es `x86_64-pc-windows-gnu` y `windows` 0.58 trae las import libs precompiladas.
 
-La prueba de interfaz `python tools\e2e.py target\release\localcompanion.exe` abre ventanas y toma el foco: solo con permiso explícito. Las capturas de esta página se generan con tests `#[ignore]` que no abren ventanas visibles.
+La prueba de interfaz `python tools\e2e.py target\release\localcontext.exe` abre ventanas y toma el foco: solo con permiso explícito. Las capturas de esta página se generan con tests `#[ignore]` que no abren ventanas visibles.
 
 Para regenerar todas las imágenes de demo y del README en los dos idiomas con un solo comando, ver [`docs/IMAGENES.md`](docs/IMAGENES.md): `python tools\demo.py --todo`.
 

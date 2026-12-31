@@ -1,8 +1,8 @@
 [package]
-name = "localcompanion"
+name = "localcontext"
 version = "0.1.0"
 edition = "2021"
-description = "Companion de bandeja para Windows: selecciona una zona de la pantalla y pregunta a tu modelo local"
+description = "LocalContext de bandeja para Windows: selecciona una zona de la pantalla y pregunta a tu modelo local"
 license = "MIT"
 
 [features]

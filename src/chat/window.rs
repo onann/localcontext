@@ -460,7 +460,7 @@ pub(super) fn message_rtf(m: &Message, template: &str, final_text: bool) -> Stri
         } else {
             md::render_with(&m.text, template, final_text, &m.sources)
         };
-        md::label(crate::i18n::t_current(crate::i18n::Key::Companion)) + &body
+        md::label(crate::i18n::t_current(crate::i18n::Key::LocalContext)) + &body
     }
 }
 
@@ -469,7 +469,7 @@ pub(super) fn create(owner: HWND, conv: &Conversation) -> Option<HWND> {
         ensure_richedit();
         let dpi = create_dpi();
         let hwnd = CreateWindowExW(
-            WS_EX_APPWINDOW, CLASS, w!("LocalCompanion"), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+            WS_EX_APPWINDOW, CLASS, w!("LocalContext"), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             CW_USEDEFAULT, CW_USEDEFAULT, scale(480, dpi), scale(680, dpi), None, None, instance(), None,
         ).ok()?;
         let on = BOOL(1);

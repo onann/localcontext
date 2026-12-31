@@ -98,6 +98,29 @@ pub(super) fn text_cache_key(cfg: &Config) -> String {
     format!("{}|{}", cfg.endpoint, cfg.model)
 }
 
+/// Plan puro de apertura de la vista de texto: `(checking, ai_requested,
+/// off_sees)`. `checking` solo si `use_vision` y lo declarado es solo
+/// texto sin comprobar (la sonda corre en hilo, sin bloquear aquí);
+/// `ai_requested` reusa lo ya terminal de la caché; `off_sees` marca
+/// el modelo que ve con el envío desactivado. Sin red.
+fn text_view_plan(use_vision: bool, knowledge: &llm::VisionKnowledge, cached_ai_terminal: bool) -> (bool, bool, bool) {
+    let checking = use_vision && matches!(knowledge, llm::VisionKnowledge::Declared(false));
+    let ai_requested = if cached_ai_terminal {
+        true
+    } else if checking {
+        false
+    } else {
+        match knowledge {
+            llm::VisionKnowledge::Checked(v) => use_vision && *v,
+            llm::VisionKnowledge::Declared(true) => use_vision,
+            llm::VisionKnowledge::Declared(false) => false,
+            llm::VisionKnowledge::Unknown => use_vision,
+        }
+    };
+    let off_sees = !use_vision && !cached_ai_terminal && llm::sees(knowledge).is_some();
+    (checking, ai_requested, off_sees)
+}
+
 pub(super) fn open_text_view(hwnd: HWND) {
     if with(hwnd, |c| c.text_active).unwrap_or(false) {
         return;
@@ -110,25 +133,12 @@ pub(super) fn open_text_view(hwnd: HWND) {
         .or_else(|| cached_ocr_conv.filter(|t| !t.trim().is_empty()));
     let cached_ai = cached_entry.as_ref().and_then(|e| e.ai.clone());
     let cached_ai_terminal = cached_ai.as_ref().is_some_and(|a| matches!(a, text_view::AiState::Done(_) | text_view::AiState::DoneIncomplete(_) | text_view::AiState::NoText));
-    // Visión ya comprobada (disco o sesión): decide sin red. Solo si
-    // lo declarado es solo texto se comprueba en hilo; si no se sabe,
-    // se intenta la IA como en `answer_mode_search`.
-    let checked = cfg.vision_checked.get(&key).copied().or_else(|| crate::llm::vision_cached(&cfg.endpoint, &cfg.model));
-    let checking = cfg.use_vision && checked.is_none() && crate::llm::vision_declared_cached(&cfg.endpoint, &cfg.model) == Some(false);
-    let ai_requested = if cached_ai_terminal {
-        true
-    } else if checking {
-        false
-    } else if let Some(v) = checked {
-        cfg.use_vision && v
-    } else {
-        cfg.use_vision && crate::llm::vision_initial(&cfg, false)
-    };
-    let vision_off_model = if !cfg.use_vision && !cached_ai_terminal {
-        crate::llm::vision_off_sees(&cfg, &key).and_then(|sees| sees.then(|| cfg.model.clone()))
-    } else {
-        None
-    };
+    // Conocimiento del módulo de `llm` (disco, sesión y declarado),
+    // sin red. Solo si lo declarado es solo texto se comprueba en
+    // hilo; si no se sabe, se intenta la IA como en `answer_mode_search`.
+    let knowledge = llm::knowledge(&cfg);
+    let (checking, ai_requested, off_sees) = text_view_plan(cfg.use_vision, &knowledge, cached_ai_terminal);
+    let vision_off_model = if off_sees { Some(cfg.model.clone()) } else { None };
     let gen = with(hwnd, |c| {
         c.text_gen = next_gen();
         c.text_gen
@@ -177,7 +187,7 @@ pub(super) fn open_text_view(hwnd: HWND) {
         let cancel = cancel.clone();
         let target = hwnd.0 as isize;
         std::thread::spawn(move || {
-            let result = crate::llm::probe_vision_if_declared_text(&cfg, &cancel);
+            let result = crate::llm::probe_if_declared_text(&cfg, &cancel);
             post_box(HWND(target as *mut _), WM_APP_TEXT_VISION, (window_id, gen, result));
         });
     } else if ai_requested && !cached_ai_terminal {
@@ -267,6 +277,51 @@ pub(super) fn on_text_activate_click(hwnd: HWND) {
                     let _ = InvalidateRect(h, None, true);
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::text_view_plan;
+    use crate::llm::VisionKnowledge as K;
+
+    #[test]
+    fn text_view_plan_tabla_interruptor_conocimiento_cache() {
+        // (use_vision, conocimiento, caché IA terminal)
+        // -> (checking, ai_requested, off_sees).
+        type Row = (bool, K, bool, (bool, bool, bool));
+        let rows: &[Row] = &[
+            (true, K::Checked(true), false, (false, true, false)),
+            (true, K::Checked(false), false, (false, false, false)),
+            (true, K::Declared(true), false, (false, true, false)),
+            (true, K::Declared(false), false, (true, false, false)),
+            (true, K::Unknown, false, (false, true, false)),
+            (true, K::Checked(true), true, (false, true, false)),
+            (true, K::Checked(false), true, (false, true, false)),
+            (true, K::Declared(true), true, (false, true, false)),
+            // La caché terminal reutiliza la IA, pero la sonda del
+            // declarado solo texto sigue marcando `checking` (como
+            // antes: el hilo de sonda se lanza igualmente).
+            (true, K::Declared(false), true, (true, true, false)),
+            (true, K::Unknown, true, (false, true, false)),
+            (false, K::Checked(true), false, (false, false, true)),
+            (false, K::Checked(false), false, (false, false, false)),
+            (false, K::Declared(true), false, (false, false, true)),
+            (false, K::Declared(false), false, (false, false, false)),
+            (false, K::Unknown, false, (false, false, false)),
+            (false, K::Checked(true), true, (false, true, false)),
+            (false, K::Checked(false), true, (false, true, false)),
+            (false, K::Declared(true), true, (false, true, false)),
+            (false, K::Declared(false), true, (false, true, false)),
+            (false, K::Unknown, true, (false, true, false)),
+        ];
+        for (use_vision, knowledge, cached_ai_terminal, expected) in rows {
+            assert_eq!(
+                text_view_plan(*use_vision, knowledge, *cached_ai_terminal),
+                *expected,
+                "{use_vision}/{knowledge:?}/terminal={cached_ai_terminal}"
+            );
         }
     }
 }

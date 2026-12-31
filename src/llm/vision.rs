@@ -1,5 +1,12 @@
 //! Visión: cachés comprobado/declarado, lista de modelos y sonda real
 //! (imagen roja/azul) contra el servidor.
+//!
+//! Módulo profundo dueño del estado: la clave `endpoint|modelo`, lo
+//! comprobado (disco y luego sesión), lo declarado, el cerrojo de la
+//! sonda y el guardado. La precedencia es única: interruptor
+//! `use_vision` (lo aplican los llamadores) -> comprobado en disco ->
+//! comprobado en sesión -> declarado -> desconocido. Consultar el
+//! estado nunca hace red; la sonda corre en el hilo de la petición.
 
 use crate::config::Config;
 use base64::Engine;
@@ -22,6 +29,20 @@ static VISION_DECLARED: Mutex<Option<HashMap<String, bool>>> = Mutex::new(None);
 /// dos comprobaciones automáticas a la vez.
 static PROBE_LOCKS: std::sync::LazyLock<Mutex<HashMap<String, std::sync::Arc<Mutex<()>>>>> = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
+/// Lo que se sabe del modelo, sin mirar el interruptor `use_vision`:
+/// cada consumidor lo aplica y mapea a su propia interfaz.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum VisionKnowledge {
+    Checked(bool),
+    Declared(bool),
+    Unknown,
+}
+
+/// Clave canónica de un modelo: endpoint y modelo recortados.
+pub(crate) fn key(endpoint: &str, model: &str) -> String {
+    format!("{}|{}", endpoint.trim(), model.trim())
+}
+
 pub(super) fn checked_known(key: &str) -> Option<bool> {
     VISION_CHECKED.lock().unwrap().as_ref()?.get(key).copied()
 }
@@ -30,22 +51,34 @@ pub(super) fn declared_known(key: &str) -> Option<bool> {
     VISION_DECLARED.lock().unwrap().as_ref()?.get(key).copied()
 }
 
+/// Precedencia única entre las tres fuentes ya resueltas.
+pub(crate) fn knowledge_from(disk: Option<bool>, session: Option<bool>, declared: Option<bool>) -> VisionKnowledge {
+    match (disk, session, declared) {
+        (Some(v), _, _) => VisionKnowledge::Checked(v),
+        (None, Some(v), _) => VisionKnowledge::Checked(v),
+        (None, None, Some(v)) => VisionKnowledge::Declared(v),
+        (None, None, None) => VisionKnowledge::Unknown,
+    }
+}
+
+/// Conocimiento de la configuración dada, sin red.
+pub(crate) fn knowledge(cfg: &Config) -> VisionKnowledge {
+    let k = key(&cfg.endpoint, &cfg.model);
+    knowledge_from(cfg.vision_checked.get(&k).copied(), checked_known(&k), declared_known(&k))
+}
+
+/// Conocimiento para un endpoint y un modelo explícitos (los controles
+/// de Ajustes), leyendo lo comprobado del disco y las cachés de
+/// sesión. Sin red.
+pub(crate) fn knowledge_for(endpoint: &str, model: &str) -> VisionKnowledge {
+    let k = key(endpoint, model);
+    knowledge_from(Config::load().vision_checked.get(&k).copied(), checked_known(&k), declared_known(&k))
+}
+
 /// Comprobado guardado (`vision_checked`) y luego comprobado en
 /// sesión. Lo comprobado manda sobre lo declarado.
 pub(super) fn checked_vision(cfg: &crate::config::Config, vkey: &str) -> Option<bool> {
     cfg.vision_checked.get(vkey).copied().or_else(|| checked_known(vkey))
-}
-
-/// Lectura de la caché de visión comprobada para un endpoint y un
-/// modelo, sin hacer red.
-pub(crate) fn vision_cached(endpoint: &str, model: &str) -> Option<bool> {
-    checked_known(&format!("{}|{}", endpoint.trim(), model.trim()))
-}
-
-/// Lectura de lo declarado en sesión para un endpoint y un modelo,
-/// sin hacer red.
-pub(crate) fn vision_declared_cached(endpoint: &str, model: &str) -> Option<bool> {
-    declared_known(&format!("{}|{}", endpoint.trim(), model.trim()))
 }
 
 pub(crate) fn vision_set(key: &str, v: bool) {
@@ -56,7 +89,7 @@ fn vision_declared_set(key: &str, v: bool) {
     VISION_DECLARED.lock().unwrap().get_or_insert_with(HashMap::new).insert(key.into(), v);
 }
 
-pub(crate) fn probe_lock(key: &str) -> std::sync::Arc<Mutex<()>> {
+fn probe_lock(key: &str) -> std::sync::Arc<Mutex<()>> {
     PROBE_LOCKS
         .lock()
         .unwrap()
@@ -65,11 +98,21 @@ pub(crate) fn probe_lock(key: &str) -> std::sync::Arc<Mutex<()>> {
         .clone()
 }
 
+/// Si el conocimiento dice que el modelo ve imágenes (comprobado o
+/// declarado, solo en caché: no hace red), `Some(true)`; en cualquier
+/// otro caso, incluido comprobado que no ve, `None`.
+pub(crate) fn sees(knowledge: &VisionKnowledge) -> Option<bool> {
+    match knowledge {
+        VisionKnowledge::Checked(true) | VisionKnowledge::Declared(true) => Some(true),
+        _ => None,
+    }
+}
+
 /// Lo declarado por `/v1/models` para el modelo, desde la caché de
 /// sesión o, con `probe_declared`, consultándolo y guardándolo en
 /// esa caché. `None` si el servidor no lo dice o falla la consulta.
 pub(super) fn declared_vision_for(cfg: &crate::config::Config, probe_declared: bool, stop: Option<&Stop>) -> Option<bool> {
-    let vkey = format!("{}|{}", cfg.endpoint, cfg.model);
+    let vkey = key(&cfg.endpoint, &cfg.model);
     if let Some(v) = declared_known(&vkey) {
         return Some(v);
     }
@@ -91,6 +134,13 @@ pub(super) fn declared_vision_for(cfg: &crate::config::Config, probe_declared: b
     v
 }
 
+/// ¿Lo declarado es solo texto? Es la puerta de la comprobación
+/// automática: con `true` se sonda una vez; con `false` no se
+/// consulta el servidor más allá de lo ya cacheado.
+pub(super) fn is_declared_text_only(cfg: &Config, stop: &Stop) -> bool {
+    declared_vision_for(cfg, true, Some(stop)) == Some(false)
+}
+
 /// Visión inicial del turno: lo comprobado (guardado y luego sesión)
 /// manda sobre lo declarado; si no se sabe, con `probe_declared` se
 /// consulta `/v1/models` y sin él se asume visión (el llamador de
@@ -100,19 +150,18 @@ pub(super) fn declared_vision_for(cfg: &crate::config::Config, probe_declared: b
 /// OCR salvo el caso raro de rechazo a mitad de sesión. Declarado
 /// solo texto no se toma como definitivo aquí: lo comprueba
 /// `answer_mode_search` antes de la primera petición.
-pub(crate) fn vision_initial(cfg: &crate::config::Config, probe_declared: bool) -> bool {
+pub(crate) fn initial(cfg: &crate::config::Config, probe_declared: bool) -> bool {
     if !cfg.use_vision {
         return false;
     }
-    let vkey = format!("{}|{}", cfg.endpoint, cfg.model);
-    if let Some(v) = checked_vision(cfg, &vkey) {
+    if let VisionKnowledge::Checked(v) = knowledge(cfg) {
         return v;
     }
     declared_vision_for(cfg, probe_declared, None).unwrap_or(true)
 }
 
 /// Activa el envío de la imagen releyendo la configuración del disco
-/// (sin pisar los demás campos, igual que `save_vision_checked`).
+/// (sin pisar los demás campos, igual que `save_checked`).
 /// Devuelve el error de guardado si no se ha podido.
 pub(crate) fn enable_vision() -> Result<(), String> {
     let mut disk = Config::load();
@@ -120,24 +169,12 @@ pub(crate) fn enable_vision() -> Result<(), String> {
     disk.save().map_err(|e| e.to_string())
 }
 
-/// Si el modelo se sabe que ve imágenes (comprobado o declarado, solo
-/// en caché: no hace red), `Some(true)`; en cualquier otro caso,
-/// incluido comprobado que no ve, `None`.
-pub(crate) fn vision_off_sees(cfg: &Config, vkey: &str) -> Option<bool> {
-    // Lo comprobado manda sobre lo declarado: comprobado que no ve
-    // no se lee como que ve aunque lo declarado diga lo contrario.
-    match checked_vision(cfg, vkey) {
-        Some(true) => Some(true),
-        Some(false) => None,
-        None => declared_known(vkey).filter(|v| *v),
-    }
-}
-
 /// Guarda un resultado comprobado releyendo la configuración del
 /// disco (sin pisar los demás campos, igual que Ajustes) y lo deja
-/// también en la caché de sesión. `false` si no se ha podido guardar.
-pub(crate) fn save_vision_checked(endpoint: &str, model: &str, yes: bool) -> bool {
-    let key = format!("{endpoint}|{model}");
+/// también en la caché de sesión. Es el único camino para guardar lo
+/// comprobado. `false` si no se ha podido guardar.
+pub(crate) fn save_checked(endpoint: &str, model: &str, yes: bool) -> bool {
+    let key = key(endpoint, model);
     let mut disk = Config::load();
     disk.vision_checked.insert(key.clone(), yes);
     if disk.save().is_ok() {
@@ -213,11 +250,11 @@ pub(super) fn declared_vision(models: &Value, model: &str) -> Option<bool> {
 /// que un cambio en el servidor se note sin reiniciar. Va en su
 /// propia caché: no pisa lo comprobado (`vision_checked` o sesión),
 /// que manda sobre lo declarado.
-pub(crate) fn cache_declared_vision(endpoint: &str, list: &[ModelInfo]) {
+pub(crate) fn cache_declared(endpoint: &str, list: &[ModelInfo]) {
     for m in list {
         let Some(vision) = m.vision else { continue };
         for name in std::iter::once(&m.id).chain(&m.aliases) {
-            vision_declared_set(&format!("{endpoint}|{name}"), vision);
+            vision_declared_set(&key(endpoint, name), vision);
         }
     }
 }
@@ -333,50 +370,72 @@ fn probe_vision_inner(cfg: &Config, stop: &Stop) -> VisionCheck {
     }
 }
 
-/// Sonda de visión para la vista de texto, como la primera captura de
-/// `answer_mode_search`: si ya está comprobado se devuelve eso; si el
-/// servidor declara solo texto se comprueba una vez, con cerrojo por
-/// `endpoint|modelo` y cancelación, y se guarda con
-/// `save_vision_checked`. `Some(true)`/`Some(false)` solo si está
-/// comprobado o se acaba de comprobar; `None` si es error o cancelada,
-/// o si lo declarado no es solo texto (el llamador intenta la IA).
-pub(crate) fn probe_vision_if_declared_text(cfg: &Config, stop: &Stop) -> Option<bool> {
-    let vkey = format!("{}|{}", cfg.endpoint, cfg.model);
-    if let Some(v) = checked_vision(cfg, &vkey) {
-        return Some(v);
-    }
-    if declared_vision_for(cfg, true, Some(stop)) != Some(false) {
-        return None;
-    }
-    if stop.requested() {
-        return None;
-    }
-    let lock = probe_lock(&vkey);
+/// Resultado de la sonda bajo cerrojo: lo ya comprobado, la sonda
+/// recién hecha, o la cancelación al esperar el cerrojo.
+pub(super) enum LockedProbe {
+    AlreadyChecked(bool),
+    Probed(VisionCheck),
+    Cancelled,
+}
+
+/// Bucle de sonda compartido: espera el cerrojo por `endpoint|modelo`
+/// atendiendo a `stop`, rechequea lo comprobado y, solo si aún no se
+/// sabe, corre `before_probe` (p. ej. el aviso «Comprobando…») y la
+/// sonda. El guardado y el resto del tratamiento de `Yes`/`No` lo
+/// decide el llamador con `save_checked`; aquí no se guarda nada.
+/// Compartir solo esto: la petición añade guardar el original y
+/// trazas al cancelar, y eso no se puede perder.
+pub(super) fn probe_under_lock(cfg: &Config, stop: &Stop, before_probe: impl FnOnce()) -> LockedProbe {
+    let k = key(&cfg.endpoint, &cfg.model);
+    let lock = probe_lock(&k);
+    // Con `try_lock`: una segunda captura que espera a la sonda de la
+    // primera debe atender a «Parar» sin esperar a que acabe (hasta
+    // ~1 min si el modelo está frío).
     let _guard = loop {
         match lock.try_lock() {
             Ok(guard) => break guard,
             Err(std::sync::TryLockError::Poisoned(e)) => break e.into_inner(),
             Err(std::sync::TryLockError::WouldBlock) => {
                 if stop.requested() {
-                    return None;
+                    return LockedProbe::Cancelled;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
         }
     };
-    if let Some(v) = checked_vision(cfg, &vkey) {
+    // Otra captura pudo comprobarlo mientras esperábamos el cerrojo.
+    if let Some(v) = checked_vision(cfg, &k) {
+        return LockedProbe::AlreadyChecked(v);
+    }
+    before_probe();
+    LockedProbe::Probed(probe_vision_with_cancel(cfg, stop))
+}
+
+/// Sonda de visión para la vista de texto, como la primera captura de
+/// `answer_mode_search`: si ya está comprobado se devuelve eso; si el
+/// servidor declara solo texto se comprueba una vez, con cerrojo por
+/// `endpoint|modelo` y cancelación, y se guarda con `save_checked`.
+/// `Some(true)`/`Some(false)` solo si está comprobado o se acaba de
+/// comprobar; `None` si es error o cancelada, o si lo declarado no
+/// es solo texto (el llamador intenta la IA).
+pub(crate) fn probe_if_declared_text(cfg: &Config, stop: &Stop) -> Option<bool> {
+    if let VisionKnowledge::Checked(v) = knowledge(cfg) {
         return Some(v);
     }
-    match probe_vision_with_cancel(cfg, stop) {
-        VisionCheck::Yes => {
-            save_vision_checked(&cfg.endpoint, &cfg.model, true);
+    if !is_declared_text_only(cfg, stop) {
+        return None;
+    }
+    match probe_under_lock(cfg, stop, || {}) {
+        LockedProbe::AlreadyChecked(v) => Some(v),
+        LockedProbe::Probed(VisionCheck::Yes) => {
+            save_checked(&cfg.endpoint, &cfg.model, true);
             Some(true)
         }
-        VisionCheck::No => {
-            save_vision_checked(&cfg.endpoint, &cfg.model, false);
+        LockedProbe::Probed(VisionCheck::No) => {
+            save_checked(&cfg.endpoint, &cfg.model, false);
             Some(false)
         }
-        VisionCheck::Error(_) | VisionCheck::Cancelled => None,
+        LockedProbe::Probed(VisionCheck::Error(_) | VisionCheck::Cancelled) | LockedProbe::Cancelled => None,
     }
 }
 
@@ -393,3 +452,44 @@ fn answer_is_red_then_blue(text: &str) -> bool {
     matches!((first(&["rojo", "red", "vermello"]), first(&["azul", "blue"])), (Some(r), Some(b)) if r < b)
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clave_recorta_endpoint_y_modelo() {
+        assert_eq!(key(" http://h/v1 ", " m "), "http://h/v1|m");
+    }
+
+    #[test]
+    fn knowledge_from_tabla_de_precedencia() {
+        // (disco, sesión, declarado) -> conocimiento. Disco y sesión
+        // son «comprobado» (el disco manda sobre la sesión); lo
+        // declarado solo habla si no hay nada comprobado.
+        type Row = (Option<bool>, Option<bool>, Option<bool>, VisionKnowledge);
+        let rows: &[Row] = &[
+            (Some(true), Some(false), Some(false), VisionKnowledge::Checked(true)),
+            (Some(true), Some(true), Some(true), VisionKnowledge::Checked(true)),
+            (Some(false), Some(true), Some(true), VisionKnowledge::Checked(false)),
+            (Some(false), None, None, VisionKnowledge::Checked(false)),
+            (None, Some(true), Some(false), VisionKnowledge::Checked(true)),
+            (None, Some(false), Some(true), VisionKnowledge::Checked(false)),
+            (None, Some(true), None, VisionKnowledge::Checked(true)),
+            (None, None, Some(true), VisionKnowledge::Declared(true)),
+            (None, None, Some(false), VisionKnowledge::Declared(false)),
+            (None, None, None, VisionKnowledge::Unknown),
+        ];
+        for (disk, session, declared, expected) in rows {
+            assert_eq!(knowledge_from(*disk, *session, *declared), *expected, "{disk:?}/{session:?}/{declared:?}");
+        }
+    }
+
+    #[test]
+    fn sees_solo_afirma_si_ve() {
+        assert_eq!(sees(&VisionKnowledge::Checked(true)), Some(true));
+        assert_eq!(sees(&VisionKnowledge::Checked(false)), None);
+        assert_eq!(sees(&VisionKnowledge::Declared(true)), Some(true));
+        assert_eq!(sees(&VisionKnowledge::Declared(false)), None);
+        assert_eq!(sees(&VisionKnowledge::Unknown), None);
+    }
+}

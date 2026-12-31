@@ -2,7 +2,7 @@
 //! la sonda real del botón «Comprobar».
 
 use super::*;
-use crate::{config::Config, llm};
+use crate::llm;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum VisionUi {
@@ -69,42 +69,35 @@ impl VisionUi {
 }
 
 /// Estado de visión para un endpoint y un modelo explícitos: el llamante
-/// decide qué modelo mirar (en `CBN_SELCHANGE`, el seleccionado). Con el
-/// envío desactivado manda el interruptor de la ventana: `Off` (o
-/// `OffSees` si se sabe que el modelo ve), sin guardar nada.
+/// decide qué modelo mirar (en `CBN_SELCHANGE`, el seleccionado). Pregunta
+/// al módulo de `llm` (disco, sesión y declarado, sin red). Con el envío
+/// desactivado manda el interruptor de la ventana: `Off` (o `OffSees` si
+/// se sabe que el modelo ve), sin guardar nada.
 pub(super) fn vision_state_for(endpoint: &str, model: &str, use_vision: bool) -> (VisionUi, Option<String>) {
     if CHECKING.get() {
         return (VisionUi::Checking, None);
     }
-    if !use_vision {
-        return (
-            if matches!(vision_state_underlying(endpoint, model).0, VisionUi::Yes) {
-                VisionUi::OffSees
-            } else {
-                VisionUi::Off
-            },
-            None,
-        );
-    }
-    vision_state_underlying(endpoint, model)
+    ui_for(&llm::knowledge_for(endpoint, model), use_vision)
 }
 
-/// Estado comprobado o declarado, sin mirar el interruptor.
-pub(super) fn vision_state_underlying(endpoint: &str, model: &str) -> (VisionUi, Option<String>) {
-    let key = format!("{}|{}", endpoint.trim(), model.trim());
-    if let Some(checked) = Config::load().vision_checked.get(&key) {
-        return if *checked { (VisionUi::Yes, Some(crate::i18n::t_current(crate::i18n::Key::CheckedOrigin).to_string())) } else { (VisionUi::No, Some(crate::i18n::t_current(crate::i18n::Key::CheckedOrigin).to_string())) };
-    }
-    if let Some(Some(declared)) = DECLARED.with_borrow(|d| d.get(&key).copied()) {
-        return if declared {
-            (VisionUi::Yes, Some(crate::i18n::t_current(crate::i18n::Key::DeclaredOrigin).to_string()))
+/// Conocimiento -> tarjeta: `OffSees` solo si se sabe que ve (comprobado
+/// o declarado). Declarado solo texto sin comprobar no se afirma «sin
+/// visión»: la primera captura lo comprobará.
+fn ui_for(knowledge: &llm::VisionKnowledge, use_vision: bool) -> (VisionUi, Option<String>) {
+    if !use_vision {
+        return if llm::sees(knowledge).is_some() {
+            (VisionUi::OffSees, None)
         } else {
-            // Declarado solo texto sin comprobar: no se afirma «sin
-            // visión»; la primera captura lo comprobará.
-            (VisionUi::DeclaredTextOnly, Some(crate::i18n::t_current(crate::i18n::Key::ServerTextOnlyOrigin).to_string()))
+            (VisionUi::Off, None)
         };
     }
-    (VisionUi::Unknown, None)
+    match knowledge {
+        llm::VisionKnowledge::Checked(true) => (VisionUi::Yes, Some(crate::i18n::t_current(crate::i18n::Key::CheckedOrigin).to_string())),
+        llm::VisionKnowledge::Checked(false) => (VisionUi::No, Some(crate::i18n::t_current(crate::i18n::Key::CheckedOrigin).to_string())),
+        llm::VisionKnowledge::Declared(true) => (VisionUi::Yes, Some(crate::i18n::t_current(crate::i18n::Key::DeclaredOrigin).to_string())),
+        llm::VisionKnowledge::Declared(false) => (VisionUi::DeclaredTextOnly, Some(crate::i18n::t_current(crate::i18n::Key::ServerTextOnlyOrigin).to_string())),
+        llm::VisionKnowledge::Unknown => (VisionUi::Unknown, None),
+    }
 }
 
 pub(super) fn vision_state(u: &Ui) -> (VisionUi, Option<String>) {

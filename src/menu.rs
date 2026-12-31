@@ -44,26 +44,24 @@ pub enum VisionState {
 }
 
 impl VisionState {
-    /// De la configuración guardada, de la caché comprobada de `llm` y
-    /// de lo declarado por el servidor (caché de `llm` o de Ajustes).
-    /// Sin red: solo `config.json` y las cachés ya guardadas en memoria.
+    /// Del conocimiento de `llm` (disco, sesión y declarado). Sin red:
+    /// solo `config.json` y las cachés ya guardadas en memoria.
     pub fn from_config(cfg: &Config) -> Self {
-        if !cfg.use_vision {
+        Self::from_knowledge(cfg.use_vision, &crate::llm::knowledge(cfg))
+    }
+
+    /// Interruptor + conocimiento -> cabecera. Declarado solo texto
+    /// sin comprobar no afirma que no vea: la primera captura lo
+    /// comprobará.
+    pub fn from_knowledge(use_vision: bool, knowledge: &crate::llm::VisionKnowledge) -> Self {
+        if !use_vision {
             return Self::Off;
         }
-        let key = format!("{}|{}", cfg.endpoint.trim(), cfg.model.trim());
-        if let Some(checked) = cfg.vision_checked.get(&key) {
-            return if *checked { Self::Yes } else { Self::No };
-        }
-        if let Some(cached) = crate::llm::vision_cached(&cfg.endpoint, &cfg.model) {
-            return if cached { Self::Yes } else { Self::No };
-        }
-        let declared = crate::llm::vision_declared_cached(&cfg.endpoint, &cfg.model)
-            .or_else(|| crate::settings::declared_vision(&cfg.endpoint, &cfg.model));
-        match declared {
-            Some(true) => Self::Yes,
-            Some(false) => Self::DeclaredTextOnly,
-            None => Self::Unknown,
+        match knowledge {
+            crate::llm::VisionKnowledge::Checked(true) | crate::llm::VisionKnowledge::Declared(true) => Self::Yes,
+            crate::llm::VisionKnowledge::Checked(false) => Self::No,
+            crate::llm::VisionKnowledge::Declared(false) => Self::DeclaredTextOnly,
+            crate::llm::VisionKnowledge::Unknown => Self::Unknown,
         }
     }
 
@@ -867,6 +865,26 @@ mod tests {
         assert_eq!(VisionState::from_config(&cfg), VisionState::Off);
         cfg.use_vision = true;
         assert_eq!(VisionState::from_config(&cfg), VisionState::Yes);
+    }
+
+    #[test]
+    fn vision_state_tabla_interruptor_y_conocimiento() {
+        use crate::llm::VisionKnowledge as K;
+        let rows: &[(bool, K, VisionState)] = &[
+            (false, K::Checked(true), VisionState::Off),
+            (false, K::Checked(false), VisionState::Off),
+            (false, K::Declared(true), VisionState::Off),
+            (false, K::Declared(false), VisionState::Off),
+            (false, K::Unknown, VisionState::Off),
+            (true, K::Checked(true), VisionState::Yes),
+            (true, K::Checked(false), VisionState::No),
+            (true, K::Declared(true), VisionState::Yes),
+            (true, K::Declared(false), VisionState::DeclaredTextOnly),
+            (true, K::Unknown, VisionState::Unknown),
+        ];
+        for (use_vision, knowledge, expected) in rows {
+            assert_eq!(VisionState::from_knowledge(*use_vision, knowledge), *expected, "{use_vision}/{knowledge:?}");
+        }
     }
 
     #[test]

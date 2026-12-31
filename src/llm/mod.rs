@@ -19,12 +19,12 @@ mod transport;
 mod vision;
 
 pub use transport::{Stop, Waiter};
-pub(crate) use vision::{cache_declared_vision, enable_vision, probe_vision, probe_vision_if_declared_text, vision_cached, vision_declared_cached, vision_initial, vision_off_sees, vision_set};
+pub(crate) use vision::{cache_declared, enable_vision, initial, key, knowledge, knowledge_for, probe_if_declared_text, probe_vision, save_checked, sees, VisionKnowledge};
 pub use vision::{list_models_with_vision, ModelInfo, VisionCheck};
 
 use protocol::{accumulate_tool_calls, build_messages_for, chat_body, finalize_tool_calls, is_sin_texto_prefix, last_user, numbered_results, rejects_tools, search_active, strip_search_instruction, transcribe_body, Sse};
 use transport::{join, request};
-use vision::{checked_vision, declared_known, declared_vision_for, http_error, probe_lock, probe_vision_with_cancel, rejects_images, save_vision_checked};
+use vision::{checked_vision, declared_known, http_error, is_declared_text_only, probe_under_lock, rejects_images, LockedProbe};
 #[cfg(test)]
 use protocol::build_messages;
 pub(crate) use transport::request_ext;
@@ -32,6 +32,8 @@ pub(crate) use transport::request_ext;
 use transport::winhttp_error_text;
 #[cfg(test)]
 use vision::{checked_known, declared_vision};
+#[cfg(test)]
+pub(crate) use vision::vision_set;
 
 pub enum Event {
     Status(String),
@@ -88,7 +90,7 @@ pub fn transcribe_text_info(
     capture: crate::image::CaptureInfo,
 ) {
     let started = Instant::now();
-    let vkey = format!("{}|{}", cfg.endpoint, cfg.model);
+    let vkey = key(&cfg.endpoint, &cfg.model);
     let mut diag_first_text_ms: Option<u64> = None;
     let mut diag_http_status: Option<u16> = None;
     let diag = |end: &'static str, error: Option<&'static str>, first_text_ms: Option<u64>, http_status: Option<u16>| {
@@ -343,64 +345,40 @@ pub(crate) fn answer_mode_search<'a>(
         let _ = crate::config::write_atomic(&path, shot.png());
     }
 
-    let vkey = format!("{}|{}", cfg.endpoint, cfg.model);
+    let vkey = key(&cfg.endpoint, &cfg.model);
     // Lo comprobado manda sobre lo declarado. Declarado solo texto no
     // se toma como definitivo (llama-swap puede mentir): se comprueba
     // una vez, en la primera captura; lo demás usa imagen como antes.
     let mut vision = if !cfg.use_vision {
         false
-    } else if let Some(v) = checked_vision(cfg, &vkey) {
+    } else if let VisionKnowledge::Checked(v) = knowledge(cfg) {
         v
-    } else if declared_vision_for(cfg, true, Some(stop)) == Some(false) {
+    } else if is_declared_text_only(cfg, stop) {
         if stop.requested() {
             let _ = shot.preserve_full(&crate::history::full_path(&conv.id));
             write_turn_trace(cfg, trace_started, mode, &[], "", &[], "cancelled");
             write_turn_diag(cfg, trace_started, shot, &vkey, false, None, None, None, "stopped", None);
             return;
         }
-        let lock = probe_lock(&vkey);
-        // Con `try_lock`: una segunda captura que espera a la sonda de la
-        // primera debe atender a «Parar» sin esperar a que acabe (hasta
-        // ~1 min si el modelo está frío).
-        let _guard = loop {
-            match lock.try_lock() {
-                Ok(guard) => break guard,
-                Err(std::sync::TryLockError::Poisoned(e)) => break e.into_inner(),
-                Err(std::sync::TryLockError::WouldBlock) => {
-                    if stop.requested() {
-                        let _ = shot.preserve_full(&crate::history::full_path(&conv.id));
-                        write_turn_trace(cfg, trace_started, mode, &[], "", &[], "cancelled");
-                        write_turn_diag(cfg, trace_started, shot, &vkey, false, None, None, None, "stopped", None);
-                        return;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(20));
-                }
+        match probe_under_lock(cfg, stop, || emit(Event::Status(crate::i18n::t_current(crate::i18n::Key::CheckingVision).into()))) {
+            LockedProbe::AlreadyChecked(v) => v,
+            LockedProbe::Probed(VisionCheck::Yes) => {
+                save_checked(&cfg.endpoint, &cfg.model, true);
+                true
             }
-        };
-        // Otra captura pudo comprobarlo mientras esperábamos el cerrojo.
-        if let Some(v) = checked_vision(cfg, &vkey) {
-            v
-        } else {
-            emit(Event::Status(crate::i18n::t_current(crate::i18n::Key::CheckingVision).into()));
-            match probe_vision_with_cancel(cfg, stop) {
-                VisionCheck::Yes => {
-                    save_vision_checked(&cfg.endpoint, &cfg.model, true);
-                    true
-                }
-                VisionCheck::No => {
-                    save_vision_checked(&cfg.endpoint, &cfg.model, false);
-                    false
-                }
-                // Error (401, 5xx pasajero, red…): no se guarda nada; se
-                // intenta con imagen este turno para que el error real
-                // del servidor se vea, no un «no admite imágenes».
-                VisionCheck::Error(_) => true,
-                VisionCheck::Cancelled => {
-                    let _ = shot.preserve_full(&crate::history::full_path(&conv.id));
-                    write_turn_trace(cfg, trace_started, mode, &[], "", &[], "cancelled");
-                    write_turn_diag(cfg, trace_started, shot, &vkey, false, None, None, None, "stopped", None);
-                    return;
-                }
+            LockedProbe::Probed(VisionCheck::No) => {
+                save_checked(&cfg.endpoint, &cfg.model, false);
+                false
+            }
+            // Error (401, 5xx pasajero, red…): no se guarda nada; se
+            // intenta con imagen este turno para que el error real
+            // del servidor se vea, no un «no admite imágenes».
+            LockedProbe::Probed(VisionCheck::Error(_)) => true,
+            LockedProbe::Probed(VisionCheck::Cancelled) | LockedProbe::Cancelled => {
+                let _ = shot.preserve_full(&crate::history::full_path(&conv.id));
+                write_turn_trace(cfg, trace_started, mode, &[], "", &[], "cancelled");
+                write_turn_diag(cfg, trace_started, shot, &vkey, false, None, None, None, "stopped", None);
+                return;
             }
         }
     } else {
@@ -439,11 +417,11 @@ pub(crate) fn answer_mode_search<'a>(
             // Comprobado que no ve: eso se dice tal cual. Con el envío
             // desactivado el motivo es el interruptor, no el modelo:
             // se ofrece activarlo y reintentar sin culpar al modelo.
-            if checked_vision(cfg, &vkey) == Some(false) {
+            if matches!(knowledge(cfg), VisionKnowledge::Checked(false)) {
                 return emit(Event::Error(crate::i18n::t_current(crate::i18n::Key::NoModelNoText).replace("{}", &cfg.model)));
             }
             if !cfg.use_vision {
-                return emit(Event::VisionOffNoText { model: cfg.model.clone(), sees: vision_off_sees(cfg, &vkey) });
+                return emit(Event::VisionOffNoText { model: cfg.model.clone(), sees: sees(&knowledge(cfg)) });
             }
             return emit(Event::Error(crate::i18n::t_current(crate::i18n::Key::NoTextNoVision).into()));
         }
@@ -465,9 +443,9 @@ pub(crate) fn answer_mode_search<'a>(
             return;
         }
         // Comprobado que no ve: no se sugiere activar nada.
-        if !vision && !cfg.use_vision && !vision_off_announced && checked_vision(cfg, &vkey) != Some(false) {
+        if !vision && !cfg.use_vision && !vision_off_announced && !matches!(knowledge(cfg), VisionKnowledge::Checked(false)) {
             vision_off_announced = true;
-            emit(Event::VisionOffWithText { model: cfg.model.clone(), sees: vision_off_sees(cfg, &vkey) });
+            emit(Event::VisionOffWithText { model: cfg.model.clone(), sees: sees(&knowledge(cfg)) });
         }
         emit(Event::Status(if vision {
             crate::i18n::t_current(crate::i18n::Key::LookingAtCapture).into()
@@ -709,17 +687,52 @@ mod tests {
         assert!(!rejects_images(401, b"image"));
     }
     #[test]
-    fn vision_initial_uses_checked_before_declared() {
+    fn initial_uses_checked_before_declared() {
         // `vision_checked` manda aunque `use_vision` sea true: el OCR
         // de fondo no se lanza para un modelo sabido de solo texto.
         let mut cfg = Config { endpoint: "http://vision-initial-test".into(), model: "m".into(), use_vision: true, ..Default::default() };
         cfg.vision_checked.insert("http://vision-initial-test|m".into(), false);
-        assert!(!vision_initial(&cfg, false));
-        assert!(!vision_initial(&cfg, true));
+        assert!(!initial(&cfg, false));
+        assert!(!initial(&cfg, true));
         cfg.vision_checked.insert("http://vision-initial-test|m".into(), true);
-        assert!(vision_initial(&cfg, false));
+        assert!(initial(&cfg, false));
         cfg.use_vision = false;
-        assert!(!vision_initial(&cfg, false));
+        assert!(!initial(&cfg, false));
+    }
+
+    #[test]
+    fn initial_tabla_disco_sesion_declarado() {
+        // Sin sonda (probe_declared=false): disco -> sesión ->
+        // declarado -> desconocido (que asume visión). Un modelo
+        // distinto por fila: las cachés de sesión son globales.
+        let endpoint = "http://initial-tabla/v1";
+        type Row = (Option<bool>, Option<bool>, Option<bool>, bool);
+        let rows: &[Row] = &[
+            (Some(true), Some(false), Some(false), true),
+            (Some(false), Some(true), Some(true), false),
+            (None, Some(true), Some(false), true),
+            (None, Some(false), Some(true), false),
+            (None, None, Some(true), true),
+            (None, None, Some(false), false),
+            (None, None, None, true),
+        ];
+        for (i, (disk, session, declared, expected)) in rows.iter().enumerate() {
+            let model = format!("m-{i}");
+            if let Some(v) = session {
+                vision_set(&key(endpoint, &model), *v);
+            }
+            if let Some(v) = declared {
+                cache_declared(endpoint, &[ModelInfo { id: model.clone(), vision: Some(*v), aliases: vec![] }]);
+            }
+            let mut cfg = Config { endpoint: endpoint.into(), model: model.clone(), use_vision: true, ..Default::default() };
+            if let Some(v) = disk {
+                cfg.vision_checked.insert(key(endpoint, &model), *v);
+            }
+            assert_eq!(initial(&cfg, false), *expected, "{disk:?}/{session:?}/{declared:?}");
+            // El interruptor manda sobre todo lo demás.
+            cfg.use_vision = false;
+            assert!(!initial(&cfg, false), "{disk:?}/{session:?}/{declared:?} con use_vision=false");
+        }
     }
 
     fn run_transcribe(cfg: Config, png: Vec<u8>) -> Vec<String> {
@@ -1397,7 +1410,7 @@ mod tests {
     }
 
     #[test]
-    fn cache_declared_vision_updates_without_overwriting_checked() {
+    fn cache_declared_updates_without_overwriting_checked() {
         let endpoint = "http://cache-test/v1";
         // Lo comprobado ya está en la caché: la recarga declarada no
         // debe pisarlo (cachés separadas).
@@ -1407,16 +1420,16 @@ mod tests {
             ModelInfo { id: "checked".into(), vision: Some(false), aliases: vec![] },
             ModelInfo { id: "unknown".into(), vision: None, aliases: vec![] },
         ];
-        cache_declared_vision(endpoint, &list);
-        assert_eq!(vision_declared_cached(endpoint, "m"), Some(true));
-        assert_eq!(vision_declared_cached(endpoint, "alias"), Some(true));
-        assert_eq!(vision_declared_cached(endpoint, "checked"), Some(false));
+        cache_declared(endpoint, &list);
+        assert_eq!(declared_known(&key(endpoint, "m")), Some(true));
+        assert_eq!(declared_known(&key(endpoint, "alias")), Some(true));
+        assert_eq!(declared_known(&key(endpoint, "checked")), Some(false));
         assert_eq!(checked_known(&format!("{endpoint}|checked")), Some(true));
-        assert_eq!(vision_declared_cached(endpoint, "unknown"), None);
+        assert_eq!(declared_known(&key(endpoint, "unknown")), None);
         // Si el servidor cambia lo declarado, la siguiente recarga lo refleja.
         let changed = vec![ModelInfo { id: "m".into(), vision: Some(false), aliases: vec![] }];
-        cache_declared_vision(endpoint, &changed);
-        assert_eq!(vision_declared_cached(endpoint, "m"), Some(false));
+        cache_declared(endpoint, &changed);
+        assert_eq!(declared_known(&key(endpoint, "m")), Some(false));
     }
 
     #[test]
@@ -1764,11 +1777,11 @@ mod tests {
     #[test]
     fn checked_true_wins_over_declared_text_only() {
         let endpoint = "http://checked-wins/v1";
-        cache_declared_vision(endpoint, &[ModelInfo { id: "m".into(), vision: Some(false), aliases: vec![] }]);
+        cache_declared(endpoint, &[ModelInfo { id: "m".into(), vision: Some(false), aliases: vec![] }]);
         let mut cfg = Config { endpoint: endpoint.into(), model: "m".into(), use_vision: true, ..Default::default() };
         cfg.vision_checked.insert(format!("{endpoint}|m"), true);
-        assert!(vision_initial(&cfg, false));
-        assert!(vision_initial(&cfg, true));
+        assert!(initial(&cfg, false));
+        assert!(initial(&cfg, true));
     }
 
     // --- Envío de la imagen desactivado (`use_vision = false`) ---
@@ -1802,7 +1815,7 @@ mod tests {
         let chat = fake_server(vec![]);
         let mut cfg = test_cfg(&format!("{}/v1", chat.base));
         cfg.web_search = false;
-        cache_declared_vision(&cfg.endpoint, &[ModelInfo { id: "test".into(), vision: Some(true), aliases: vec![] }]);
+        cache_declared(&cfg.endpoint, &[ModelInfo { id: "test".into(), vision: Some(true), aliases: vec![] }]);
         let (events, data) = run_in_unique_dir_ocr(cfg, &chat, None, "¿Qué es esto?", Some(String::new()));
         assert_eq!(events, vec!["vision_off_no_text:test:Some(true)"], "{events:?}");
         let _ = std::fs::remove_dir_all(&data);
@@ -1875,11 +1888,11 @@ mod tests {
     }
 
     #[test]
-    fn vision_off_sees_checked_no_beats_declared_yes() {
+    fn sees_checked_no_beats_declared_yes() {
         let mut cfg = test_cfg("http://127.0.0.1:9999/v1");
         cfg.vision_checked.insert("http://127.0.0.1:9999/v1|test".into(), false);
-        cache_declared_vision(&cfg.endpoint, &[ModelInfo { id: "test".into(), vision: Some(true), aliases: vec![] }]);
-        assert_eq!(vision_off_sees(&cfg, "http://127.0.0.1:9999/v1|test"), None);
+        cache_declared(&cfg.endpoint, &[ModelInfo { id: "test".into(), vision: Some(true), aliases: vec![] }]);
+        assert_eq!(sees(&knowledge(&cfg)), None);
     }
 
     #[test]

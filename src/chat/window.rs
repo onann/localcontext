@@ -460,7 +460,7 @@ pub(super) fn open(owner: HWND, conv: Conversation, shot: Arc<Shot>, near: Optio
     // hace en otro hilo y sin retrasar la primera respuesta.
     if let Some(t) = with(hwnd, |c| c.conv.ocr.clone()).flatten().filter(|t| !t.trim().is_empty()) {
         refresh_translate_button(hwnd, &t);
-    } else if crate::llm::vision_initial(&cfg, false) {
+    } else if crate::llm::initial(&cfg, false) {
         let window_id = with(hwnd, |c| c.id).unwrap_or(WindowId::UNASSIGNED);
         let target = hwnd.0 as isize;
         // Por la cola única de OCR: con un hilo por ventana el pico era

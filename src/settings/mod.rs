@@ -82,9 +82,6 @@ type DesignFrameEntry = (HWND, RECT);
 
 thread_local! {
     static UI: RefCell<Option<Ui>> = const { RefCell::new(None) };
-    /// Visión declarada por el servidor, guardada al cargar la lista
-    /// (`endpoint|modelo` -> lo que dice `/v1/models`).
-    static DECLARED: RefCell<HashMap<String, Option<bool>>> = RefCell::new(HashMap::new());
     /// Controles de cada sección, para mostrar solo una a la vez.
     static SECTIONS: RefCell<[Vec<HWND>; 3]> = const { RefCell::new([Vec::new(), Vec::new(), Vec::new()]) };
     static CURRENT: Cell<usize> = const { Cell::new(SECTION_MODELO) };
@@ -159,10 +156,6 @@ fn ui() -> Option<Ui> {
 
 pub fn window() -> HWND {
     ui().map(|u| u.hwnd).unwrap_or_default()
-}
-
-pub fn declared_vision(endpoint: &str, model: &str) -> Option<bool> {
-    DECLARED.with_borrow(|d| d.get(&format!("{}|{}", endpoint.trim(), model.trim())).copied().flatten())
 }
 
 /// Configuración con los valores actuales de los controles de proveedor
@@ -1306,14 +1299,7 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                         }
                         set_text(u.model, &current);
                         let endpoint = window_text(u.endpoint).trim().to_string();
-                        DECLARED.with_borrow_mut(|d| {
-                            for m in &list {
-                                for name in std::iter::once(&m.id).chain(&m.aliases) {
-                                    d.insert(format!("{endpoint}|{name}"), m.vision);
-                                }
-                            }
-                        });
-                        llm::cache_declared_vision(&endpoint, &list);
+                        llm::cache_declared(&endpoint, &list);
                         set_note(&u, &crate::i18n::t_current(crate::i18n::Key::ConnectedModels).replace("{}", &list.len().to_string()), false);
                         update_vision_status();
                     }
@@ -1345,11 +1331,7 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     }
                     llm::VisionCheck::Yes | llm::VisionCheck::No => {
                         let yes = matches!(probe.outcome, llm::VisionCheck::Yes);
-                        let mut disk = Config::load();
-                        disk.vision_checked.insert(format!("{}|{}", probe.endpoint, probe.model), yes);
-                        if disk.save().is_ok() {
-                            llm::vision_set(&format!("{}|{}", probe.endpoint, probe.model), yes);
-                        } else {
+                        if !llm::save_checked(&probe.endpoint, &probe.model, yes) {
                             set_note(&u, crate::i18n::t_current(crate::i18n::Key::VisionCheckNotSaved), true);
                         }
                         update_vision_status();
@@ -1661,7 +1643,6 @@ mod tests {
             cfg.vision_checked.insert("http://127.0.0.1:9931/v1|modelo-ficticio".into(), v);
         }
         let _ = cfg.save();
-        DECLARED.with_borrow_mut(|d| d.clear());
         UI.set(None);
     }
 
@@ -2021,30 +2002,58 @@ mod tests {
     }
 
     #[test]
-    fn vision_state_for_usa_el_modelo_dado_no_el_anterior() {
+    fn vision_state_for_tabla_disco_sesion_declarado() {
         let _guard = test_guard();
         write_fictional_config(None);
-        DECLARED.with_borrow_mut(|d| {
-            d.insert("http://127.0.0.1:9931/v1|vis".into(), Some(true));
-            d.insert("http://127.0.0.1:9931/v1|decl".into(), Some(false));
-        });
-        // Con el código antiguo `vision_state` releía el control (el modelo
-        // anterior); aquí cada modelo da su propio estado.
-        assert_eq!(vision_state_for("http://127.0.0.1:9931/v1", "vis", true).0, VisionUi::Yes);
+        let ep = "http://127.0.0.1:9931/v1";
+        // Sembrar disco (releyendo y guardando la config ficticia),
+        // sesión y declarado: un modelo distinto por fila, porque las
+        // cachés de sesión son globales.
+        let seed_disk = |model: &str, v: bool| {
+            let mut cfg = Config::load();
+            cfg.vision_checked.insert(llm::key(ep, model), v);
+            let _ = cfg.save();
+        };
+        // (modelo, disco, sesión, declarado, use_vision) -> tarjeta.
+        type Row<'a> = (&'a str, Option<bool>, Option<bool>, Option<bool>, bool, VisionUi);
+        let rows: &[Row] = &[
+            ("vis", None, None, Some(true), true, VisionUi::Yes),
+            ("decl", None, None, Some(false), true, VisionUi::DeclaredTextOnly),
+            ("desconocido", None, None, None, true, VisionUi::Unknown),
+            ("disco-si", Some(true), Some(false), Some(false), true, VisionUi::Yes),
+            ("disco-no", Some(false), Some(true), Some(true), true, VisionUi::No),
+            ("sesion-si", None, Some(true), Some(false), true, VisionUi::Yes),
+            ("sesion-no", None, Some(false), Some(true), true, VisionUi::No),
+            ("vis-off", None, None, Some(true), false, VisionUi::OffSees),
+            ("decl-off", None, None, Some(false), false, VisionUi::Off),
+            ("desconocido-off", None, None, None, false, VisionUi::Off),
+            ("disco-si-off", Some(true), None, None, false, VisionUi::OffSees),
+            ("sesion-no-off", None, Some(false), None, false, VisionUi::Off),
+        ];
+        for (model, disk, session, declared, use_vision, expected) in rows {
+            if let Some(v) = disk {
+                seed_disk(model, *v);
+            }
+            if let Some(v) = session {
+                llm::vision_set(&llm::key(ep, model), *v);
+            }
+            if let Some(v) = declared {
+                llm::cache_declared(ep, &[llm::ModelInfo { id: (*model).into(), vision: Some(*v), aliases: vec![] }]);
+            }
+            assert_eq!(
+                vision_state_for(ep, model, *use_vision).0,
+                *expected,
+                "{model}: disco={disk:?} sesión={session:?} declarado={declared:?} use_vision={use_vision}"
+            );
+        }
         // Declarado solo texto sin comprobar: no es «Sin visión».
         assert_eq!(
-            vision_state_for("http://127.0.0.1:9931/v1", "decl", true),
+            vision_state_for(ep, "decl", true),
             (
                 VisionUi::DeclaredTextOnly,
                 Some(crate::i18n::t_current(crate::i18n::Key::ServerTextOnlyOrigin).to_string()),
             )
         );
-        assert_eq!(vision_state_for("http://127.0.0.1:9931/v1", "desconocido", true).0, VisionUi::Unknown);
-        // Envío desactivado: manda el interruptor, por encima de lo
-        // comprobado o declarado.
-        assert_eq!(vision_state_for("http://127.0.0.1:9931/v1", "vis", false).0, VisionUi::OffSees);
-        assert_eq!(vision_state_for("http://127.0.0.1:9931/v1", "decl", false).0, VisionUi::Off);
-        assert_eq!(vision_state_for("http://127.0.0.1:9931/v1", "desconocido", false).0, VisionUi::Off);
     }
 
     #[test]

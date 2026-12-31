@@ -55,12 +55,13 @@ WM_KEYDOWN=256;WM_LBUTTONDOWN=513;WM_LBUTTONUP=514;WM_MENUCHAR=288;WM_MOUSEMOVE=
 MN_GETHMENU=481;MNC_EXECUTE=2
 MIIM_STATE=1;MIIM_ID=2;MIIM_SUBMENU=4;MIIM_FTYPE=0x100;MFS_DISABLED=3;MFS_HILITE=0x80;MFT_SEPARATOR=0x8
 CB_ADDSTRING=323;CB_FINDSTRINGEXACT=344;CB_GETCOUNT=326;CB_GETCURSEL=327;CB_GETLBTEXT=328;CB_GETLBTEXTLEN=329;CB_RESETCONTENT=331;CB_SETCURSEL=334;CB_SHOWDROPDOWN=335
+LB_GETCOUNT=0x18B
 CBN_EDITCHANGE=5;CBN_SELCHANGE=1;BN_CLICKED=0
 BM_GETCHECK=240;BM_SETCHECK=241;BM_CLICK=245
 PW_RENDERFULLCONTENT=2
 VK_DOWN=40;VK_ESCAPE=27;VK_LEFT=37;VK_RETURN=13;VK_RIGHT=39;VK_SHIFT=16;VK_UP=38
 SM_CXSCREEN=0;SM_CYSCREEN=1;SM_CXVIRTUALSCREEN=78;SM_CYVIRTUALSCREEN=79;SM_XVIRTUALSCREEN=76;SM_YVIRTUALSCREEN=77
-ID_CHECK=21;ID_SEND=10;ID_TRANSLATE=14;ID_SAVE=20;ID_SAVE_AS=21;ID_COPY_CAPTURE=22;ID_SELECT_TEXT=24;ID_TEXT_BACK=25;ID_TEXT_COPY_ALL=26;ID_TEXT_STOP=28;ID_DIAG_ON=24;ID_DIAG_OPEN=25;ID_CLOSE_ALL=6;ID_SETTINGS=2;ID_FULLSCREEN=300;ID_FULLSCREEN_MONITORS_BASE=301
+ID_CHECK=21;ID_SEND=10;ID_TRANSLATE=14;ID_SAVE=20;ID_SAVE_AS=21;ID_COPY_CAPTURE=22;ID_SELECT_TEXT=24;ID_TEXT_BACK=25;ID_TEXT_COPY_ALL=26;ID_TEXT_STOP=28;ID_DIAG_ON=24;ID_DIAG_OPEN=25;ID_CLOSE_ALL=6;ID_FIND=7;ID_SETTINGS=2;ID_FULLSCREEN=300;ID_FULLSCREEN_MONITORS_BASE=301
 GW_OWNER=4;GW_CHILD=5;IDOK=1;IDCANCEL=2;GWL_STYLE=-16;GWLP_ID=-12
 WS_POPUP=0x80000000;WS_VISIBLE=0x10000000;WS_CHILD=0x40000000;WS_EX_TOOLWINDOW=0x00000080;WS_VSCROLL=0x200000
 BS_AUTOCHECKBOX=3;BS_TYPEMASK=0xF
@@ -770,6 +771,51 @@ try:
                     u.PostMessageW(sub_win,WM_KEYDOWN,VK_RETURN,0)
                     check('retomar desde historial',wait(vis) and 'Seat' in view(),view() if vis() else 'chat no visible')
                     conf('vis');n=len(reqs);ask('sigue');check('continuar retomada',wait(lambda:len(reqs)>n and idle()) and isinstance(reqs[n]['messages'][1]['content'],list))
+    # Búsqueda en el historial: «Buscar en el historial…» (id 7, fila 4).
+    u.PostMessageW(main,WM_APP_TRAY,0,0x205);time.sleep(.6)
+    wins=wait(lambda:menu_windows() or None);mwin=wins[0] if wins else None
+    check('búsqueda: menú de la bandeja abierto',bool(mwin))
+    hmain_find=u.SendMessageW(mwin,MN_GETHMENU,0,0) if mwin else 0
+    check('búsqueda: MN_GETHMENU devuelve el menú',bool(hmain_find),str(hmain_find))
+    find_pos=menu_pos_by_id(hmain_find,ID_FIND) if hmain_find else None
+    rb=u.SendMessageW(main,WM_MENUCHAR,ord('b'),hmain_find) if hmain_find else 0
+    check('búsqueda: WM_MENUCHAR B devuelve la posición 4',bool(hmain_find) and rb>>16==MNC_EXECUTE and rb&0xffff==4,hex(rb))
+    mi_find=menu_info(hmain_find,find_pos) if find_pos is not None else None
+    check('búsqueda: la fila localizada es el id 7',bool(mi_find and mi_find.wID==ID_FIND),f'wID={mi_find.wID if mi_find else None}')
+    if mwin and hmain_find and find_pos is not None and press_and_highlight(mwin,hmain_find,find_pos,u.GetMenuItemCount(hmain_find)+2):
+        u.PostMessageW(mwin,WM_KEYDOWN,VK_RETURN,0)
+    find_h=wait(lambda:find_one('LocalCompanionFind'))
+    check('búsqueda: ventana LocalCompanionFind visible',bool(find_h) and u.IsWindowVisible(find_h),str(find_h))
+    def find_edit():return next((c for c in children(find_h,'Edit') if c),None) if find_h else None
+    def find_list():return next((c for c in children(find_h,'LISTBOX') if c),None) if find_h else None
+    def find_status():return next((c for c in children(find_h,'STATIC') if c),None) if find_h else None
+    def find_count():return u.SendMessageW(find_list(),LB_GETCOUNT,0,0) if find_list() else -1
+    def set_find_query(t):
+        e=find_edit()
+        if e:u.SendMessageW(e,WM_SETTEXT,0,C.create_unicode_buffer(t))
+    expected_find=len(glob.glob(data+'/history/*.json'))
+    check('búsqueda: hay al menos dos conversaciones guardadas',expected_find>=2,str(expected_find))
+    check('búsqueda: la lista tiene tantas filas como JSON en history',bool(find_h) and wait(lambda:find_count()==expected_find),f'filas={find_count()} esperadas={expected_find}')
+    set_find_query('SEAT')
+    check('búsqueda: palabra presente en mayúsculas deja resultados',bool(find_h) and wait(lambda:find_count()>=1),f'filas={find_count()}')
+    set_find_query('palabranadie')
+    def sin_resultados():
+        st=find_status();return find_count()==0 and bool(st) and 'Ninguna conversación contiene «palabranadie»' in txt(st)
+    check('búsqueda: texto inexistente deja cero y el estado lo dice',bool(find_h) and wait(sin_resultados),f'filas={find_count()} estado={(txt(find_status()) if find_status() else None)!r}')
+    set_find_query('SEAT')
+    check('búsqueda: tras buscar de nuevo hay resultados',bool(find_h) and wait(lambda:find_count()>=1),f'filas={find_count()}')
+    close_visible_chats()
+    e=find_edit()
+    if e:u.PostMessageW(e,WM_KEYDOWN,VK_RETURN,0)
+    check('búsqueda: Intro abre la conversación',bool(find_h) and wait(lambda: vis() and 'Seat' in view()),f'chat visible={vis()}')
+    check('búsqueda: Intro deja la búsqueda abierta',bool(find_h) and u.IsWindow(find_h) and u.IsWindowVisible(find_h))
+    u.PostMessageW(main,WM_APP_CAPTURE,0,0)
+    check('búsqueda: WM_APP_CAPTURE oculta la búsqueda con el selector abierto',bool(find_h) and wait(ov) and not u.IsWindowVisible(find_h))
+    if ov():u.PostMessageW(ov(),WM_KEYDOWN,VK_ESCAPE,0)
+    check('búsqueda: Esc en el selector devuelve la búsqueda',bool(find_h) and wait(lambda:not ov() and u.IsWindowVisible(find_h)))
+    e=find_edit()
+    if e:u.PostMessageW(e,WM_KEYDOWN,VK_ESCAPE,0)
+    check('búsqueda: Esc en la caja cierra la ventana',bool(find_h) and wait(lambda:not u.IsWindow(find_h)))
     subprocess.run([exe],env={**os.environ,'LOCALCOMPANION_DATA':data},timeout=5);ov_ok=bool(wait(ov));check('segunda instancia captura',ov_ok)
     if ov_ok:u.PostMessageW(ov(),WM_KEYDOWN,VK_ESCAPE,0)
     check('reaparece el chat al cancelar',ov_ok and wait(vis))

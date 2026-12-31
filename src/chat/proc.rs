@@ -128,6 +128,7 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                             c.conv.ocr = Some(text.clone());
                         }
                     });
+                    persist_ocr(hwnd, &text);
                     refresh_translate_button(hwnd, &text);
                 }
                 return LRESULT(0);

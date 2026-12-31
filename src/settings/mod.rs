@@ -671,6 +671,11 @@ pub fn open(owner: HWND) {
     open_impl(owner, None, false);
 }
 
+#[cfg(test)]
+pub(crate) fn open_offscreen() {
+    open_impl(HWND::default(), Some(96), true);
+}
+
 fn open_impl(owner: HWND, force_dpi: Option<u32>, offscreen: bool) {
     unsafe {
         if !offscreen {

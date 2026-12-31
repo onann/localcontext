@@ -67,6 +67,28 @@ pub fn full_path(id: &str) -> PathBuf {
     history_dir().join(format!("{id}-full.png"))
 }
 
+/// Añade el texto OCR de la captura a una conversación ya guardada,
+/// sin cambiar `updated`: no cambia su orden ni su caducidad. Si aún no
+/// está en disco no crea nada: lo guardará `finish` al terminar.
+pub fn store_ocr(id: &str, text: &str) -> io::Result<()> {
+    store_ocr_in(&history_dir(), id, text)
+}
+
+fn store_ocr_in(dir: &Path, id: &str, text: &str) -> io::Result<()> {
+    let path = dir.join(format!("{id}.json"));
+    let bytes = match fs::read(&path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let mut conv: Conversation = serde_json::from_slice(&bytes)?;
+    if conv.ocr.as_deref().is_some_and(|o| !o.trim().is_empty()) || text.trim().is_empty() {
+        return Ok(());
+    }
+    conv.ocr = Some(text.to_string());
+    write_atomic(&path, &serde_json::to_vec(&conv)?)
+}
+
 impl Conversation {
     pub fn new() -> Self {
         let ms = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis();
@@ -98,6 +120,10 @@ impl Conversation {
 
 fn load_file(p: &Path) -> Option<Conversation> {
     serde_json::from_slice(&fs::read(p).ok()?).ok()
+}
+
+pub fn load(id: &str) -> Option<Conversation> {
+    load_file(&history_dir().join(format!("{id}.json")))
 }
 
 pub fn list() -> Vec<Conversation> {
@@ -260,6 +286,59 @@ mod tests {
         fs::write(d.join(".otro-1-2-3.tmp"), b"x").unwrap();
         clear_dir(&d);
         assert_eq!(fs::read_dir(&d).unwrap().count(), 0);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn store_ocr_anade_el_texto_y_conserva_updated_y_mensajes() {
+        let d = std::env::temp_dir().join(format!("lc-store-ocr-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let conv = Conversation {
+            id: "c1".into(),
+            updated: 1_700_000_000,
+            ocr: None,
+            messages: vec![Message { role: "user".into(), text: "¿Qué pone?".into(), auto: false, sources: vec![], direct: false }],
+        };
+        fs::write(d.join("c1.json"), serde_json::to_vec(&conv).unwrap()).unwrap();
+        store_ocr_in(&d, "c1", "Texto de la captura").unwrap();
+        let back: Conversation = serde_json::from_slice(&fs::read(d.join("c1.json")).unwrap()).unwrap();
+        assert_eq!(back.ocr.as_deref(), Some("Texto de la captura"));
+        assert_eq!(back.updated, 1_700_000_000, "añadir OCR no cambia `updated`");
+        assert_eq!(back.messages.len(), 1);
+        assert_eq!(back.messages[0].text, "¿Qué pone?");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn store_ocr_no_crea_si_no_existe_ni_pisa_un_ocr_existente() {
+        let d = std::env::temp_dir().join(format!("lc-store-ocr-absent-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        assert!(store_ocr_in(&d, "ausente", "texto").is_ok());
+        assert!(!d.join("ausente.json").exists(), "no se resucita una conversación borrada");
+        assert!(store_ocr_in(&d.join("sin-carpeta"), "ausente", "texto").is_ok(), "sin carpeta tampoco se crea");
+        let conv = Conversation { id: "c2".into(), updated: 42, ocr: Some("ya estaba".into()), messages: vec![] };
+        let before = serde_json::to_vec(&conv).unwrap();
+        fs::write(d.join("c2.json"), &before).unwrap();
+        store_ocr_in(&d, "c2", "otro texto").unwrap();
+        assert_eq!(fs::read(d.join("c2.json")).unwrap(), before, "un OCR existente no se pisa");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn store_ocr_no_toca_un_json_corrupto_ni_texto_vacio() {
+        let d = std::env::temp_dir().join(format!("lc-store-ocr-corrupt-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        fs::write(d.join("roto.json"), b"{no es json").unwrap();
+        assert!(store_ocr_in(&d, "roto", "texto").is_err());
+        assert_eq!(fs::read(d.join("roto.json")).unwrap(), b"{no es json", "el JSON corrupto no se sobrescribe");
+        let conv = Conversation { id: "vacio".into(), updated: 7, ocr: None, messages: vec![] };
+        let before = serde_json::to_vec(&conv).unwrap();
+        fs::write(d.join("vacio.json"), &before).unwrap();
+        store_ocr_in(&d, "vacio", "  \n ").unwrap();
+        assert_eq!(fs::read(d.join("vacio.json")).unwrap(), before, "texto vacío tras `trim` no escribe");
         let _ = fs::remove_dir_all(&d);
     }
 

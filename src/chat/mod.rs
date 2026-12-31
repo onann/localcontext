@@ -157,8 +157,9 @@ struct ChatSnapshot {
     maximized: bool,
 }
 
+/// Ventana auxiliar visible (Ajustes o búsqueda) oculta para capturar.
 #[derive(Clone, Copy)]
-struct SettingsSnapshot {
+struct ToolSnapshot {
     hwnd: HWND,
     rect: RECT,
     maximized: bool,
@@ -166,7 +167,7 @@ struct SettingsSnapshot {
 
 struct CaptureSnapshot {
     chats: Vec<ChatSnapshot>,
-    settings: Option<SettingsSnapshot>,
+    tools: Vec<ToolSnapshot>,
     foreground: HWND,
     z: Vec<HWND>,
 }
@@ -347,6 +348,8 @@ pub fn stop_all() {
 }
 
 pub fn forget() {
+    // Restaura lo ocultado para capturar antes de destruir: si se borrara la
+    // foto sin restaurar, las ventanas auxiliares no volverían nunca.
     let _ = restore_after_capture(false);
     for hwnd in all_hwnds() {
         stop_text_reading(hwnd);
@@ -358,6 +361,17 @@ pub fn forget() {
 
 fn ocr_belongs(ocr_id: &str, conv_id: &str) -> bool {
     ocr_id == conv_id
+}
+
+/// Guarda el OCR ya fijado en `conv.ocr` en disco, sin cambiar `updated`.
+/// Se llama en el hilo de la interfaz, el único que escribe ese JSON
+/// (también `finish`), así que no hay carrera con `save()`. Fuera de
+/// cualquier préstamo `with`: la copia del id se hace antes de escribir.
+fn persist_ocr(hwnd: HWND, text: &str) {
+    let Some(id) = with(hwnd, |c| c.conv.id.clone()) else { return };
+    if let Err(e) = crate::history::store_ocr(&id, text) {
+        eprintln!("No se pudo guardar el OCR en el historial: {e}");
+    }
 }
 
 #[cfg(test)]
@@ -1175,6 +1189,45 @@ mod tests {
         let _ = std::fs::remove_dir_all(&data_dir);
     }
 
+    #[test]
+    fn ocr_de_fondo_llega_al_disco_y_el_de_otra_captura_no() {
+        let (data_dir, _lock) = test_data_dir("ocr-disco");
+        // Sin visión inicial `open` no lanza su propio OCR de fondo.
+        std::fs::write(data_dir.join("config.json"), r#"{"ui_language":"en","use_vision":false}"#).unwrap();
+        let mut conv = Conversation::new();
+        conv.id = "ocr-disco-1".into();
+        conv.messages = vec![
+            msg("user", "¿Qué pone?", Vec::new()),
+            msg("assistant", "Pone algo.", Vec::new()),
+        ];
+        conv.save().unwrap();
+        let updated = conv.updated;
+        let json_path = data_dir.join("history").join("ocr-disco-1.json");
+        open(HWND::default(), conv, Arc::new(Shot::new(synthetic_image(480, 240))), None).expect("chat abierto");
+        let hwnd = chat_hwnd();
+        unsafe {
+            let _ = SetWindowPos(hwnd, None, -2000, -2000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        drain_queue();
+        let (window_id, conv_id) = test_with(|c| (c.id, c.conv.id.clone())).expect("estado del chat");
+        // Id de otra captura: ni memoria ni disco.
+        assert!(post_box(hwnd, WM_APP_OCR_DETECTED, (window_id, "otra-captura".to_string(), "Texto ajeno".to_string())));
+        drain_queue();
+        let saved: Conversation = serde_json::from_slice(&std::fs::read(&json_path).unwrap()).unwrap();
+        assert_eq!(saved.ocr, None, "el OCR de otra captura no se escribe");
+        assert_eq!(test_with(|c| c.conv.ocr.clone()).flatten().as_deref(), None);
+        // Id actual: llega al disco sin cambiar `updated`.
+        assert!(post_box(hwnd, WM_APP_OCR_DETECTED, (window_id, conv_id, "Texto de la captura".to_string())));
+        drain_queue();
+        let saved: Conversation = serde_json::from_slice(&std::fs::read(&json_path).unwrap()).unwrap();
+        assert_eq!(saved.ocr.as_deref(), Some("Texto de la captura"));
+        assert_eq!(saved.updated, updated, "añadir OCR no cambia `updated`");
+        assert_eq!(saved.messages.len(), 2);
+        assert_eq!(test_with(|c| c.conv.ocr.clone()).flatten().as_deref(), Some("Texto de la captura"));
+        close_chat();
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
     #[derive(Debug, Clone, Copy)]
     struct MemSample {
         private_mib: usize,
@@ -1558,12 +1611,11 @@ mod tests {
     fn forget_restaura_lo_oculto_para_capturar_antes_de_destruir() {
         let (data_dir, _lock) = test_data_dir("forget-restore");
         let hwnd = open(HWND::default(), Conversation::new(), Arc::new(Shot::new(synthetic_image(480, 240))), None).expect("chat abierto");
-        crate::settings::open(HWND::default());
+        crate::settings::open_offscreen();
         let settings = crate::settings::window();
         assert!(!settings.0.is_null(), "Ajustes abierto");
         unsafe {
             let _ = SetWindowPos(hwnd, None, -4000, -2000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-            let _ = SetWindowPos(settings, None, -4000, -2000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         }
         hide_for_capture();
         assert!(!unsafe { IsWindowVisible(settings).as_bool() }, "Ajustes oculto para capturar");
@@ -1571,6 +1623,56 @@ mod tests {
         assert!(unsafe { IsWindowVisible(settings).as_bool() }, "forget restaura Ajustes antes de destruir los chats");
         assert!(all_hwnds().is_empty(), "los chats se destruyen");
         unsafe { let _ = DestroyWindow(settings); }
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn ocultar_y_restaurar_busqueda_para_capturar() {
+        let (data_dir, _lock) = test_data_dir("find-hide");
+        crate::find_window::open_offscreen();
+        let find = crate::find_window::window();
+        assert!(!find.0.is_null(), "búsqueda abierta");
+        hide_for_capture();
+        assert!(!unsafe { IsWindowVisible(find).as_bool() }, "la búsqueda se oculta para capturar");
+        assert!(restore_after_capture(false), "había foto");
+        assert!(unsafe { IsWindowVisible(find).as_bool() }, "la búsqueda vuelve");
+        crate::find_window::close();
+        assert!(!unsafe { IsWindow(find) }.as_bool());
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn ocultar_y_restaurar_ajustes_y_busqueda_en_orden_z() {
+        let (data_dir, _lock) = test_data_dir("find-settings-z");
+        crate::settings::open_offscreen();
+        let settings = crate::settings::window();
+        crate::find_window::open_offscreen();
+        let find = crate::find_window::window();
+        assert!(!settings.0.is_null() && !find.0.is_null(), "Ajustes y búsqueda abiertos");
+        let before = z_order_top_to_bottom(&[find, settings]);
+        assert_eq!(before, vec![find, settings], "la búsqueda queda por encima");
+        hide_for_capture();
+        assert!(!unsafe { IsWindowVisible(settings).as_bool() }, "Ajustes oculto");
+        assert!(!unsafe { IsWindowVisible(find).as_bool() }, "búsqueda oculta");
+        assert!(restore_after_capture(false), "había foto");
+        assert!(unsafe { IsWindowVisible(settings).as_bool() && IsWindowVisible(find).as_bool() }, "vuelven las dos");
+        assert_eq!(z_order_top_to_bottom(&[find, settings]), before, "vuelven en su orden Z");
+        crate::find_window::close();
+        unsafe { let _ = DestroyWindow(settings); }
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn restaurar_no_falla_si_busqueda_se_cierra_oculta() {
+        let (data_dir, _lock) = test_data_dir("find-hide-closed");
+        crate::find_window::open_offscreen();
+        let find = crate::find_window::window();
+        hide_for_capture();
+        assert!(!unsafe { IsWindowVisible(find).as_bool() }, "oculta para capturar");
+        unsafe { let _ = DestroyWindow(find); }
+        drain_queue();
+        assert!(restore_after_capture(false), "restaurar con la búsqueda cerrada no falla");
+        assert!(!unsafe { IsWindow(find) }.as_bool());
         let _ = std::fs::remove_dir_all(&data_dir);
     }
 

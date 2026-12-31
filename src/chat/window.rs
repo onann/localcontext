@@ -90,24 +90,24 @@ pub fn hide_for_capture() {
                 }
             }
         }
-        let settings = crate::settings::window();
-        let settings_snap = if !settings.0.is_null() && IsWindowVisible(settings).as_bool() && !IsIconic(settings).as_bool() {
-            let mut rect = RECT::default();
-            if GetWindowRect(settings, &mut rect).is_ok() {
-                Some(SettingsSnapshot { hwnd: settings, rect, maximized: IsZoomed(settings).as_bool() })
-            } else { None }
-        } else { None };
+        let mut tools: Vec<ToolSnapshot> = Vec::new();
+        for candidate in [crate::settings::window(), crate::find_window::window()] {
+            if !candidate.0.is_null() && IsWindowVisible(candidate).as_bool() && !IsIconic(candidate).as_bool() {
+                let mut rect = RECT::default();
+                if GetWindowRect(candidate, &mut rect).is_ok() {
+                    tools.push(ToolSnapshot { hwnd: candidate, rect, maximized: IsZoomed(candidate).as_bool() });
+                }
+            }
+        }
         let foreground = GetForegroundWindow();
-        if chats.is_empty() && settings_snap.is_none() {
+        if chats.is_empty() && tools.is_empty() {
             return;
         }
         let mut hidden: Vec<HWND> = chats.iter().map(|c| c.hwnd).collect();
-        if let Some(s) = settings_snap {
-            hidden.push(s.hwnd);
-        }
+        hidden.extend(tools.iter().map(|t| t.hwnd));
         let z = z_order_top_to_bottom(&hidden);
         CAPTURE_SNAPSHOT.with(|s| {
-            *s.borrow_mut() = Some(CaptureSnapshot { chats: chats.clone(), settings: settings_snap, foreground, z });
+            *s.borrow_mut() = Some(CaptureSnapshot { chats: chats.clone(), tools: tools.clone(), foreground, z });
         });
         for snap in &chats {
             let _ = SetWindowDisplayAffinity(snap.hwnd, WDA_EXCLUDEFROMCAPTURE);
@@ -118,9 +118,9 @@ pub fn hide_for_capture() {
                 }
             });
         }
-        if let Some(s) = settings_snap {
-            let _ = SetWindowDisplayAffinity(s.hwnd, WDA_EXCLUDEFROMCAPTURE);
-            let _ = ShowWindow(s.hwnd, SW_HIDE);
+        for tool in &tools {
+            let _ = SetWindowDisplayAffinity(tool.hwnd, WDA_EXCLUDEFROMCAPTURE);
+            let _ = ShowWindow(tool.hwnd, SW_HIDE);
         }
     }
 }
@@ -149,18 +149,22 @@ pub fn restore_after_capture(success: bool) -> bool {
         let insert_after = insert_after.unwrap_or(HWND_TOP);
         let order = if snap.z.is_empty() {
             let mut v: Vec<HWND> = snap.chats.iter().map(|c| c.hwnd).collect();
-            if let Some(s) = snap.settings {
-                v.push(s.hwnd);
-            }
+            v.extend(snap.tools.iter().map(|t| t.hwnd));
             v
         } else {
             snap.z.clone()
         };
         let mut behind: HWND = insert_after;
         for hwnd in order {
-            if let Some(s) = snap.settings.filter(|s| s.hwnd == hwnd) {
-                show_restored(hwnd, s.rect, s.maximized, behind);
-                behind = hwnd;
+            if let Some(tool) = snap.tools.iter().find(|t| t.hwnd == hwnd) {
+                // Solo si sigue viva y es la ventana actual de su
+                // módulo: la búsqueda puede haberse cerrado oculta.
+                if IsWindow(hwnd).as_bool()
+                    && (crate::settings::window() == hwnd || crate::find_window::window() == hwnd)
+                {
+                    show_restored(hwnd, tool.rect, tool.maximized, behind);
+                    behind = hwnd;
+                }
             } else if let Some(snap_chat) = snap.chats.iter().find(|c| c.hwnd == hwnd) {
                 let still = with(hwnd, |c| (c.id == snap_chat.id && c.window_state == WindowState::HiddenForCapture).then_some(c.hwnd));
                 if let Some(hwnd) = still.flatten() {

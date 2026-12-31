@@ -15,6 +15,7 @@ pub const ID_AUTOSTART: usize = 3;
 pub const ID_CLEAR: usize = 4;
 pub const ID_EXIT: usize = 5;
 pub const ID_CLOSE_ALL: usize = 6;
+pub const ID_FIND: usize = 7;
 pub const ID_HISTORY: usize = 100;
 pub const ID_OPEN: usize = 200;
 
@@ -71,6 +72,7 @@ pub enum Row {
     FullScreenMonitor { number: usize, rect: RECT, primary: bool },
     AllScreens { count: usize },
     HistoryPopup,
+    Find,
     History { title: String, time: String },
     HistoryEmpty,
     OpenPopup,
@@ -194,6 +196,7 @@ pub fn test_rows() -> Vec<Row> {
         Row::Capture { hotkey: "Ctrl+Shift+Space".into() },
         Row::FullScreenSingle,
         Row::HistoryPopup,
+        Row::Find,
         Row::OpenPopup,
         Row::Separator,
         Row::Settings,
@@ -226,6 +229,7 @@ pub fn test_open_rows() -> Vec<Row> {
 fn row_id(row: &Row) -> usize {
     match row {
         Row::Capture { .. } => ID_CAPTURE,
+        Row::Find => ID_FIND,
         Row::FullScreenSingle => ID_FULLSCREEN,
         Row::History { .. } => 0,
         Row::Settings => ID_SETTINGS,
@@ -304,6 +308,7 @@ pub fn build(owner: HWND, convs: &[Conversation], open_convs: &[Conversation], a
             Row::Capture { hotkey: hotkey.to_string() },
             if monitors.len() >= 2 { Row::FullScreenPopup } else { Row::FullScreenSingle },
             Row::HistoryPopup,
+            Row::Find,
             Row::OpenPopup,
             Row::Separator,
             Row::Settings,
@@ -488,6 +493,9 @@ pub fn measure(row: &Row, dpi: u32) -> (i32, i32) {
         Row::OpenPopup => {
             total = (s(36) + measure_text(dc, font, crate::i18n::t_current(crate::i18n::Key::OpenTitle)) + s(34)).max(s(220));
         }
+        Row::Find => {
+            total = (s(36) + measure_text(dc, font, crate::i18n::t_current(crate::i18n::Key::FindEllipsis)) + s(12)).max(s(220));
+        }
         Row::History { title, time } | Row::Open { title, time } => {
             total = s(36) + measure_text(dc, font, title) + s(12) + measure_text(dc, small, time) + s(12);
             total = total.min(s(420)).max(s(220));
@@ -526,6 +534,7 @@ fn icon_for(row: &Row) -> char {
         Row::Capture { .. } => '\u{e722}',
         Row::FullScreenPopup | Row::FullScreenSingle | Row::FullScreenMonitor { .. } | Row::AllScreens { .. } => '\u{e722}',
         Row::HistoryPopup => '\u{e823}',
+        Row::Find => '\u{e721}',
         Row::OpenPopup => '\u{e916}',
         Row::Settings => '\u{e713}',
         Row::Autostart { .. } => '\u{e895}',
@@ -543,6 +552,7 @@ fn access_key(row: &Row) -> Option<char> {
         Row::Capture { .. } => Some('S'),
         Row::FullScreenPopup | Row::FullScreenSingle => Some('P'),
         Row::HistoryPopup => Some('H'),
+        Row::Find => Some(if lang == LanguageCode::En { 'R' } else { 'B' }),
         Row::OpenPopup => Some(if lang == LanguageCode::En { 'O' } else { 'C' }),
         Row::CloseAll => Some(if lang == LanguageCode::Gl { 'P' } else { 'C' }),
         Row::Settings => Some(if lang == LanguageCode::En { 'T' } else { 'A' }),
@@ -663,6 +673,7 @@ fn layout(dc: HDC, rc: &RECT, row: &Row, active: bool, dpi: u32, underline: bool
         _ => {
             let label = match row {
                 Row::HistoryPopup => crate::i18n::t_current(crate::i18n::Key::HistoryTitle),
+                Row::Find => crate::i18n::t_current(crate::i18n::Key::FindEllipsis),
                 Row::OpenPopup => crate::i18n::t_current(crate::i18n::Key::OpenTitle),
                 Row::Settings => crate::i18n::t_current(crate::i18n::Key::SettingsEllipsis),
                 Row::Autostart { .. } => crate::i18n::t_current(crate::i18n::Key::Autostart),
@@ -889,10 +900,11 @@ mod tests {
         assert_eq!(menu_char(WPARAM('s' as usize), LPARAM(main.0 as isize)), LRESULT(((MNC_EXECUTE << 16) | 1) as isize));
         assert_eq!(menu_char(WPARAM('p' as usize), LPARAM(main.0 as isize)), LRESULT(((MNC_EXECUTE << 16) | 2) as isize));
         assert_eq!(menu_char(WPARAM('h' as usize), LPARAM(main.0 as isize)), LRESULT(((MNC_EXECUTE << 16) | 3) as isize));
-        assert_eq!(menu_char(WPARAM('c' as usize), LPARAM(main.0 as isize)), LRESULT(((MNC_EXECUTE << 16) | 4) as isize));
-        assert_eq!(menu_char(WPARAM('a' as usize), LPARAM(main.0 as isize)), LRESULT(((MNC_EXECUTE << 16) | 6) as isize));
-        assert_eq!(menu_char(WPARAM('i' as usize), LPARAM(main.0 as isize)), LRESULT(((MNC_EXECUTE << 16) | 7) as isize));
-        assert_eq!(menu_char(WPARAM('l' as usize), LPARAM(main.0 as isize)), LRESULT(((MNC_EXECUTE << 16) | 9) as isize));
+        assert_eq!(menu_char(WPARAM('b' as usize), LPARAM(main.0 as isize)), LRESULT(((MNC_EXECUTE << 16) | 4) as isize));
+        assert_eq!(menu_char(WPARAM('c' as usize), LPARAM(main.0 as isize)), LRESULT(((MNC_EXECUTE << 16) | 5) as isize));
+        assert_eq!(menu_char(WPARAM('a' as usize), LPARAM(main.0 as isize)), LRESULT(((MNC_EXECUTE << 16) | 7) as isize));
+        assert_eq!(menu_char(WPARAM('i' as usize), LPARAM(main.0 as isize)), LRESULT(((MNC_EXECUTE << 16) | 8) as isize));
+        assert_eq!(menu_char(WPARAM('l' as usize), LPARAM(main.0 as isize)), LRESULT(((MNC_EXECUTE << 16) | 10) as isize));
         assert_eq!(menu_char(WPARAM('b' as usize), LPARAM(sub.0 as isize)), LRESULT(((MNC_EXECUTE << 16) | 3) as isize));
         assert_eq!(menu_char(WPARAM('z' as usize), LPARAM(main.0 as isize)), LRESULT(0));
         assert_eq!(menu_char(WPARAM('h' as usize), LPARAM(0)), LRESULT(0));
@@ -1022,13 +1034,28 @@ mod tests {
     }
 
     #[test]
+    fn find_row_tiene_id_find_y_texto_en_tres_idiomas() {
+        let _lock = crate::config::TEST_DATA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(row_id(&Row::Find), ID_FIND);
+        for (lang, key) in [("es", 'B'), ("en", 'R'), ("gl", 'B')] {
+            crate::i18n::set_from_config_value(lang);
+            assert_eq!(access_key(&Row::Find), Some(key), "{lang}");
+            assert!(!crate::i18n::t_current(crate::i18n::Key::FindEllipsis).is_empty(), "{lang}");
+            let (w, h) = measure(&Row::Find, 96);
+            assert!(w >= 220 && h > 0, "{lang}: {w}x{h}");
+        }
+        crate::i18n::set_from_config_value("es");
+    }
+
+    #[test]
     fn mnemonicos_unicos_por_menu_e_idioma() {
         let _lock = crate::config::TEST_DATA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         use crate::i18n::Key;
-        let main: [(Row, Key); 7] = [
+        let main: [(Row, Key); 8] = [
             (Row::Capture { hotkey: String::new() }, Key::SelectAreaRow),
             (Row::FullScreenSingle, Key::FullScreen),
             (Row::HistoryPopup, Key::HistoryTitle),
+            (Row::Find, Key::FindEllipsis),
             (Row::OpenPopup, Key::OpenTitle),
             (Row::Settings, Key::SettingsEllipsis),
             (Row::Autostart { on: false }, Key::Autostart),

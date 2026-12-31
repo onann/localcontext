@@ -32,6 +32,7 @@
 - **Your captures go only to the server you configure.** If it is on your machine, they never leave it. Web search is optional and off by default; when enabled, it only sends the query.
 - **Lightweight**: about 1.13 MB executable in this release build.
 - **It converses, not just describes**: ask a follow-up in the same chat.
+- **Search history**: find any saved conversation by a word from its answers, its image text or your questions, and reopen it.
 - **Works without vision**: text models get local Windows OCR instead of the image. The first capture checks by itself whether the model sees images and remembers the result for that endpoint and model, instead of trusting what the server declares; if it does not see, OCR is used.
 - **Select text**: with a capture open, the **Select text** button shows the text read locally with Windows OCR first, and the AI reading below it when the model sees images. It is read-only, with **Copy all** and **Back**; nothing goes into the chat or the history.
 - **HDR captures**: on a monitor with HDR enabled, the capture merges frames from an auxiliary process so scRGB content keeps its tones. If the auxiliary process cannot start or fails, if the selector cannot be excluded from the capture, or if the deadline runs out, it falls back to a plain `BitBlt` capture. Without an HDR monitor, `BitBlt` is used directly.
@@ -62,6 +63,10 @@ There is no prebuilt binary yet: build it from source.
 Each capture opens its own window, placed diagonally so it does not cover the title bar of the previous one. While you select the next area, the open windows (and Settings) are hidden so they do not appear in the capture; on success they return behind the new window, in the order they had, without taking focus, and if you cancel they return as they were. At most **20 consultations** can be open at once: with 20 open, a new capture is refused until you close one.
 
 From the tray menu, **Open consultations** lists the open ones so you can bring any forward, and **Close all** closes them all; the history is kept, and at most one window is kept hidden and reusable. A left click on the tray icon always starts a new capture, whether or not consultations are open; a right click opens the menu. **Stop** stops only the answer (or the text reading) of the window where you press it, keeping what was already written; the other consultations keep going.
+
+## Search history
+
+From the tray menu, **Search history…**, just below **History**, opens a search over every saved conversation from the last 7 days. It looks in the AI answers, the text read from the image and your written questions. Case and accents do not matter, `ñ` counts as `n`, and with several words all of them must appear, in any order. Arrow keys move the selection without leaving the box, Enter (or double click) opens the conversation, Tab moves between the box and the list, and Esc closes the search.
 
 ## Use cases
 
@@ -108,6 +113,7 @@ The chat below uses fictional captures drawn by code, with short answers. To tra
 | --- | --- | --- |
 | Question and capture | The endpoint you configure (image, or OCR text) | When you send |
 | Web search query (max. 300 characters) | The search provider you choose | Only if web search is enabled and the model calls `buscar_web` |
+| Text searched in history | Never leaves this computer, and is never stored | — |
 | Image or full OCR text | Never to a search provider | — |
 | Links from the model | Your default browser | Only when you click |
 | History and captures | Locally, in `%LOCALAPPDATA%\LocalCompanion` (or `LOCALCOMPANION_DATA`) | Deleted after 7 days |

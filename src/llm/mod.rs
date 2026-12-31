@@ -1802,7 +1802,10 @@ mod tests {
         );
         assert_eq!(events, vec!["vision_off_no_text:test:Some(true)"], "{events:?}");
         assert!(chat.requests.lock().unwrap().is_empty());
+        // Con el cerrojo tomado: sin fijar la variable con él, otro test
+        // puede cambiar `LOCALCOMPANION_DATA` antes de `enable_vision`.
         let _guards = answer_guard();
+        std::env::set_var("LOCALCOMPANION_DATA", &data);
         enable_vision().unwrap();
         let mut reloaded = Config::load();
         assert!(reloaded.use_vision);

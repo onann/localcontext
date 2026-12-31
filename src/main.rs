@@ -7,6 +7,8 @@ mod config;
 mod diag;
 #[cfg(test)]
 mod eval;
+mod find;
+mod find_window;
 mod harness;
 mod hdr;
 #[cfg(feature = "hdr-probe")]
@@ -273,11 +275,15 @@ unsafe fn menu(hwnd: HWND) {
             SetTimer(hwnd, TIMER_CAPTURE, 200, None);
         }
         menu::ID_SETTINGS => settings::open(hwnd),
+        menu::ID_FIND => find_window::open(hwnd),
         menu::ID_AUTOSTART => toggle_autostart(),
         menu::ID_CLEAR => {
             let q = crate::util::wide(crate::i18n::t_current(crate::i18n::Key::ClearHistoryQuestion));
             if MessageBoxW(hwnd, PCWSTR(q.as_ptr()), w!("LocalCompanion"), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES {
+                // `forget` restaura lo ocultado para capturar; la búsqueda
+                // se cierra después, ya visible, para no dejar nada en memoria.
                 chat::forget();
+                find_window::close();
                 history::clear();
                 trace::clear();
                 crate::diag::clear();
@@ -343,6 +349,8 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             WM_APP_CONFIG => {
                 register_hotkey(hwnd);
                 chat::config_changed();
+                // Tras `chat::config_changed`: fija el idioma.
+                find_window::config_changed();
                 update_tray_tip(hwnd);
                 return LRESULT(0);
             }
@@ -376,6 +384,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 }
             }
             WM_DESTROY => {
+                find_window::close();
                 chat::stop_all();
                 let _ = Shell_NotifyIconW(NIM_DELETE, &tray_data(hwnd));
                 PostQuitMessage(0);

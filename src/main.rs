@@ -187,12 +187,12 @@ unsafe fn capture(hwnd: HWND) {
     overlay::open(hwnd);
 }
 
-/// Captura de pantalla completa: valida el rectángulo guardado contra la
-/// enumeración actual y solo entonces oculta las ventanas y abre el overlay.
 fn clear_pending_fullscreen() {
     PENDING_FULLSCREEN.with_borrow_mut(|p| *p = None);
 }
 
+/// Captura de pantalla completa: valida el rectángulo guardado contra la
+/// enumeración actual y solo entonces oculta las ventanas y abre el overlay.
 unsafe fn capture_fullscreen(hwnd: HWND, choice: monitors::FullscreenChoice) {
     // Si el atajo abrió ya la selección de zona durante los 200 ms, no
     // se vuelve a ocultar ni se abre otro overlay: la captura pendiente

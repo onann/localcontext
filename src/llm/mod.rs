@@ -1944,7 +1944,11 @@ mod tests {
         assert_eq!(events, vec!["vision_off_no_text:test:Some(true)"], "{events:?}");
         assert!(chat.requests.lock().unwrap().is_empty());
         // El botón del chat: activar y repetir la misma pregunta.
+        // `run_in_unique_dir_ocr_prepped` soltó el cerrojo al salir: sin
+        // fijar la variable con el cerrojo tomado, otro test puede
+        // cambiar `LOCALCOMPANION_DATA` antes de `enable_vision`.
         let _guards = answer_guard();
+        std::env::set_var("LOCALCOMPANION_DATA", &data);
         enable_vision().unwrap();
         let mut reloaded = Config::load();
         assert!(reloaded.use_vision);

@@ -366,16 +366,6 @@ fn focus_window(hwnd: HWND) {
     }
 }
 
-/// Trae al frente la ventana abierta usada más recientemente.
-pub fn focus_mru() -> bool {
-    if let Some(hwnd) = mru_hwnds().into_iter().find(|h| with(*h, |c| c.window_state == WindowState::Open).unwrap_or(false)) {
-        focus_window(hwnd);
-        true
-    } else {
-        false
-    }
-}
-
 /// Trae al frente la ventana de `conv_id` si está registrada.
 pub fn focus_conv(conv_id: &str) -> bool {
     if let Some(hwnd) = find_by_conv(conv_id) {

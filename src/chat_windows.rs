@@ -16,7 +16,7 @@ use windows::Win32::{
 /// Máximo de ventanas de consulta abiertas a la vez. Las ocultas para
 /// capturar cuentan: siguen abiertas. La ventana cerrada en memoria
 /// (oculta reutilizable) no cuenta: está cerrada.
-pub const MAX_WINDOWS: usize = 8;
+pub const MAX_WINDOWS: usize = 20;
 
 /// ¿Cabe abrir otra ventana con `visible` ya visibles?
 pub fn can_open_new(visible: usize) -> bool {
@@ -114,7 +114,7 @@ pub fn cascade_position(candidate: RECT, work: RECT, existing: &[RECT], step: (i
 
 /// Borradores sin enviar guardados en memoria al cerrar: `(id, texto)`,
 /// de más antiguo a más reciente.
-pub const MAX_DRAFTS: usize = 8;
+pub const MAX_DRAFTS: usize = 20;
 /// Tope de caracteres de un borrador guardado.
 pub const MAX_DRAFT_CHARS: usize = 2000;
 
@@ -398,7 +398,7 @@ mod tests {
     }
 
     #[test]
-    fn limite_ocho_visibles() {
+    fn limite_veinte_visibles() {
         assert!(can_open_new(0));
         assert!(can_open_new(MAX_WINDOWS - 1));
         assert!(!can_open_new(MAX_WINDOWS));
@@ -409,16 +409,16 @@ mod tests {
     fn estado_explicito_cuenta_ocultas_para_capturar() {
         use WindowState::{Closed, HiddenForCapture, Open};
         assert_eq!(count_open(&[Open, HiddenForCapture, Closed, Open]), 3);
-        assert!(!can_open_new(count_open(&[HiddenForCapture; 8])));
-        assert!(can_open_new(count_open(&[Closed; 8])));
+        assert!(!can_open_new(count_open(&[HiddenForCapture; MAX_WINDOWS])));
+        assert!(can_open_new(count_open(&[Closed; MAX_WINDOWS])));
         assert!(!WindowState::Closed.counts_as_open());
         assert!(WindowState::HiddenForCapture.counts_as_open());
     }
 
     #[test]
-    fn borradores_maximo_ocho_y_recuperacion() {
+    fn borradores_maximo_veinte_y_recuperacion() {
         let mut drafts: Vec<(String, String)> = Vec::new();
-        for i in 0..9 {
+        for i in 0..21 {
             drafts_insert(&mut drafts, &format!("c{i}"), format!("texto {i}"));
         }
         assert_eq!(drafts.len(), MAX_DRAFTS);
@@ -457,27 +457,27 @@ mod tests {
     }
 
     #[test]
-    fn cascada_ocho_misma_zona_1920_esquinas_distintas_y_dentro() {
+    fn cascada_veinte_misma_zona_1920_dentro_y_sin_cerca() {
         let work = rect(0, 0, 1920, 1040);
         let cand = rect(100, 100, 580, 780);
         let mut existing: Vec<RECT> = Vec::new();
-        for _ in 0..8 {
+        for _ in 0..MAX_WINDOWS {
             let got = cascade_position(cand, work, &existing, (28, 28));
             assert!(got.left >= 0 && got.top >= 0 && got.right <= 1920 && got.bottom <= 1040, "fuera: {got:?}");
-            assert!(!existing.iter().any(|e| e.left == got.left && e.top == got.top), "esquina repetida: {got:?} en {existing:?}");
+            assert!(!corner_too_close(got, &existing, (28, 28)), "esquina a menos de un paso de otra: {got:?} en {existing:?}");
             existing.push(got);
         }
     }
 
     #[test]
-    fn cascada_ocho_misma_zona_1366_esquinas_distintas_y_dentro() {
+    fn cascada_veinte_misma_zona_1366_dentro_y_sin_cerca() {
         let work = rect(0, 0, 1366, 728);
         let cand = rect(100, 100, 580, 780);
         let mut existing: Vec<RECT> = Vec::new();
-        for _ in 0..8 {
+        for _ in 0..MAX_WINDOWS {
             let got = cascade_position(cand, work, &existing, (28, 28));
             assert!(got.left >= 0 && got.top >= 0 && got.right <= 1366 && got.bottom <= 728, "fuera: {got:?}");
-            assert!(!existing.iter().any(|e| e.left == got.left && e.top == got.top), "esquina repetida: {got:?} en {existing:?}");
+            assert!(!corner_too_close(got, &existing, (28, 28)), "esquina a menos de un paso de otra: {got:?} en {existing:?}");
             existing.push(got);
         }
     }

@@ -59,9 +59,9 @@ There is no prebuilt binary yet: build it from source.
 
 ## Several consultations
 
-Each capture opens its own window, placed diagonally so it does not cover the title bar of the previous one. While you select the next area, the open windows (and Settings) are hidden so they do not appear in the capture; on success they return behind the new window, in the order they had, without taking focus, and if you cancel they return as they were. At most **8 consultations** can be open at once: with 8 open, a new capture is refused until you close one.
+Each capture opens its own window, placed diagonally so it does not cover the title bar of the previous one. While you select the next area, the open windows (and Settings) are hidden so they do not appear in the capture; on success they return behind the new window, in the order they had, without taking focus, and if you cancel they return as they were. At most **20 consultations** can be open at once: with 20 open, a new capture is refused until you close one.
 
-From the tray menu, **Open consultations** lists the open ones so you can bring any forward, and **Close all** closes them all; the history is kept, and at most one window is kept hidden and reusable. A left click on the tray icon brings the most recently used consultation forward, or starts a capture if none is open; a right click opens the menu. **Stop** stops only the answer (or the text reading) of the window where you press it, keeping what was already written; the other consultations keep going.
+From the tray menu, **Open consultations** lists the open ones so you can bring any forward, and **Close all** closes them all; the history is kept, and at most one window is kept hidden and reusable. A left click on the tray icon always starts a new capture, whether or not consultations are open; a right click opens the menu. **Stop** stops only the answer (or the text reading) of the window where you press it, keeping what was already written; the other consultations keep going.
 
 ## Use cases
 

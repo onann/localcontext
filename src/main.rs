@@ -279,9 +279,19 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             WM_APP_TRAY => {
                 match lp.0 as u32 {
                     WM_LBUTTONUP => {
-                        if !chat::focus_mru() {
-                            capture(hwnd);
+                        // Clic izquierdo = captura nueva siempre, haya o no
+                        // consultas abiertas. Con el selector ya abierto no
+                        // se roba el foco ni se vuelve a ocultar nada: la
+                        // foto ya está guardada y `overlay::open` no
+                        // duplicaría. `SetForegroundWindow` + temporizador,
+                        // como «Seleccionar zona»: el panel de iconos
+                        // ocultos no sale en la foto. Un doble clic solo
+                        // vuelve a fijar el mismo temporizador.
+                        if overlay::is_open() {
+                            return LRESULT(0);
                         }
+                        let _ = SetForegroundWindow(hwnd);
+                        SetTimer(hwnd, TIMER_CAPTURE, 200, None);
                     }
                     WM_RBUTTONUP => menu(hwnd),
                     _ => {}

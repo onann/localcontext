@@ -59,9 +59,9 @@ Aún no hay binario compilado listo: se compila desde el código.
 
 ## Varias consultas
 
-Cada captura abre su propia ventana, desplazada en diagonal para no tapar la barra de título de la anterior. Mientras seleccionas la siguiente zona, las ventanas abiertas (y Ajustes) se ocultan para que no salgan en la captura; si la captura es correcta vuelven detrás de la nueva, en el orden que tenían y sin tomar el foco, y si cancelas vuelven como estaban. Pueden estar abiertas como máximo **8 consultas**: con 8 abiertas, una captura nueva se rechaza hasta que cierres una.
+Cada captura abre su propia ventana, desplazada en diagonal para no tapar la barra de título de la anterior. Mientras seleccionas la siguiente zona, las ventanas abiertas (y Ajustes) se ocultan para que no salgan en la captura; si la captura es correcta vuelven detrás de la nueva, en el orden que tenían y sin tomar el foco, y si cancelas vuelven como estaban. Pueden estar abiertas como máximo **20 consultas**: con 20 abiertas, una captura nueva se rechaza hasta que cierres una.
 
-En el menú de la bandeja, «Consultas abiertas» lista las abiertas para traer cualquiera al frente, y «Cerrar todas» cierra todas; el historial se conserva y como mucho queda una ventana oculta reutilizable. Un clic izquierdo en el icono de la bandeja trae al frente la consulta usada más recientemente, o empieza una captura si no hay ninguna abierta; un clic derecho abre el menú. «Parar» detiene solo la respuesta (o la lectura de texto) de la ventana en la que se pulsa, conservando lo ya escrito; las demás consultas siguen.
+En el menú de la bandeja, «Consultas abiertas» lista las abiertas para traer cualquiera al frente, y «Cerrar todas» cierra todas; el historial se conserva y como mucho queda una ventana oculta reutilizable. Un clic izquierdo en el icono de la bandeja siempre empieza una captura nueva, haya o no consultas abiertas; un clic derecho abre el menú. «Parar» detiene solo la respuesta (o la lectura de texto) de la ventana en la que se pulsa, conservando lo ya escrito; las demás consultas siguen.
 
 ## Casos de uso
 

@@ -1139,19 +1139,19 @@ try:
     stop_h(second)
     check('varias: Parar detiene solo la segunda',wait(lambda:idle_h(second)) and not idle_h(first),f'segunda idle={idle_h(second)} primera idle={idle_h(first)}')
     stop_h(first);check('varias: Parar también detiene la primera',wait(lambda:idle_h(first)))
-    # Límite de 8: se abren capturas hasta 8 visibles; la novena se
-    # rechaza sin abrir ventana nueva ni tocar las existentes.
-    while len(chats_visible())<8:
+    # Límite de 20: se abren capturas hasta 20 visibles; la vigesimoprimera
+    # se rechaza sin abrir ventana nueva ni tocar las existentes.
+    while len(chats_visible())<20:
         antes=len(chats_visible())
         conf('vis');capture(rect=R,close_prev=False)
         if not wait(lambda:len(chats_visible())>antes,t=8):break
-    check('varias: límite de 8 consultas abiertas',len(chats_visible())==8,str(len(chats_visible())))
-    # La novena no pasa por `capture()`: con 8 abiertas `main` rechaza
-    # antes de abrir el selector, así que `capture()` esperaría 8 s a un
-    # overlay que no viene. Se envía `WM_APP_CAPTURE` directo y se
-    # exige que no aparezca overlay ni ventana nueva.
+    check('varias: límite de 20 consultas abiertas',len(chats_visible())==20,str(len(chats_visible())))
+    # La vigesimoprimera no pasa por `capture()`: con 20 abiertas `main`
+    # rechaza antes de abrir el selector, así que `capture()` esperaría
+    # 8 s a un overlay que no viene. Se envía `WM_APP_CAPTURE` directo y
+    # se exige que no aparezca overlay ni ventana nueva.
     hwnds_before=set(chats_visible());conf('vis');u.PostMessageW(main,WM_APP_CAPTURE,0,0);time.sleep(1.0)
-    check('varias: la novena captura se rechaza',not ov() and set(chats_visible())==hwnds_before,str(chats_visible()))
+    check('varias: la vigesimoprimera captura se rechaza',not ov() and set(chats_visible())==hwnds_before,str(chats_visible()))
     # «Cerrar todas» desde el submenú «Consultas abiertas» del menú
     # de la bandeja: ninguna visible y el historial intacto.
     n_convs=len(convs())
@@ -1173,6 +1173,29 @@ try:
     check('varias: clic en la bandeja sin consultas captura',wait(ov))
     if ov():u.PostMessageW(ov(),WM_KEYDOWN,VK_ESCAPE,0)
     check('varias: al cancelar sin consultas no aparece ninguna',wait(lambda:not ov()) and not chats_visible())
+    # Clic izquierdo en la bandeja con una consulta abierta: abre el
+    # selector (no solo trae la consulta al frente); al seleccionar
+    # aparece una segunda ventana y la primera sigue intacta.
+    conf('vis');capture()
+    first_tray=chat()
+    check('bandeja: primera consulta abierta',bool(first_tray) and wait(lambda:idle_h(first_tray)),str(first_tray))
+    view_tray=view_h(first_tray) if first_tray else ''
+    u.PostMessageW(main,WM_APP_TRAY,0,WM_LBUTTONUP)
+    tray_ov=wait(ov)
+    check('bandeja: clic con consulta abierta abre el selector',bool(tray_ov))
+    if tray_ov:
+        u.PostMessageW(tray_ov,WM_LBUTTONDOWN,1,L(R[0],R[1]));u.PostMessageW(tray_ov,WM_MOUSEMOVE,1,L(R[2],R[3]));u.PostMessageW(tray_ov,WM_LBUTTONUP,0,L(R[2],R[3]))
+        second_tray=wait(lambda:next((h for h in chats_visible() if h!=first_tray),None))
+        check('bandeja: la selección abre una segunda ventana',bool(second_tray),str(chats_visible()))
+        check('bandeja: la primera sigue intacta',bool(first_tray) and u.IsWindowVisible(first_tray) and view_h(first_tray)==view_tray,view_h(first_tray) if first_tray else 'sin primera')
+    # Doble clic en la bandeja: dos `WM_LBUTTONUP` seguidos dejan un
+    # solo selector (el segundo no duplica ni oculta sin restaurar).
+    u.PostMessageW(main,WM_APP_TRAY,0,WM_LBUTTONUP);u.PostMessageW(main,WM_APP_TRAY,0,WM_LBUTTONUP)
+    check('bandeja: doble clic deja un solo selector',wait(ov) and len(find_top('LocalCompanionOverlay'))==1,str(find_top('LocalCompanionOverlay')))
+    if ov():u.PostMessageW(ov(),WM_KEYDOWN,VK_ESCAPE,0)
+    check('bandeja: al cancelar el doble clic vuelven las consultas',wait(lambda:not ov() and bool(first_tray) and u.IsWindowVisible(first_tray)))
+    close_visible_chats()
+    check('bandeja: limpieza tras los clics de bandeja',not chats_visible())
     check('varias: la app sigue viva tras cerrar todas',app.poll() is None)
 finally:
     # También se llega aquí si capture() detecta la sesión bloqueada a

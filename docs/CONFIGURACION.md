@@ -58,13 +58,13 @@ defecto de la tabla.
   de Windows en local y, si el modelo ve imágenes y `use_vision` está
   activo, la lectura de la IA debajo; se puede copiar todo sin abrir
   el chat ni tocar el historial. No se guarda nada en disco.
-- Cada captura abre su propia ventana (máximo 8 abiertas a la vez):
+- Cada captura abre su propia ventana (máximo 20 abiertas a la vez):
   las abiertas y Ajustes se ocultan mientras se selecciona la zona
   para no salir en la captura y vuelven al terminar, detrás de la
   nueva y en su orden anterior. «Consultas abiertas» (menú de la
   bandeja) trae al frente cualquiera de ellas; «Cerrar todas» cierra
   todas conservando el historial. Un clic izquierdo en la bandeja
-  trae la consulta más reciente o captura si no hay ninguna abierta.
+  siempre inicia una captura nueva, haya o no consultas abiertas.
   «Parar» solo detiene la respuesta o lectura de su ventana.
 - Si algún monitor tiene HDR activado, la captura fusiona imágenes
   de un proceso auxiliar; si ese proceso falla o se agota el plazo,

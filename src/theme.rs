@@ -5,7 +5,7 @@
 //! pinceles y fuentes se crean al dibujar y se liberan enseguida: nada
 //! residente en reposo.
 
-use crate::util::{scale, wide};
+use crate::util::{make_font, scale, wide};
 use windows::{
     core::w,
     Win32::{Foundation::*, Graphics::Gdi::*, UI::Controls::*},
@@ -96,6 +96,41 @@ pub unsafe fn glyph(dc: HDC, font: HFONT, ch: char, r: &RECT, color: COLORREF) {
     let mut s = String::new();
     s.push(ch);
     text(dc, font, &s, r, color, DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX);
+}
+
+/// Extensión de `s` con la fuente ya seleccionada en `dc` (ancho y alto).
+pub unsafe fn measure_size(dc: HDC, font: HFONT, s: &str) -> SIZE {
+    let mut t = wide(s);
+    t.pop();
+    let mut sz = SIZE { cx: 0, cy: 0 };
+    unsafe {
+        let old = SelectObject(dc, font);
+        let _ = GetTextExtentPoint32W(dc, &t, &mut sz);
+        SelectObject(dc, old);
+    }
+    sz
+}
+
+/// Ancho de `s` con la fuente ya seleccionada en `dc`.
+pub unsafe fn measure_text(dc: HDC, font: HFONT, s: &str) -> i32 {
+    measure_size(dc, font, s).cx
+}
+
+/// Ancho de `s` en un DC de pantalla con una fuente Segoe UI de `px` px
+/// lógicos a `dpi` (semibold si se pide). `None` si no se pudo medir:
+/// el llamador decide su ancho de reserva.
+pub fn text_width_with_font(px: i32, dpi: u32, semibold: bool, text: &str) -> Option<i32> {
+    unsafe {
+        let dc = GetDC(None);
+        if dc.0.is_null() {
+            return None;
+        }
+        let font = make_font(px, dpi, semibold);
+        let w = measure_text(dc, font, text);
+        let _ = DeleteObject(font);
+        let _ = ReleaseDC(None, dc);
+        Some(w)
+    }
 }
 
 /// El estado está activo (pulsado u hover) en un `DRAWITEMSTRUCT`.

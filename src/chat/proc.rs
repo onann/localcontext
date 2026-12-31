@@ -119,14 +119,14 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
     unsafe {
         match msg {
             WM_APP_EVENT => {
-                let (id, gen, event) = *Box::from_raw(lp.0 as *mut (WindowId, usize, Event));
+                let (id, gen, event) = take_box::<(WindowId, usize, Event)>(lp);
                 if is_current(hwnd, id) {
                     on_event(hwnd, id, gen, event);
                 }
                 return LRESULT(0);
             }
             WM_APP_OCR_DETECTED => {
-                let (window_id, ocr_id, text) = *Box::from_raw(lp.0 as *mut (WindowId, String, String));
+                let (window_id, ocr_id, text) = take_box::<(WindowId, String, String)>(lp);
                 // Solo vale para la captura que lo pidió: si el usuario ya
                 // hizo otra, el texto antiguo no contamina la nueva.
                 let current = is_current(hwnd, window_id)
@@ -142,7 +142,7 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 return LRESULT(0);
             }
             WM_APP_TEXT_EVENT => {
-                let (window_id, gen, event) = *Box::from_raw(lp.0 as *mut (WindowId, usize, TextEvent));
+                let (window_id, gen, event) = take_box::<(WindowId, usize, TextEvent)>(lp);
                 if !is_current(hwnd, window_id) {
                     return LRESULT(0);
                 }
@@ -169,7 +169,7 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 return LRESULT(0);
             }
             WM_APP_TEXT_OCR => {
-                let (window_id, gen, result) = *Box::from_raw(lp.0 as *mut (WindowId, usize, Result<String, String>));
+                let (window_id, gen, result) = take_box::<(WindowId, usize, Result<String, String>)>(lp);
                 if !is_current(hwnd, window_id) {
                     return LRESULT(0);
                 }
@@ -191,7 +191,7 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 return LRESULT(0);
             }
             WM_APP_TEXT_VISION => {
-                let (window_id, gen, result) = *Box::from_raw(lp.0 as *mut (WindowId, usize, Option<bool>));
+                let (window_id, gen, result) = take_box::<(WindowId, usize, Option<bool>)>(lp);
                 if !is_current(hwnd, window_id) {
                     return LRESULT(0);
                 }
@@ -222,7 +222,7 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 return LRESULT(0);
             }
             WM_APP_CAPTURE_RESULT => {
-                let (window_id, msg) = *Box::from_raw(lp.0 as *mut (WindowId, String));
+                let (window_id, msg) = take_box::<(WindowId, String)>(lp);
                 // Sin pisar el estado de una respuesta en curso.
                 if is_current(hwnd, window_id) && with(hwnd, |c| c.cancel.is_none()) == Some(true) {
                     set_status(hwnd, &msg);

@@ -110,22 +110,8 @@ pub(super) fn areas(hwnd: HWND) -> Areas {
 /// Ancho de un botón de captura: icono `s(30)` + texto medido con la
 /// fuente real (`make_font(12, dpi)`) + `s(8)` de relleno.
 pub(super) fn capture_button_width(text: &str, dpi: u32) -> i32 {
-    unsafe {
-        let dc = GetDC(None);
-        if dc.0.is_null() {
-            return scale(100, dpi);
-        }
-        let font = make_font(12, dpi, false);
-        let mut t = wide(text);
-        t.pop();
-        let mut sz = SIZE { cx: 0, cy: 0 };
-        let old = SelectObject(dc, font);
-        let _ = GetTextExtentPoint32W(dc, &t, &mut sz);
-        let _ = SelectObject(dc, old);
-        let _ = DeleteObject(font);
-        let _ = ReleaseDC(None, dc);
-        scale(30, dpi) + sz.cx + scale(8, dpi)
-    }
+    theme::text_width_with_font(12, dpi, false, text)
+        .map_or_else(|| scale(100, dpi), |w| scale(30, dpi) + w + scale(8, dpi))
 }
 
 /// Botones de captura ENCIMA de la foto, alineados a la izquierda desde

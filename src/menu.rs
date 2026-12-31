@@ -440,29 +440,13 @@ pub fn show(owner: HWND, convs: &[Conversation], open_convs: &[Conversation], au
 
 /// Ancho del texto con SU fuente seleccionada en el DC, restaurando la anterior.
 fn measure_text(dc: HDC, font: HFONT, s: &str) -> i32 {
-    let mut t = wide(s);
-    t.pop();
-    let mut sz = SIZE { cx: 0, cy: 0 };
-    unsafe {
-        let old = SelectObject(dc, font);
-        let _ = GetTextExtentPoint32W(dc, &t, &mut sz);
-        SelectObject(dc, old);
-    }
-    sz.cx
+    unsafe { theme::measure_text(dc, font, s) }
 }
 
 /// Alto del texto con su fuente (para los tests de geometría).
 #[cfg(test)]
 fn measure_text_height(dc: HDC, font: HFONT, s: &str) -> i32 {
-    let mut t = wide(s);
-    t.pop();
-    let mut sz = SIZE { cx: 0, cy: 0 };
-    unsafe {
-        let old = SelectObject(dc, font);
-        let _ = GetTextExtentPoint32W(dc, &t, &mut sz);
-        SelectObject(dc, old);
-    }
-    sz.cy
+    unsafe { theme::measure_size(dc, font, s).cy }
 }
 
 /// Rectángulo derecho de una fila con texto a la derecha (hora o atajo).

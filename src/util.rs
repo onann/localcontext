@@ -86,6 +86,26 @@ pub fn send(h: HWND, msg: u32, w: usize, l: isize) -> isize {
     unsafe { SendMessageW(h, msg, WPARAM(w), LPARAM(l)).0 }
 }
 
+/// Envía `value` en un `Box` como `LPARAM` de `msg`: el receptor lo
+/// recupera con `take_box`. Si `PostMessageW` falla, el `Box` se libera
+/// aquí mismo, sin que nadie lo reciba.
+pub fn post_box<T>(hwnd: HWND, msg: u32, value: T) -> bool {
+    let p = Box::into_raw(Box::new(value));
+    unsafe {
+        if PostMessageW(hwnd, msg, WPARAM(0), LPARAM(p as isize)).is_err() {
+            drop(Box::from_raw(p));
+            false
+        } else {
+            true
+        }
+    }
+}
+
+/// Recupera el `Box<T>` que `post_box` envió como `LPARAM`.
+pub unsafe fn take_box<T>(lp: LPARAM) -> T {
+    *Box::from_raw(lp.0 as *mut T)
+}
+
 /// Devuelve al sistema las páginas que ya no se usan. Solo al cancelar la
 /// captura sin restaurar el chat, al destruir su ventana o con un
 /// temporizador de ~2 s tras ocultarla (si sigue oculta, sin respuesta en

@@ -87,11 +87,8 @@ pub(super) fn launch_text_ai(hwnd: HWND, shot: Arc<Shot>, cfg: Config, gen: usiz
     std::thread::spawn(move || {
         let capture = shot.capture();
         let (png, w, h, upscaled) = shot.text_png_info();
-        let emit = |e: TextEvent| unsafe {
-            let p = Box::into_raw(Box::new((window_id, gen, e)));
-            if PostMessageW(HWND(target as *mut _), WM_APP_TEXT_EVENT, WPARAM(0), LPARAM(p as isize)).is_err() {
-                drop(Box::from_raw(p));
-            }
+        let emit = |e: TextEvent| {
+            post_box(HWND(target as *mut _), WM_APP_TEXT_EVENT, (window_id, gen, e));
         };
         crate::llm::transcribe_text_info(&cfg, &png, &cancel, &emit, w, h, upscaled, capture);
     });
@@ -171,12 +168,7 @@ pub(super) fn open_text_view(hwnd: HWND) {
         // generación sigue vigente, así que esperar en cola es seguro.
         let text_ocr_cancel = crate::ocr::submit(shot.clone(), Box::new(move |result| {
             let result = result.map_err(|e| e.message().to_string());
-            let p = Box::into_raw(Box::new((window_id, gen, result)));
-            unsafe {
-                if PostMessageW(HWND(target as *mut _), WM_APP_TEXT_OCR, WPARAM(0), LPARAM(p as isize)).is_err() {
-                    drop(Box::from_raw(p));
-                }
-            }
+            post_box(HWND(target as *mut _), WM_APP_TEXT_OCR, (window_id, gen, result));
         }));
         with(hwnd, |c| c.text_ocr_cancel = Some(text_ocr_cancel));
     }
@@ -186,12 +178,7 @@ pub(super) fn open_text_view(hwnd: HWND) {
         let target = hwnd.0 as isize;
         std::thread::spawn(move || {
             let result = crate::llm::probe_vision_if_declared_text(&cfg, &cancel);
-            let p = Box::into_raw(Box::new((window_id, gen, result)));
-            unsafe {
-                if PostMessageW(HWND(target as *mut _), WM_APP_TEXT_VISION, WPARAM(0), LPARAM(p as isize)).is_err() {
-                    drop(Box::from_raw(p));
-                }
-            }
+            post_box(HWND(target as *mut _), WM_APP_TEXT_VISION, (window_id, gen, result));
         });
     } else if ai_requested && !cached_ai_terminal {
         launch_text_ai(hwnd, shot, cfg, gen, window_id, cancel);

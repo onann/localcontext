@@ -331,12 +331,12 @@ pub(super) fn destroy_chat(hwnd: HWND) {
         for msg in [WM_APP_EVENT, WM_APP_OCR_DETECTED, WM_APP_CAPTURE_RESULT, WM_APP_TEXT_EVENT, WM_APP_TEXT_OCR, WM_APP_TEXT_VISION] {
             while PeekMessageW(&mut m, hwnd, msg, msg, PM_REMOVE).as_bool() {
                 match m.message {
-                    WM_APP_EVENT => drop(Box::from_raw(m.lParam.0 as *mut (WindowId, usize, Event))),
-                    WM_APP_OCR_DETECTED => drop(Box::from_raw(m.lParam.0 as *mut (WindowId, String, String))),
-                    WM_APP_CAPTURE_RESULT => drop(Box::from_raw(m.lParam.0 as *mut (WindowId, String))),
-                    WM_APP_TEXT_EVENT => drop(Box::from_raw(m.lParam.0 as *mut (WindowId, usize, TextEvent))),
-                    WM_APP_TEXT_OCR => drop(Box::from_raw(m.lParam.0 as *mut (WindowId, usize, Result<String, String>))),
-                    _ => drop(Box::from_raw(m.lParam.0 as *mut (WindowId, usize, Option<bool>))),
+                    WM_APP_EVENT => { let _ = take_box::<(WindowId, usize, Event)>(m.lParam); },
+                    WM_APP_OCR_DETECTED => { let _ = take_box::<(WindowId, String, String)>(m.lParam); },
+                    WM_APP_CAPTURE_RESULT => { let _ = take_box::<(WindowId, String)>(m.lParam); },
+                    WM_APP_TEXT_EVENT => { let _ = take_box::<(WindowId, usize, TextEvent)>(m.lParam); },
+                    WM_APP_TEXT_OCR => { let _ = take_box::<(WindowId, usize, Result<String, String>)>(m.lParam); },
+                    _ => { let _ = take_box::<(WindowId, usize, Option<bool>)>(m.lParam); },
                 }
             }
         }
@@ -465,12 +465,7 @@ pub(super) fn open(owner: HWND, conv: Conversation, shot: Arc<Shot>, near: Optio
         let ocr_cancel = crate::ocr::submit(shot, Box::new(move |result| {
             if let Ok(t) = result {
                 if !t.trim().is_empty() {
-                    let p = Box::into_raw(Box::new((window_id, conv_id_ocr, t)));
-                    unsafe {
-                        if PostMessageW(HWND(target as *mut _), WM_APP_OCR_DETECTED, WPARAM(0), LPARAM(p as isize)).is_err() {
-                            drop(Box::from_raw(p));
-                        }
-                    }
+                    post_box(HWND(target as *mut _), WM_APP_OCR_DETECTED, (window_id, conv_id_ocr, t));
                 }
             }
         }));

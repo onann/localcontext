@@ -2,12 +2,7 @@ use super::*;
 use super::{render::*, selection::*};
 
 pub(super) fn post_capture_result(target: isize, window_id: WindowId, msg: String) {
-    let p = Box::into_raw(Box::new((window_id, msg)));
-    unsafe {
-        if PostMessageW(HWND(target as *mut _), WM_APP_CAPTURE_RESULT, WPARAM(0), LPARAM(p as isize)).is_err() {
-            drop(Box::from_raw(p));
-        }
-    }
+    post_box(HWND(target as *mut _), WM_APP_CAPTURE_RESULT, (window_id, msg));
 }
 
 pub(super) fn on_save_click(hwnd: HWND) {

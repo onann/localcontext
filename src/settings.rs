@@ -617,15 +617,7 @@ fn clear_note(u: &Ui) {
 
 /// Ancho del texto con su fuente seleccionada en el DC (se restaura).
 fn measure_text(dc: HDC, font: HFONT, s: &str) -> i32 {
-    let mut t = wide(s);
-    t.pop();
-    let mut sz = SIZE { cx: 0, cy: 0 };
-    unsafe {
-        let old = SelectObject(dc, font);
-        let _ = GetTextExtentPoint32W(dc, &t, &mut sz);
-        SelectObject(dc, old);
-    }
-    sz.cx
+    unsafe { theme::measure_text(dc, font, s) }
 }
 
 /// Ancho lógico de un botón según su texto (medido en píxeles físicos y
@@ -1481,11 +1473,8 @@ fn reload(announce: bool) {
         set_note(&u, crate::i18n::t_current(crate::i18n::Key::FetchingModels), false);
     }
     let target = u.hwnd.0 as isize;
-    std::thread::spawn(move || unsafe {
-        let p = Box::into_raw(Box::new(llm::list_models_with_vision(&cfg)));
-        if PostMessageW(HWND(target as *mut _), WM_APP_MODELS, WPARAM(0), LPARAM(p as isize)).is_err() {
-            drop(Box::from_raw(p));
-        }
+    std::thread::spawn(move || {
+        post_box(HWND(target as *mut _), WM_APP_MODELS, llm::list_models_with_vision(&cfg));
     });
 }
 
@@ -1530,12 +1519,9 @@ fn start_vision_check(u: Ui) {
     }
     let target = u.hwnd.0 as isize;
     let (endpoint, model) = (cfg.endpoint.clone(), cfg.model.clone());
-    std::thread::spawn(move || unsafe {
+    std::thread::spawn(move || {
         let probe = VisionProbe { endpoint, model, outcome: llm::probe_vision(&cfg), gen };
-        let p = Box::into_raw(Box::new(probe));
-        if PostMessageW(HWND(target as *mut _), WM_APP_VISION, WPARAM(0), LPARAM(p as isize)).is_err() {
-            drop(Box::from_raw(p));
-        }
+        post_box(HWND(target as *mut _), WM_APP_VISION, probe);
     });
 }
 
@@ -1663,7 +1649,7 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
     unsafe {
         match msg {
             WM_APP_MODELS => {
-                let r = *Box::from_raw(lp.0 as *mut Result<Vec<llm::ModelInfo>, String>);
+                let r = take_box::<Result<Vec<llm::ModelInfo>, String>>(lp);
                 let Some(u) = ui() else { return LRESULT(0) };
                 match r {
                     Ok(list) => {
@@ -1690,7 +1676,7 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 return LRESULT(0);
             }
             WM_APP_VISION => {
-                let probe = *Box::from_raw(lp.0 as *mut VisionProbe);
+                let probe = take_box::<VisionProbe>(lp);
                 let Some(u) = ui() else { return LRESULT(0) };
                 CHECKING.set(false);
                 let _ = EnableWindow(u.check, true);

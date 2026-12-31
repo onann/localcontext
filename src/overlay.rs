@@ -229,11 +229,14 @@ pub fn open(owner: HWND) {
 
 fn finish(result: Option<Box<(Image, RECT, crate::image::CaptureInfo)>>) {
     STATE.set(None);
-    let p = result.map_or(std::ptr::null_mut(), Box::into_raw);
-    unsafe {
-        if PostMessageW(OWNER.with_borrow(|o| *o), WM_APP_SHOT, WPARAM(0), LPARAM(p as isize)).is_err() && !p.is_null() {
-            drop(Box::from_raw(p));
+    let owner = OWNER.with_borrow(|o| *o);
+    match result {
+        Some(result) => {
+            post_box(owner, WM_APP_SHOT, *result);
         }
+        None => unsafe {
+            let _ = PostMessageW(owner, WM_APP_SHOT, WPARAM(0), LPARAM(0));
+        },
     }
     // Sin trim aquí: justo después suele abrirse el chat. Solo `main`
     // lo pide si la captura se cancela sin restaurar el chat.

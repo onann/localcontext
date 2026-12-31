@@ -64,11 +64,8 @@ pub(super) fn ask_mode_inner(hwnd: HWND, text: String, auto: bool, forced: Optio
     let window_id = with(hwnd, |c| c.id).unwrap_or(WindowId::UNASSIGNED);
     let target = hwnd.0 as isize;
     std::thread::spawn(move || {
-        let emit = |e: Event| unsafe {
-            let p = Box::into_raw(Box::new((window_id, gen, e)));
-            if PostMessageW(HWND(target as *mut _), WM_APP_EVENT, WPARAM(0), LPARAM(p as isize)).is_err() {
-                drop(Box::from_raw(p));
-            }
+        let emit = |e: Event| {
+            post_box(HWND(target as *mut _), WM_APP_EVENT, (window_id, gen, e));
         };
         llm::answer_mode(&Config::load(), conv, &shot, &cancel, &emit, Some(mode));
     });

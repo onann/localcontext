@@ -304,7 +304,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             }
             WM_APP_SHOT => {
                 if lp.0 != 0 {
-                    let (img, rect, capture) = *Box::from_raw(lp.0 as *mut (image::Image, RECT, image::CaptureInfo));
+                    let (img, rect, capture) = take_box::<(image::Image, RECT, image::CaptureInfo)>(lp);
                     if chat::start(hwnd, img, rect, capture) {
                         // Correcta: vuelven detrás de la nueva, sin foco.
                         chat::restore_after_capture(true);

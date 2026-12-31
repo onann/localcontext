@@ -3,7 +3,7 @@
 //! (sin ventanas) para probarlo sin interfaz; el render conserva la
 //! selección y el desplazamiento al añadir la lectura de la IA.
 
-use crate::{i18n, llm::TextEvent, util::*};
+use crate::{i18n, llm::TextEvent, theme, util::*};
 use windows::{
     Win32::{
         Foundation::*,
@@ -287,22 +287,7 @@ fn same_text(a: &str, b: &str) -> bool {
 /// Ancho del texto solo, con la fuente pequeña de los botones
 /// owner-drawn. `None` si no se pudo medir (sin DC).
 fn text_width_measured(text: &str, dpi: u32) -> Option<i32> {
-    unsafe {
-        let dc = GetDC(None);
-        if dc.0.is_null() {
-            return None;
-        }
-        let font = make_font(12, dpi, false);
-        let mut t = wide(text);
-        t.pop();
-        let mut sz = SIZE { cx: 0, cy: 0 };
-        let old = SelectObject(dc, font);
-        let _ = GetTextExtentPoint32W(dc, &t, &mut sz);
-        let _ = SelectObject(dc, old);
-        let _ = DeleteObject(font);
-        let _ = ReleaseDC(None, dc);
-        Some(sz.cx)
-    }
+    theme::text_width_with_font(12, dpi, false, text)
 }
 
 /// Ancho medido con la fuente pequeña de los botones owner-drawn.

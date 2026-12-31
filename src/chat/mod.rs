@@ -445,6 +445,17 @@ fn ocr_belongs(ocr_id: &str, conv_id: &str) -> bool {
     ocr_id == conv_id
 }
 
+/// Guarda el OCR ya fijado en `conv.ocr` en disco, sin cambiar `updated`.
+/// Se llama en el hilo de la interfaz, el único que escribe ese JSON
+/// (también `finish`), así que no hay carrera con `save()`. Fuera de
+/// cualquier préstamo `with`: la copia del id se hace antes de escribir.
+fn persist_ocr(hwnd: HWND, text: &str) {
+    let Some(id) = with(hwnd, |c| c.conv.id.clone()) else { return };
+    if let Err(e) = crate::history::store_ocr(&id, text) {
+        eprintln!("No se pudo guardar el OCR en el historial: {e}");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1260,6 +1271,45 @@ mod tests {
             "el OCR de fondo no se cancela al parar la respuesta"
         );
         destroy_current();
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn ocr_de_fondo_llega_al_disco_y_el_de_otra_captura_no() {
+        let (data_dir, _lock) = test_data_dir("ocr-disco");
+        // Sin visión inicial `open` no lanza su propio OCR de fondo.
+        std::fs::write(data_dir.join("config.json"), r#"{"ui_language":"en","use_vision":false}"#).unwrap();
+        let mut conv = Conversation::new();
+        conv.id = "ocr-disco-1".into();
+        conv.messages = vec![
+            msg("user", "¿Qué pone?", Vec::new()),
+            msg("assistant", "Pone algo.", Vec::new()),
+        ];
+        conv.save().unwrap();
+        let updated = conv.updated;
+        let json_path = data_dir.join("history").join("ocr-disco-1.json");
+        open(HWND::default(), conv, Arc::new(Shot::new(synthetic_image(480, 240))), None).expect("chat abierto");
+        let hwnd = chat_hwnd();
+        unsafe {
+            let _ = SetWindowPos(hwnd, None, -2000, -2000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        drain_queue();
+        let (window_id, conv_id) = test_with(|c| (c.id, c.conv.id.clone())).expect("estado del chat");
+        // Id de otra captura: ni memoria ni disco.
+        assert!(post_box(hwnd, WM_APP_OCR_DETECTED, (window_id, "otra-captura".to_string(), "Texto ajeno".to_string())));
+        drain_queue();
+        let saved: Conversation = serde_json::from_slice(&std::fs::read(&json_path).unwrap()).unwrap();
+        assert_eq!(saved.ocr, None, "el OCR de otra captura no se escribe");
+        assert_eq!(test_with(|c| c.conv.ocr.clone()).flatten().as_deref(), None);
+        // Id actual: llega al disco sin cambiar `updated`.
+        assert!(post_box(hwnd, WM_APP_OCR_DETECTED, (window_id, conv_id, "Texto de la captura".to_string())));
+        drain_queue();
+        let saved: Conversation = serde_json::from_slice(&std::fs::read(&json_path).unwrap()).unwrap();
+        assert_eq!(saved.ocr.as_deref(), Some("Texto de la captura"));
+        assert_eq!(saved.updated, updated, "añadir OCR no cambia `updated`");
+        assert_eq!(saved.messages.len(), 2);
+        assert_eq!(test_with(|c| c.conv.ocr.clone()).flatten().as_deref(), Some("Texto de la captura"));
+        close_chat();
         let _ = std::fs::remove_dir_all(&data_dir);
     }
 

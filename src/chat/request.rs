@@ -83,6 +83,7 @@ pub(super) fn on_event(hwnd: HWND, id: WindowId, gen: usize, e: Event) {
         Event::Status(s) => set_status(hwnd, &s),
         Event::Ocr(t) => {
             with(hwnd, |c| c.conv.ocr = Some(t.clone()));
+            persist_ocr(hwnd, &t);
             // El OCR de la petición (modelo sin visión) es el único: el
             // botón «Traducir» se decide a partir de él, sin otro OCR.
             refresh_translate_button(hwnd, &t);

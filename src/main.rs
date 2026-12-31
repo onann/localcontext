@@ -7,6 +7,7 @@ mod config;
 mod diag;
 #[cfg(test)]
 mod eval;
+mod find;
 mod harness;
 mod hdr;
 #[cfg(feature = "hdr-probe")]

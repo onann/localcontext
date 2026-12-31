@@ -122,6 +122,16 @@ thread_local! {
 }
 
 pub fn open(owner: HWND) {
+    open_inner(owner, None);
+}
+
+/// Captura de pantalla completa: mismo congelado y vía HDR que la zona,
+/// pero con el rectángulo ya decidido en coordenadas de pantalla.
+pub fn open_rect(owner: HWND, rect: RECT) {
+    open_inner(owner, Some(rect));
+}
+
+fn open_inner(owner: HWND, direct: Option<RECT>) {
     unsafe {
         if STATE.with_borrow(|s| s.is_some()) {
             return;
@@ -131,6 +141,12 @@ pub fn open(owner: HWND) {
         let _ = DwmFlush();
         let (x, y) = (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN));
         let (w, h) = (GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN));
+        if let Some(r) = direct {
+            if r.right <= r.left || r.bottom <= r.top {
+                let _ = PostMessageW(owner, WM_APP_SHOT, WPARAM(0), LPARAM(0));
+                return;
+            }
+        }
         let Some(bright) = Dib::new(w, h) else {
             let _ = PostMessageW(owner, WM_APP_SHOT, WPARAM(0), LPARAM(0));
             return;
@@ -145,7 +161,18 @@ pub fn open(owner: HWND) {
         let want_hdr = crate::hdr::monitor_infos().iter().any(|m| m.hdr);
         let font = make_font(15, system_dpi(), true);
         OWNER.set(owner);
-        STATE.set(Some(State { bright, back: None, font, origin: POINT { x, y }, start: None, sel: RECT::default(), helper: None, release_deadline: None, capture: if want_hdr { crate::image::CaptureInfo::normal(None) } else { crate::image::CaptureInfo::normal(Some("no_hdr_monitor")) } }));
+        let direct_rel = direct.map(|r| RECT { left: r.left - x, top: r.top - y, right: r.right - x, bottom: r.bottom - y });
+        STATE.set(Some(State {
+            bright,
+            back: None,
+            font,
+            origin: POINT { x, y },
+            start: direct_rel.map(|r| POINT { x: r.left, y: r.top }),
+            sel: direct_rel.unwrap_or_default(),
+            helper: None,
+            release_deadline: None,
+            capture: if want_hdr { crate::image::CaptureInfo::normal(None) } else { crate::image::CaptureInfo::normal(Some("no_hdr_monitor")) },
+        }));
         let title_w = crate::util::wide(crate::i18n::t_current(crate::i18n::Key::SelectArea));
         match CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, CLASS, PCWSTR(title_w.as_ptr()), WS_POPUP, x, y, w, h, None, None, instance(), None) {
             Ok(hwnd) => {
@@ -171,6 +198,23 @@ pub fn open(owner: HWND) {
                             }
                         });
                     }
+                }
+                if direct.is_some() {
+                    if STATE.with_borrow(|s| s.as_ref().and_then(|s| s.helper.as_ref()).is_none()) {
+                        // Sin HDR: el rectángulo ya está decidido, recorta sin
+                        // mostrar el overlay ni esperar al helper.
+                        let shot = STATE.with_borrow_mut(|s| s.as_mut().and_then(|s| s.crop()));
+                        let _ = DestroyWindow(hwnd);
+                        finish(shot);
+                        return;
+                    }
+                    // Con HDR: misma espera de 600 ms que al soltar el ratón;
+                    // el temporizador recorta cuando lleguen los fotogramas.
+                    STATE.with_borrow_mut(|s| {
+                        if let Some(s) = s.as_mut() {
+                            s.release_deadline = Some(Instant::now() + Duration::from_millis(600));
+                        }
+                    });
                 }
                 let _ = ShowWindow(hwnd, SW_SHOW);
                 let _ = SetForegroundWindow(hwnd);

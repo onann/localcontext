@@ -595,33 +595,9 @@ mod tests {
     /// `true` si ya se ejecutó en el hijo (y este test puede volver);
     /// en el hijo, marcado por la variable, devuelve `false` y corre
     /// el cuerpo sin relanzar. Un fallo del hijo es un fallo aquí, con
-    /// su salida, y no se sube el tope ni se quitan iteraciones.
-    fn relaunch_alone(test_name: &str) -> bool {
-        if std::env::var_os("LC_HANDLE_TEST_CHILD").is_some() {
-            return false;
-        }
-        let out = std::process::Command::new(std::env::current_exe().expect("binario de tests"))
-            .arg("--exact")
-            .arg(test_name)
-            .arg("--nocapture")
-            .env("LC_HANDLE_TEST_CHILD", "1")
-            .output()
-            .expect("relanzar el test de handles en un proceso hijo");
-        if !out.status.success() {
-            panic!(
-                "el test de handles falló en el proceso aislado ({}):\n--- stdout ---\n{}\n--- stderr ---\n{}",
-                out.status,
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            );
-        }
-        eprintln!("{}", String::from_utf8_lossy(&out.stderr));
-        true
-    }
-
     #[test]
     fn two_hundred_stops_at_random_moments_leak_no_handles() {
-        if relaunch_alone("ocr::tests::two_hundred_stops_at_random_moments_leak_no_handles") {
+        if crate::util::relaunch_alone("ocr::tests::two_hundred_stops_at_random_moments_leak_no_handles") {
             return;
         }
         // Calentamiento: un sync completo con bloqueo, para que la línea

@@ -146,9 +146,80 @@ pub fn icon(size: i32) -> HICON {
     h
 }
 
+/// ¿Ejecutó el hijo al menos un test? El harness sale con éxito
+/// también cuando `--exact` no casa con nada (`0 passed`), así que
+/// sin mirar el resumen un renombre del test pasaría en vacío. Se
+/// toma el último `test result:` de stdout/stderr combinados.
+#[cfg(test)]
+pub(crate) fn child_ran_tests(stdout: &str, stderr: &str) -> bool {
+    let mut passed: Option<usize> = None;
+    for line in stdout.lines().chain(stderr.lines()) {
+        if let Some(rest) = line.strip_prefix("test result:") {
+            let toks: Vec<&str> = rest.split_whitespace().collect();
+            for pair in toks.windows(2) {
+                if pair[1] == "passed;" || pair[1] == "passed" {
+                    if let Ok(v) = pair[0].parse::<usize>() {
+                        passed = Some(v);
+                    }
+                }
+            }
+        }
+    }
+    passed.is_some_and(|n| n > 0)
+}
+
+/// En la batería, otros tests en paralelo abren y cierran handles
+/// del mismo proceso y contaminan el conteo. Por eso el test se
+/// relanza como proceso hijo con solo este test: ahí el conteo es
+/// de la operación medida. Devuelve `true` si ya se ejecutó en el
+/// hijo (y este test puede volver); en el hijo, marcado por la
+/// variable, devuelve `false` y corre el cuerpo sin relanzar. Un
+/// fallo del hijo es un fallo aquí, con su salida, y no se sube el
+/// tope ni se quitan iteraciones.
+#[cfg(test)]
+pub(crate) fn relaunch_alone(test_name: &str) -> bool {
+    if std::env::var_os("LC_HANDLE_TEST_CHILD").is_some() {
+        return false;
+    }
+    let out = std::process::Command::new(std::env::current_exe().expect("binario de tests"))
+        .arg("--exact")
+        .arg(test_name)
+        .arg("--nocapture")
+        .env("LC_HANDLE_TEST_CHILD", "1")
+        .output()
+        .expect("relanzar el test de handles en un proceso hijo");
+    if !out.status.success() {
+        panic!(
+            "el test de handles falló en el proceso aislado ({}):\n--- stdout ---\n{}\n--- stderr ---\n{}",
+            out.status,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    if !child_ran_tests(&String::from_utf8_lossy(&out.stdout), &String::from_utf8_lossy(&out.stderr)) {
+        panic!(
+            "el test de handles no ejecutó ningún test en el proceso aislado (¿renombrado?)\n--- stdout ---\n{}\n--- stderr ---\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    eprintln!("{}", String::from_utf8_lossy(&out.stderr));
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hijo_sin_tests_no_cuenta_como_ejecutado() {
+        assert!(child_ran_tests("test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 358 filtered out", ""));
+        assert!(!child_ran_tests("test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 359 filtered out", ""));
+        assert!(!child_ran_tests("", ""));
+        assert!(child_ran_tests("", "test result: ok. 2 passed; 0 failed"));
+        // Sin resumen no hay evidencia de que se haya ejecutado nada.
+        assert!(!child_ran_tests("running 1 test\ntest x ... ok\n", ""));
+    }
 
     #[test]
     fn icono_usa_el_identificador_1() {

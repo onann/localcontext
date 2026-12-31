@@ -640,6 +640,79 @@ mod tests {
         assert_eq!(selection_button_rect(POINT { x: 999, y: 200 }, 218, rect(0, 0, 400, 300), 200, 28, 6), None);
     }
 
+    fn btn_client_rect(hwnd: HWND, btn: HWND) -> RECT {
+        let mut r = RECT::default();
+        unsafe {
+            let _ = GetWindowRect(btn, &mut r);
+            let mut tl = POINT { x: r.left, y: r.top };
+            let mut br = POINT { x: r.right, y: r.bottom };
+            let _ = ScreenToClient(hwnd, &mut tl);
+            let _ = ScreenToClient(hwnd, &mut br);
+            RECT { left: tl.x, top: tl.y, right: br.x, bottom: br.y }
+        }
+    }
+
+    #[test]
+    fn place_selection_button_queda_junto_a_la_palabra_seleccionada() {
+        let (data_dir, _lock) = test_data_dir("place-btn-palabra");
+        let mut conv = Conversation::new();
+        conv.messages = vec![msg("assistant", "La respuesta tiene la palabra objetivo y sigue despues.", Vec::new())];
+        let hwnd = open(HWND::default(), conv, Arc::new(Shot::new(synthetic_image(480, 240))), None).expect("chat abierto");
+        unsafe {
+            let _ = SetWindowPos(hwnd, None, -2000, -2000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        drain_queue();
+        let (hwnd, view, btn) = test_with(|c| (c.hwnd, c.view, c.sel_btn)).expect("hijos del chat");
+        let end = text_end(view);
+        let text = text_range(view, CHARRANGE { cpMin: 0, cpMax: end });
+        let at = text.find("objetivo").unwrap_or_else(|| panic!("objetivo no esta en {text:?}"));
+        let range = CHARRANGE {
+            cpMin: text[..at].encode_utf16().count() as i32,
+            cpMax: text[..at + "objetivo".len()].encode_utf16().count() as i32,
+        };
+        let _ = send(view, EM_EXSETSEL, 0, &range as *const _ as isize);
+        let dpi = dpi_of(hwnd);
+        let anchor = char_pos(view, range.cpMax - 1);
+        assert!(anchor.x > scale(200, dpi) / 2, "precondicion: la palabra no esta lejos del borde: {anchor:?} dpi {dpi}");
+        assert!(unsafe { place_selection_button(hwnd, view, btn, range) }, "el boton debe colocarse junto a la palabra");
+        let v = areas(hwnd).view;
+        let r = btn_client_rect(hwnd, btn);
+        assert!(r.left >= v.left && r.top >= v.top && r.right <= v.right && r.bottom <= v.bottom, "boton fuera de la vista: {r:?} vista {v:?}");
+        assert!(r.left > v.left, "boton en la esquina superior izquierda: {r:?} vista {v:?}");
+        assert!(((r.left + r.right) / 2 - (anchor.x + v.left)).abs() <= 2, "boton centrado en {anchor:?} vista {v:?}: {r:?}");
+        destroy_current();
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn place_selection_button_usa_la_reserva_cuando_el_final_no_se_ve() {
+        let (data_dir, _lock) = test_data_dir("place-btn-reserva");
+        let long = (1..=80).map(|i| format!("Linea numero {i} de una respuesta bastante larga")).collect::<Vec<_>>().join("\n");
+        let mut conv = Conversation::new();
+        conv.messages = vec![msg("assistant", &long, Vec::new())];
+        let hwnd = open(HWND::default(), conv, Arc::new(Shot::new(synthetic_image(480, 240))), None).expect("chat abierto");
+        unsafe {
+            let _ = SetWindowPos(hwnd, None, -2000, -2000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        drain_queue();
+        let (hwnd, view, btn) = test_with(|c| (c.hwnd, c.view, c.sel_btn)).expect("hijos del chat");
+        let end = text_end(view);
+        assert!(end > 0, "sin texto en la vista");
+        let range = CHARRANGE { cpMin: 0, cpMax: end };
+        let _ = send(view, EM_EXSETSEL, 0, &range as *const _ as isize);
+        send(view, WM_VSCROLL, SB_TOP.0 as usize, 0);
+        drain_queue();
+        let v = areas(hwnd).view;
+        let last = char_pos(view, end - 1);
+        assert_eq!(send(view, EM_GETFIRSTVISIBLELINE, 0, 0), 0, "la vista debe estar sin desplazar");
+        assert!(last.y >= v.bottom - v.top, "precondicion: el final debe estar fuera de la vista: y={} altura={}", last.y, v.bottom - v.top);
+        assert!(unsafe { place_selection_button(hwnd, view, btn, range) }, "el boton debe colocarse aunque el final no se vea");
+        let r = btn_client_rect(hwnd, btn);
+        assert!(r.left >= v.left && r.top >= v.top && r.right <= v.right && r.bottom <= v.bottom, "boton fuera de la vista: {r:?} vista {v:?}");
+        destroy_current();
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
     #[test]
     fn quote_text_uses_crlf_for_the_classic_edit() {
         assert_eq!(quote_text("uno\ndos", ""), "> uno\r\n> dos");

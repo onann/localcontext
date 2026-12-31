@@ -135,21 +135,20 @@ pub(super) fn selection_button_rect(anchor: POINT, line_bottom: i32, view: RECT,
 pub(super) unsafe fn place_selection_button(hwnd: HWND, view: HWND, btn: HWND, range: CHARRANGE) -> bool {
     let dpi = dpi_of(hwnd);
     let (bw, bh) = (scale(200, dpi), scale(28, dpi));
-    let mut pt = POINT::default();
     let cp = if range.cpMax > range.cpMin { range.cpMax - 1 } else { range.cpMin };
-    let _ = send(view, EM_POSFROMCHAR, cp as usize, &mut pt as *mut _ as isize);
+    let pt = char_pos(view, cp);
     let mut line_bottom = pt.y + scale(28, dpi);
     let line = send(view, EM_LINEFROMCHAR, cp as usize, 0);
     let count = send(view, EM_GETLINECOUNT, 0, 0);
     if line >= 0 && line + 1 < count {
         let next_start = send(view, EM_LINEINDEX, (line + 1) as usize, 0);
-        let mut next_pt = POINT::default();
-        if send(view, EM_POSFROMCHAR, next_start as usize, &mut next_pt as *mut _ as isize) != 0 {
-            line_bottom = next_pt.y;
+        if next_start >= 0 {
+            line_bottom = char_pos(view, next_start as i32).y;
         }
     }
     let v = areas(hwnd).view;
-    let Some(r) = selection_button_rect(pt, line_bottom, v, bw, bh, scale(6, dpi)) else {
+    let Some(r) = selection_button_rect(pt, line_bottom, v, bw, bh, scale(6, dpi))
+        .or_else(|| selection_button_rect(POINT { x: 0, y: 0 }, 0, v, bw, bh, scale(6, dpi))) else {
         return false;
     };
     let _ = SetWindowPos(btn, None, r.left, r.top, bw, bh, SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);

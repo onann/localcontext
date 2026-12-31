@@ -29,7 +29,7 @@ use windows::{
     },
 };
 
-pub const CLASS: PCWSTR = w!("LocalCompanionFind");
+pub const CLASS: PCWSTR = w!("LocalContextFind");
 const ID_EDIT: usize = 1;
 const ID_LIST: usize = 2;
 /// Alto lógico de una fila de la lista.
@@ -813,7 +813,7 @@ mod tests {
     }
     fn test_guard() -> TestGuard {
         unsafe {
-            let handle = windows::Win32::System::Threading::CreateMutexW(None, false, w!("LocalCompanionUiTestLock")).unwrap_or_default();
+            let handle = windows::Win32::System::Threading::CreateMutexW(None, false, w!("LocalContextUiTestLock")).unwrap_or_default();
             if !handle.0.is_null() {
                 let _ = windows::Win32::System::Threading::WaitForSingleObject(handle, windows::Win32::System::Threading::INFINITE);
             }
@@ -827,7 +827,7 @@ mod tests {
     }
     fn unique_data_dir() -> PathBuf {
         static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        std::env::temp_dir().join(format!("localcompanion-find-test-{}-{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::SeqCst)))
+        std::env::temp_dir().join(format!("localcontext-find-test-{}-{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::SeqCst)))
     }
     /// Carpeta temporal nueva y idioma fijado (nunca la real). La
     /// registra en el guardián para que la borre al terminar el test.
@@ -838,7 +838,7 @@ mod tests {
         let dir = unique_data_dir();
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("history")).unwrap();
-        std::env::set_var("LOCALCOMPANION_DATA", &dir);
+        std::env::set_var("LOCALCONTEXT_DATA", &dir);
         crate::i18n::set_from_config_value(lang);
         guard.dir.replace(Some(dir.clone()));
         dir

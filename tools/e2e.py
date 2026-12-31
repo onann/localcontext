@@ -784,8 +784,8 @@ try:
     check('búsqueda: la fila localizada es el id 7',bool(mi_find and mi_find.wID==ID_FIND),f'wID={mi_find.wID if mi_find else None}')
     if mwin and hmain_find and find_pos is not None and press_and_highlight(mwin,hmain_find,find_pos,u.GetMenuItemCount(hmain_find)+2):
         u.PostMessageW(mwin,WM_KEYDOWN,VK_RETURN,0)
-    find_h=wait(lambda:find_one('LocalCompanionFind'))
-    check('búsqueda: ventana LocalCompanionFind visible',bool(find_h) and u.IsWindowVisible(find_h),str(find_h))
+    find_h=wait(lambda:find_one('LocalContextFind'))
+    check('búsqueda: ventana LocalContextFind visible',bool(find_h) and u.IsWindowVisible(find_h),str(find_h))
     def find_edit():return next((c for c in children(find_h,'Edit') if c),None) if find_h else None
     def find_list():return next((c for c in children(find_h,'LISTBOX') if c),None) if find_h else None
     def find_status():return next((c for c in children(find_h,'STATIC') if c),None) if find_h else None

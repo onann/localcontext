@@ -35,7 +35,10 @@ Rust y Win32 nativo (crate `windows` 0.58).
 - `docs/ARNES.md`: qué es el arnés, cómo está hecho, cómo añadir modo/herramienta/caso, trazas y ciclo de mantenimiento.
 - `docs/BUSQUEDA-HISTORIAL.md`: qué busca, teclas, texto de la imagen (OCR) y privacidad de la búsqueda en el historial.
 - `src/util.rs`: constantes, mensajes `WM_APP_*` y helpers de Win32.
-- `build.rs`: incrusta icono y manifiesto sin `rc.exe` ni `windres`.
+- `build.rs`: incrusta icono, manifiesto y `VS_VERSIONINFO` (versión de `CARGO_PKG_VERSION`) sin `rc.exe` ni `windres`.
+- `installer/localcontext.iss`: instalador de Inno Setup 6 (solo usuario, x64, inglés/español/gallego), con `AppId` fijo y versión leída del `.exe`; `installer/Galician.isl`: traducción gallega descargada de la rama `is-6_7_3` de Inno Setup.
+- `tools/empaquetar.ps1`: compila en release con `--target-dir target\paquete`, genera el instalador, el ZIP portable y `SHA256SUMS.txt` en `target\paquete\salida`.
+- `docs/EMPAQUETAR.md`: requisitos, comando de empaquetado, cómo subir la versión y pruebas manuales de instalación.
 
 ## Compilar y probar
 
@@ -46,6 +49,13 @@ Windows. `Cargo.lock` se versiona.
 cargo test
 cargo clippy
 cargo build --release
+```
+
+Para empaquetar (instalador + ZIP portable + hashes, solo en
+`target\paquete`; no ejecuta el instalador):
+
+```powershell
+pwsh -ExecutionPolicy Bypass -File tools\empaquetar.ps1
 ```
 
 La prueba de interfaz, `python tools\e2e.py target\release\localcontext.exe`,

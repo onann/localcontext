@@ -3,7 +3,15 @@
 Los ajustes se guardan en `config.json`, dentro de la carpeta de datos.
 Por defecto es `%LOCALAPPDATA%\LocalContext`; la variable de entorno
 `LOCALCONTEXT_DATA` la cambia (por ejemplo, para pruebas, sin tocar los
-datos reales). La escritura es atómica: el contenido se escribe en un
+datos reales). Al arrancar, si la carpeta nueva no existe y sí existía
+`%LOCALAPPDATA%\LocalCompanion`, se mueve a la nueva antes de leer la
+configuración (sin sobrescribir ni borrar nada); si ya existía la nueva,
+se usa sin tocar la vieja, y si el movimiento falla se sigue usando la
+vieja en esa sesión. Con `LOCALCONTEXT_DATA` definida no se migra nada,
+y tampoco se migra si una LocalCompanion sigue en marcha: se avisa y se
+sale. El inicio con Windows se migra igual: si existía el valor Run
+`LocalCompanion`, se crea `LocalContext` con el exe actual y solo
+entonces se borra el viejo. La escritura es atómica: el contenido se escribe en un
 temporal de la misma carpeta y se renombra al destino, así que un corte a
 medias no deja un `config.json` corrupto.
 
@@ -33,7 +41,7 @@ defecto de la tabla.
 | `search_providers` | Proveedores de búsqueda (`tavily`, `firecrawl`, `camofox`), con `enabled` y en el orden elegido | Los tres activados, en ese orden |
 | `harness_trace` | Trazas JSON por línea de cada turno (arnés 4), sin claves ni imágenes | `false` |
 | `diagnostics_log` | Registro de diagnóstico `diagnostico.log` en la carpeta de datos: una línea JSON por turno con metadatos (modelo, si se envió imagen y su tamaño, método de captura, código HTTP y tiempos), sin capturas, textos reconocidos, preguntas, respuestas ni consultas | `false` |
-| `save_dir` | Carpeta por defecto de «Guardar»; vacía usa Imágenes de Windows + `LocalContext` | (vacía) |
+| `save_dir` | Carpeta por defecto de «Guardar»; vacía usa Imágenes de Windows + `LocalContext` (si ya existía Imágenes + `LocalCompanion`, se sigue usando esa sin mover fotos) | (vacía) |
 | `ui_language` | Idioma de la interfaz: `system` (sigue el de Windows), `es`, `en` o `gl`. Se cambia en Ajustes sin reiniciar | `system` |
 
 ## Notas

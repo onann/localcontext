@@ -60,11 +60,28 @@ pub fn effective_save_dir(cfg: &Config) -> PathBuf {
 
 pub fn default_save_dir() -> PathBuf {
     unsafe {
-        SHGetKnownFolderPath(&FOLDERID_Pictures, KNOWN_FOLDER_FLAG(0), None)
-            .map(pwstr_to_string)
-            .map(|s| PathBuf::from(s).join("LocalContext"))
-            .unwrap_or_else(|_| data_dir().join("LocalContext"))
+        match SHGetKnownFolderPath(&FOLDERID_Pictures, KNOWN_FOLDER_FLAG(0), None) {
+            Ok(p) => {
+                let pictures = pwstr_to_string(p);
+                choose_default_save_dir(Some(Path::new(&pictures)))
+            }
+            Err(_) => choose_default_save_dir(None),
+        }
     }
+}
+
+/// Carpeta por defecto de capturas: si ya existía `Imágenes\LocalCompanion`
+/// se sigue usando (sin mover fotos); en instalaciones nuevas se crea
+/// `Imágenes\LocalContext`. Sin carpeta de Imágenes, se usa la de datos.
+pub fn choose_default_save_dir(pictures: Option<&Path>) -> PathBuf {
+    if let Some(pictures) = pictures {
+        let legacy = pictures.join("LocalCompanion");
+        if legacy.is_dir() {
+            return legacy;
+        }
+        return pictures.join("LocalContext");
+    }
+    data_dir().join("LocalContext")
 }
 
 fn pwstr_to_string(p: PWSTR) -> String {
@@ -331,6 +348,23 @@ mod tests {
         fs::write(&file, b"x").unwrap();
         assert!(write_unique_png(&file, "Captura.png", b"1").is_err());
         let _ = fs::remove_file(&file);
+    }
+
+    #[test]
+    fn choose_default_save_dir_hereda_la_carpeta_vieja_si_existe() {
+        let root = std::env::temp_dir().join(format!("lc-pics-vieja-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("LocalCompanion")).unwrap();
+        assert_eq!(choose_default_save_dir(Some(&root)), root.join("LocalCompanion"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn choose_default_save_dir_usa_localcontext_sin_carpeta_vieja() {
+        let root = std::env::temp_dir().join(format!("lc-pics-nueva-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        assert_eq!(choose_default_save_dir(Some(&root)), root.join("LocalContext"));
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

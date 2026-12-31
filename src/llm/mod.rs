@@ -1803,6 +1803,9 @@ mod tests {
         assert_eq!(events, vec!["vision_off_no_text:test:Some(true)"], "{events:?}");
         assert!(chat.requests.lock().unwrap().is_empty());
         let _guards = answer_guard();
+        // La primera fase soltó el cerrojo: otro test pudo cambiar la
+        // variable en el hueco. Se repone bajo cerrojo antes de cargar.
+        std::env::set_var("LOCALCONTEXT_DATA", &data);
         enable_vision().unwrap();
         let mut reloaded = Config::load();
         assert!(reloaded.use_vision);

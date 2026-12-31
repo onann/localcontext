@@ -63,6 +63,14 @@ fn main() {
         std::process::exit(hdr_helper::run_probe(&args[pos + 1..]));
     }
     unsafe {
+        // Antes de leer la configuración (y de migrar la carpeta de datos):
+        // si hay una LocalCompanion en marcha, avisar y salir sin migrar.
+        if std::env::var_os("LOCALCONTEXT_DATA").is_none() && legacy_instance_running() {
+            i18n::set_from_config_value("system");
+            let msg = wide(i18n::t_current(i18n::Key::LegacyInstanceRunning));
+            let _ = MessageBoxW(None, PCWSTR(msg.as_ptr()), w!("LocalContext"), MB_OK | MB_ICONWARNING);
+            return;
+        }
         let test = std::env::var_os("LOCALCONTEXT_DATA").is_some();
         let title = if test { w!("LocalContext-test") } else { w!("LocalContext") };
         let _mutex = CreateMutexW(None, false, title);
@@ -75,6 +83,12 @@ fn main() {
             }
             return;
         }
+        if std::env::var_os("LOCALCONTEXT_DATA").is_none() {
+            migrate_autostart();
+        }
+        // Única migración de datos de la sesión, antes de leer la
+        // configuración o de purgar el historial.
+        config::migrate_data_dir_on_startup();
         history::purge();
         i18n::set_from_config_value(&Config::load().ui_language);
 
@@ -185,16 +199,78 @@ unsafe fn capture(hwnd: HWND) {
     overlay::open(hwnd);
 }
 
+fn run_value_exists(name: PCWSTR) -> bool {
+    unsafe { RegGetValueW(HKEY_CURRENT_USER, RUN_KEY, name, RRF_RT_REG_SZ, None, None, None).is_ok() }
+}
+
+unsafe fn set_run_value(name: PCWSTR, exe: &std::path::Path) -> bool {
+    let v = wide(&format!("\"{}\"", exe.display()));
+    RegSetKeyValueW(HKEY_CURRENT_USER, RUN_KEY, name, REG_SZ.0, Some(v.as_ptr() as _), (v.len() * 2) as u32).is_ok()
+}
+
+unsafe fn delete_run_value(name: PCWSTR) {
+    let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, name);
+}
+
 fn autostart_enabled() -> bool {
-    unsafe { RegGetValueW(HKEY_CURRENT_USER, RUN_KEY, w!("LocalContext"), RRF_RT_REG_SZ, None, None, None).is_ok() }
+    run_value_exists(w!("LocalContext"))
 }
 
 unsafe fn toggle_autostart() {
     if autostart_enabled() {
-        let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, w!("LocalContext"));
+        delete_run_value(w!("LocalContext"));
     } else if let Ok(exe) = std::env::current_exe() {
-        let v = wide(&format!("\"{}\"", exe.display()));
-        let _ = RegSetKeyValueW(HKEY_CURRENT_USER, RUN_KEY, w!("LocalContext"), REG_SZ.0, Some(v.as_ptr() as _), (v.len() * 2) as u32);
+        let _ = set_run_value(w!("LocalContext"), &exe);
+    }
+}
+
+/// Si LocalCompanion (mutex o ventana) sigue en marcha, la migración de
+/// datos y de inicio con Windows no debe hacerse en esta sesión.
+unsafe fn legacy_instance_running() -> bool {
+    let result = CreateMutexW(None, false, w!("LocalCompanion"));
+    if GetLastError() == ERROR_ALREADY_EXISTS {
+        if let Ok(handle) = result {
+            let _ = CloseHandle(handle);
+        }
+        return true;
+    }
+    if let Ok(handle) = result {
+        let _ = CloseHandle(handle);
+    }
+    FindWindowW(w!("LocalCompanionMain"), w!("LocalCompanion"))
+        .map(|h| !h.0.is_null())
+        .unwrap_or(false)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum AutostartMigration {
+    Skip,
+    CreateThenDeleteLegacy,
+    DeleteLegacy,
+}
+
+fn plan_autostart_migration(legacy_exists: bool, current_exists: bool) -> AutostartMigration {
+    match (legacy_exists, current_exists) {
+        (false, _) => AutostartMigration::Skip,
+        (true, false) => AutostartMigration::CreateThenDeleteLegacy,
+        (true, true) => AutostartMigration::DeleteLegacy,
+    }
+}
+
+/// Migra el inicio con Windows de LocalCompanion a LocalContext: crea el
+/// valor nuevo con el exe actual y solo entonces borra el viejo. Sin valor
+/// viejo no se activa ningún inicio automático.
+unsafe fn migrate_autostart() {
+    match plan_autostart_migration(run_value_exists(w!("LocalCompanion")), autostart_enabled()) {
+        AutostartMigration::Skip => {}
+        AutostartMigration::CreateThenDeleteLegacy => {
+            if let Ok(exe) = std::env::current_exe() {
+                if set_run_value(w!("LocalContext"), &exe) {
+                    delete_run_value(w!("LocalCompanion"));
+                }
+            }
+        }
+        AutostartMigration::DeleteLegacy => delete_run_value(w!("LocalCompanion")),
     }
 }
 
@@ -334,5 +410,18 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             _ => {}
         }
         DefWindowProcW(hwnd, msg, wp, lp)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plan_autostart_migration_solo_actua_si_hay_valor_viejo() {
+        assert_eq!(plan_autostart_migration(false, false), AutostartMigration::Skip);
+        assert_eq!(plan_autostart_migration(false, true), AutostartMigration::Skip);
+        assert_eq!(plan_autostart_migration(true, false), AutostartMigration::CreateThenDeleteLegacy);
+        assert_eq!(plan_autostart_migration(true, true), AutostartMigration::DeleteLegacy);
     }
 }

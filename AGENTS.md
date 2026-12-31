@@ -10,7 +10,7 @@ Rust y Win32 nativo (crate `windows` 0.58).
 ## Módulos
 
 - `src/main.rs`: ventana oculta, bandeja, mensajes, hotkey, temporizadores e inicio con Windows.
-- `src/menu.rs`: menú de la bandeja owner-drawn (`MF_OWNERDRAW`/`WM_DRAWITEM`), cabecera con visión desde datos ya guardados, submenú de pantalla completa por pantalla.
+- `src/menu.rs`: menú de la bandeja owner-drawn (`MF_OWNERDRAW`/`WM_DRAWITEM`), cabecera con visión desde datos ya guardados, submenú de pantalla completa por pantalla y submenú de historial (conversaciones, buscar y borrar).
 - `src/monitors.rs`: enumeración de pantallas (`EnumDisplayMonitors`), orden de izquierda a derecha y de arriba abajo, ids y resolución de la captura de pantalla completa; si la pantalla elegida desaparece antes de capturar, no se captura nada.
 - `src/theme.rs`: paleta oscura compartida y dibujo (rectángulos redondeados, iconos Fluent) de chat, ajustes y menú.
 - `src/chat.rs`: ventana de conversación, envío de peticiones al modelo, fila Guardar/Guardar como…/Copiar sobre la foto y menú contextual sobre la miniatura.

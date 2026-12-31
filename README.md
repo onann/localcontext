@@ -66,7 +66,7 @@ From the tray menu, **Open consultations** lists the open ones so you can bring 
 
 ## Search history
 
-From the tray menu, **Search history…**, just below **History**, opens a search over every saved conversation from the last 7 days. It looks in the AI answers, the text read from the image and your written questions. Case and accents do not matter, `ñ` counts as `n`, and with several words all of them must appear, in any order. Arrow keys move the selection without leaving the box, Enter (or double click) opens the conversation, Tab moves between the box and the list, and Esc closes the search.
+In the **History** submenu of the tray menu, **Search history…**, just above **Delete history…**, opens a search over every saved conversation from the last 7 days. It looks in the AI answers, the text read from the image and your written questions. Case and accents do not matter, `ñ` counts as `n`, and with several words all of them must appear, in any order. Arrow keys move the selection without leaving the box, Enter (or double click) opens the conversation, Tab moves between the box and the list, and Esc closes the search.
 
 ## Use cases
 

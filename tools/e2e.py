@@ -61,7 +61,7 @@ BM_GETCHECK=240;BM_SETCHECK=241;BM_CLICK=245
 PW_RENDERFULLCONTENT=2
 VK_DOWN=40;VK_ESCAPE=27;VK_LEFT=37;VK_RETURN=13;VK_RIGHT=39;VK_SHIFT=16;VK_UP=38
 SM_CXSCREEN=0;SM_CYSCREEN=1;SM_CXVIRTUALSCREEN=78;SM_CYVIRTUALSCREEN=79;SM_XVIRTUALSCREEN=76;SM_YVIRTUALSCREEN=77
-ID_CHECK=21;ID_SEND=10;ID_TRANSLATE=14;ID_SAVE=20;ID_SAVE_AS=21;ID_COPY_CAPTURE=22;ID_SELECT_TEXT=24;ID_TEXT_BACK=25;ID_TEXT_COPY_ALL=26;ID_TEXT_STOP=28;ID_DIAG_ON=24;ID_DIAG_OPEN=25;ID_CLOSE_ALL=6;ID_FIND=7;ID_SETTINGS=2;ID_FULLSCREEN=300;ID_FULLSCREEN_MONITORS_BASE=301
+ID_CHECK=21;ID_SEND=10;ID_TRANSLATE=14;ID_SAVE=20;ID_SAVE_AS=21;ID_COPY_CAPTURE=22;ID_SELECT_TEXT=24;ID_TEXT_BACK=25;ID_TEXT_COPY_ALL=26;ID_TEXT_STOP=28;ID_DIAG_ON=24;ID_DIAG_OPEN=25;ID_CLOSE_ALL=6;ID_FIND=7;ID_CLEAR=4;ID_SETTINGS=2;ID_FULLSCREEN=300;ID_FULLSCREEN_MONITORS_BASE=301
 GW_OWNER=4;GW_CHILD=5;IDOK=1;IDCANCEL=2;GWL_STYLE=-16;GWLP_ID=-12
 WS_POPUP=0x80000000;WS_VISIBLE=0x10000000;WS_CHILD=0x40000000;WS_EX_TOOLWINDOW=0x00000080;WS_VSCROLL=0x200000
 BS_AUTOCHECKBOX=3;BS_TYPEMASK=0xF
@@ -771,19 +771,37 @@ try:
                     u.PostMessageW(sub_win,WM_KEYDOWN,VK_RETURN,0)
                     check('retomar desde historial',wait(vis) and 'Seat' in view(),view() if vis() else 'chat no visible')
                     conf('vis');n=len(reqs);ask('sigue');check('continuar retomada',wait(lambda:len(reqs)>n and idle()) and isinstance(reqs[n]['messages'][1]['content'],list))
-    # Búsqueda en el historial: «Buscar en el historial…» (id 7, fila 4).
+    # Búsqueda en el historial: «Buscar en el historial…» (id 7) en el submenú de Historial.
     u.PostMessageW(main,WM_APP_TRAY,0,0x205);time.sleep(.6)
     wins=wait(lambda:menu_windows() or None);mwin=wins[0] if wins else None
     check('búsqueda: menú de la bandeja abierto',bool(mwin))
     hmain_find=u.SendMessageW(mwin,MN_GETHMENU,0,0) if mwin else 0
     check('búsqueda: MN_GETHMENU devuelve el menú',bool(hmain_find),str(hmain_find))
-    find_pos=menu_pos_by_id(hmain_find,ID_FIND) if hmain_find else None
-    rb=u.SendMessageW(main,WM_MENUCHAR,ord('b'),hmain_find) if hmain_find else 0
-    check('búsqueda: WM_MENUCHAR B devuelve la posición 4',bool(hmain_find) and rb>>16==MNC_EXECUTE and rb&0xffff==4,hex(rb))
-    mi_find=menu_info(hmain_find,find_pos) if find_pos is not None else None
+    popup_find=submenu_pos_by_child_id(hmain_find,ID_FIND) if hmain_find else None
+    check('búsqueda: submenú de Historial localizado por MIIM_SUBMENU',popup_find is not None,f'popup={popup_find}')
+    rb_main=u.SendMessageW(main,WM_MENUCHAR,ord('b'),hmain_find) if hmain_find else 0
+    check('búsqueda: WM_MENUCHAR B no devuelve nada en el menú principal',rb_main==0,hex(rb_main))
+    mi_popup=menu_info(hmain_find,popup_find) if popup_find is not None else None
+    hsub_find=mi_popup.hSubMenu if mi_popup else 0
+    check('búsqueda: GetMenuItemInfoW devuelve hSubMenu',bool(hsub_find),str(hsub_find))
+    find_pos=menu_pos_by_id(hsub_find,ID_FIND) if hsub_find else None
+    rb=u.SendMessageW(main,WM_MENUCHAR,ord('b'),hsub_find) if hsub_find else 0
+    check('búsqueda: WM_MENUCHAR B devuelve la posición de Buscar en el submenú',bool(hsub_find) and find_pos is not None and rb>>16==MNC_EXECUTE and rb&0xffff==find_pos,hex(rb))
+    mi_find=menu_info(hsub_find,find_pos) if find_pos is not None else None
     check('búsqueda: la fila localizada es el id 7',bool(mi_find and mi_find.wID==ID_FIND),f'wID={mi_find.wID if mi_find else None}')
-    if mwin and hmain_find and find_pos is not None and press_and_highlight(mwin,hmain_find,find_pos,u.GetMenuItemCount(hmain_find)+2):
-        u.PostMessageW(mwin,WM_KEYDOWN,VK_RETURN,0)
+    mi_next=menu_info(hsub_find,find_pos+1) if find_pos is not None else None
+    check('búsqueda: Buscar va justo antes de Borrar en el submenú',bool(mi_next and mi_next.wID==ID_CLEAR),f'siguiente={mi_next.wID if mi_next else None}')
+    if mwin and hmain_find and hsub_find and find_pos is not None and popup_find is not None:
+        nav_find=press_and_highlight(mwin,hmain_find,popup_find,u.GetMenuItemCount(hmain_find)+2)
+        check('búsqueda: navegación al submenú de historial por MFS_HILITE',nav_find,f'hilite={highlighted_pos(hmain_find)} popup={popup_find}')
+        if nav_find:
+            u.PostMessageW(mwin,WM_KEYDOWN,VK_RIGHT,0);time.sleep(.4)
+            sub_win_find=wait(lambda:next((w for w in menu_windows() if w!=mwin),None),t=3)
+            check('búsqueda: submenú abierto',bool(sub_win_find),f'ventanas={menu_windows()}')
+            if sub_win_find:
+                nav_find2=press_and_highlight(sub_win_find,hsub_find,find_pos,u.GetMenuItemCount(hsub_find)+2)
+                check('búsqueda: navegación a Buscar en el submenú por MFS_HILITE',nav_find2,f'hilite={highlighted_pos(hsub_find)} objetivo={find_pos}')
+                if nav_find2:u.PostMessageW(sub_win_find,WM_KEYDOWN,VK_RETURN,0)
     find_h=wait(lambda:find_one('LocalContextFind'))
     check('búsqueda: ventana LocalContextFind visible',bool(find_h) and u.IsWindowVisible(find_h),str(find_h))
     def find_edit():return next((c for c in children(find_h,'Edit') if c),None) if find_h else None

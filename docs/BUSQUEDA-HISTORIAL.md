@@ -6,8 +6,9 @@ que se recuerda y volver a abrirla.
 
 ## Qué hace
 
-- Se abre desde el menú de la bandeja, en «Buscar en el historial…»,
-  justo debajo de «Historial». Tiene letra de acceso como el resto.
+- Se abre desde el submenú «Historial» del menú de la bandeja, en
+  «Buscar en el historial…», justo encima de «Borrar historial…».
+  Tiene letra de acceso como el resto.
 - Usa una ventana propia y única. Si ya está abierta, vuelve al frente.
 - Busca mientras se escribe, en todas las conversaciones guardadas y no
   solo en las 25 del submenú. Con la caja vacía las enseña todas.

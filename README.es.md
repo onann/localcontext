@@ -66,7 +66,7 @@ En el menú de la bandeja, «Consultas abiertas» lista las abiertas para traer 
 
 ## Buscar en el historial
 
-En el menú de la bandeja, «Buscar en el historial…», justo debajo de «Historial», abre una búsqueda en todas las conversaciones guardadas de los últimos 7 días. Mira en las respuestas de la IA, en el texto leído de la imagen y en tus preguntas escritas. No importan mayúsculas ni tildes, `ñ` vale por `n`, y con varias palabras tienen que estar todas, en cualquier orden. Las flechas mueven la selección sin salir de la caja, Intro (o doble clic) abre la conversación, Tab pasa entre la caja y la lista, y Esc cierra la búsqueda.
+En el submenú «Historial» del menú de la bandeja, «Buscar en el historial…», justo encima de «Borrar historial…», abre una búsqueda en todas las conversaciones guardadas de los últimos 7 días. Mira en las respuestas de la IA, en el texto leído de la imagen y en tus preguntas escritas. No importan mayúsculas ni tildes, `ñ` vale por `n`, y con varias palabras tienen que estar todas, en cualquier orden. Las flechas mueven la selección sin salir de la caja, Intro (o doble clic) abre la conversación, Tab pasa entre la caja y la lista, y Esc cierra la búsqueda.
 
 ## Casos de uso
 

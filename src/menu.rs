@@ -196,7 +196,6 @@ pub fn test_rows() -> Vec<Row> {
         Row::Capture { hotkey: "Ctrl+Shift+Space".into() },
         Row::FullScreenSingle,
         Row::HistoryPopup,
-        Row::Find,
         Row::OpenPopup,
         Row::Separator,
         Row::Settings,
@@ -212,6 +211,7 @@ pub fn test_history_rows() -> Vec<Row> {
         Row::History { title: "Conversación ficticia con un título bastante largo".into(), time: "28/12 19:40".into() },
         Row::History { title: "Segunda captura de prueba".into(), time: "27/12 10:15".into() },
         Row::Separator,
+        Row::Find,
         Row::Clear,
     ]
 }
@@ -308,7 +308,6 @@ pub fn build(owner: HWND, convs: &[Conversation], open_convs: &[Conversation], a
             Row::Capture { hotkey: hotkey.to_string() },
             if monitors.len() >= 2 { Row::FullScreenPopup } else { Row::FullScreenSingle },
             Row::HistoryPopup,
-            Row::Find,
             Row::OpenPopup,
             Row::Separator,
             Row::Settings,
@@ -324,6 +323,7 @@ pub fn build(owner: HWND, convs: &[Conversation], open_convs: &[Conversation], a
             sub_rows.push(Row::HistoryEmpty);
         } else {
             sub_rows.push(Row::Separator);
+            sub_rows.push(Row::Find);
             sub_rows.push(Row::Clear);
         }
         let mut open_rows: Vec<Row> = Vec::new();
@@ -557,7 +557,7 @@ fn access_key(row: &Row) -> Option<char> {
         Row::CloseAll => Some(if lang == LanguageCode::Gl { 'P' } else { 'C' }),
         Row::Settings => Some(if lang == LanguageCode::En { 'T' } else { 'A' }),
         Row::Autostart { .. } => Some(if lang == LanguageCode::En { 'W' } else { 'I' }),
-        Row::Clear => Some(if lang == LanguageCode::En { 'D' } else { 'B' }),
+        Row::Clear => Some(if lang == LanguageCode::En { 'D' } else { 'O' }),
         Row::Exit => Some(match lang {
             LanguageCode::En => 'E',
             LanguageCode::Gl => 'r',
@@ -900,12 +900,13 @@ mod tests {
         assert_eq!(menu_char(WPARAM('s' as usize), LPARAM(main.0 as isize)), LRESULT(((MNC_EXECUTE << 16) | 1) as isize));
         assert_eq!(menu_char(WPARAM('p' as usize), LPARAM(main.0 as isize)), LRESULT(((MNC_EXECUTE << 16) | 2) as isize));
         assert_eq!(menu_char(WPARAM('h' as usize), LPARAM(main.0 as isize)), LRESULT(((MNC_EXECUTE << 16) | 3) as isize));
-        assert_eq!(menu_char(WPARAM('b' as usize), LPARAM(main.0 as isize)), LRESULT(((MNC_EXECUTE << 16) | 4) as isize));
-        assert_eq!(menu_char(WPARAM('c' as usize), LPARAM(main.0 as isize)), LRESULT(((MNC_EXECUTE << 16) | 5) as isize));
-        assert_eq!(menu_char(WPARAM('a' as usize), LPARAM(main.0 as isize)), LRESULT(((MNC_EXECUTE << 16) | 7) as isize));
-        assert_eq!(menu_char(WPARAM('i' as usize), LPARAM(main.0 as isize)), LRESULT(((MNC_EXECUTE << 16) | 8) as isize));
-        assert_eq!(menu_char(WPARAM('l' as usize), LPARAM(main.0 as isize)), LRESULT(((MNC_EXECUTE << 16) | 10) as isize));
+        assert_eq!(menu_char(WPARAM('b' as usize), LPARAM(main.0 as isize)), LRESULT(0));
+        assert_eq!(menu_char(WPARAM('c' as usize), LPARAM(main.0 as isize)), LRESULT(((MNC_EXECUTE << 16) | 4) as isize));
+        assert_eq!(menu_char(WPARAM('a' as usize), LPARAM(main.0 as isize)), LRESULT(((MNC_EXECUTE << 16) | 6) as isize));
+        assert_eq!(menu_char(WPARAM('i' as usize), LPARAM(main.0 as isize)), LRESULT(((MNC_EXECUTE << 16) | 7) as isize));
+        assert_eq!(menu_char(WPARAM('l' as usize), LPARAM(main.0 as isize)), LRESULT(((MNC_EXECUTE << 16) | 9) as isize));
         assert_eq!(menu_char(WPARAM('b' as usize), LPARAM(sub.0 as isize)), LRESULT(((MNC_EXECUTE << 16) | 3) as isize));
+        assert_eq!(menu_char(WPARAM('o' as usize), LPARAM(sub.0 as isize)), LRESULT(((MNC_EXECUTE << 16) | 4) as isize));
         assert_eq!(menu_char(WPARAM('z' as usize), LPARAM(main.0 as isize)), LRESULT(0));
         assert_eq!(menu_char(WPARAM('h' as usize), LPARAM(0)), LRESULT(0));
         clear();
@@ -1048,20 +1049,99 @@ mod tests {
     }
 
     #[test]
+    fn build_pone_buscar_en_el_submenu_historial() {
+        let _lock = crate::config::TEST_DATA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::i18n::set_from_config_value("es");
+        let conv = Conversation {
+            id: "1".into(),
+            updated: 1_700_000_000,
+            ocr: None,
+            messages: vec![crate::history::Message {
+                role: "assistant".into(),
+                text: "Conversación ficticia".into(),
+                auto: false,
+                sources: vec![],
+                direct: false,
+            }],
+        };
+        let menus = build(HWND::default(), &[conv], &[], true, "Ctrl+Shift+Space");
+        assert!(!menus.0.0.is_null(), "build no creó el menú principal");
+        assert!(!menus.2.0.is_null(), "build no creó el submenú de historial");
+        let all = rows();
+        let ranges = RANGES.with_borrow(|r| r.clone());
+        assert_eq!(ranges.len(), 4);
+        let main = &all[ranges[0].1..ranges[0].2];
+        assert!(main.iter().any(|r| matches!(r, Row::HistoryPopup)));
+        assert!(!main.iter().any(|r| matches!(r, Row::Find | Row::Clear)), "Buscar y Borrar no van en el menú principal: {main:?}");
+        let sub = &all[ranges[2].1..ranges[2].2];
+        assert!(matches!(sub.first(), Some(Row::History { .. })), "el submenú empieza por la conversación: {sub:?}");
+        let (Some(find_pos), Some(clear_pos)) = (
+            sub.iter().position(|r| matches!(r, Row::Find)),
+            sub.iter().position(|r| matches!(r, Row::Clear)),
+        ) else {
+            panic!("Buscar o Borrar ausentes en el submenú: {sub:?}");
+        };
+        assert!(matches!(find_pos.checked_sub(1).and_then(|i| sub.get(i)), Some(Row::Separator)), "Buscar va tras el separador: {sub:?}");
+        assert_eq!(find_pos + 1, clear_pos, "Buscar debe ir justo antes de Borrar: {sub:?}");
+        unsafe {
+            for m in [menus.0, menus.1, menus.2, menus.3] {
+                if !m.0.is_null() {
+                    let _ = DestroyMenu(m);
+                }
+            }
+        }
+        let empty = build(HWND::default(), &[], &[], false, "Ctrl+Shift+Space");
+        let all = rows();
+        let ranges = RANGES.with_borrow(|r| r.clone());
+        let sub = &all[ranges[2].1..ranges[2].2];
+        assert_eq!(sub.len(), 1, "con historial vacío el submenú solo enseña HistoryEmpty: {sub:?}");
+        assert!(matches!(sub[0], Row::HistoryEmpty));
+        assert!(!sub.iter().any(|r| matches!(r, Row::Find | Row::Clear)));
+        unsafe {
+            for m in [empty.0, empty.1, empty.2, empty.3] {
+                if !m.0.is_null() {
+                    let _ = DestroyMenu(m);
+                }
+            }
+        }
+        crate::i18n::set_from_config_value("es");
+        clear();
+    }
+
+    #[test]
+    fn find_y_clear_no_comparten_letra_de_acceso() {
+        let _lock = crate::config::TEST_DATA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for lang in ["es", "en", "gl"] {
+            crate::i18n::set_from_config_value(lang);
+            let find = access_key(&Row::Find).expect("Buscar sin letra de acceso");
+            let clear = access_key(&Row::Clear).expect("Borrar sin letra de acceso");
+            assert_ne!(
+                find.to_ascii_lowercase(),
+                clear.to_ascii_lowercase(),
+                "{lang}: Buscar «{find}» y Borrar «{clear}» comparten letra de acceso"
+            );
+        }
+        crate::i18n::set_from_config_value("es");
+    }
+
+    #[test]
     fn mnemonicos_unicos_por_menu_e_idioma() {
         let _lock = crate::config::TEST_DATA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         use crate::i18n::Key;
-        let main: [(Row, Key); 8] = [
+        let main: [(Row, Key); 7] = [
             (Row::Capture { hotkey: String::new() }, Key::SelectAreaRow),
             (Row::FullScreenSingle, Key::FullScreen),
             (Row::HistoryPopup, Key::HistoryTitle),
-            (Row::Find, Key::FindEllipsis),
             (Row::OpenPopup, Key::OpenTitle),
             (Row::Settings, Key::SettingsEllipsis),
             (Row::Autostart { on: false }, Key::Autostart),
             (Row::Exit, Key::Exit),
         ];
-        let sub: [(Row, Key); 2] = [(Row::Clear, Key::ClearHistoryEllipsis), (Row::CloseAll, Key::CloseAll)];
+        let sub: [(Row, Key); 3] = [
+            (Row::Find, Key::FindEllipsis),
+            (Row::Clear, Key::ClearHistoryEllipsis),
+            (Row::CloseAll, Key::CloseAll),
+        ];
         for lang in ["es", "en", "gl"] {
             crate::i18n::set_from_config_value(lang);
             for menu in [&main[..], &sub[..]] {

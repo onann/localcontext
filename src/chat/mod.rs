@@ -194,8 +194,9 @@ struct ChatSnapshot {
     maximized: bool,
 }
 
+/// Ventana auxiliar visible (Ajustes o búsqueda) oculta para capturar.
 #[derive(Clone, Copy)]
-struct SettingsSnapshot {
+struct ToolSnapshot {
     hwnd: HWND,
     rect: RECT,
     maximized: bool,
@@ -203,11 +204,11 @@ struct SettingsSnapshot {
 
 struct CaptureSnapshot {
     chats: Vec<ChatSnapshot>,
-    settings: Option<SettingsSnapshot>,
+    tools: Vec<ToolSnapshot>,
     foreground: HWND,
-    /// Todos los ocultados (chats y Ajustes) de arriba a abajo según
-    /// el orden Z real con el que se ocultan, para restaurarlos en ese
-    /// orden y no en el de creación ni de uso.
+    /// Todos los ocultados (chats y ventanas auxiliares) de arriba a
+    /// abajo según el orden Z real con el que se ocultan, para
+    /// restaurarlos en ese orden y no en el de creación ni de uso.
     z: Vec<HWND>,
 }
 
@@ -224,8 +225,8 @@ thread_local! {
     static SHARED_FONTS: RefCell<SharedFonts> = RefCell::new(SharedFonts::new());
     /// Rectángulo de la ventana al destruirla, para reaplicarlo al crearla.
     static SAVED_RECT: RefCell<Option<RECT>> = const { RefCell::new(None) };
-    /// Foto de las ventanas ocultadas para capturar (chats y Ajustes),
-    /// con el foco previo: se restaura siempre al terminar la captura.
+    /// Foto de las ventanas ocultadas para capturar (chats y ventanas
+    /// auxiliares), con el foco previo: se restaura siempre al terminar.
     static CAPTURE_SNAPSHOT: RefCell<Option<CaptureSnapshot>> = const { RefCell::new(None) };
     /// Borradores sin enviar por conversación, al cerrar la ventana.
     static DRAFTS: RefCell<Vec<(String, String)>> = const { RefCell::new(Vec::new()) };
@@ -426,8 +427,8 @@ pub fn stop_all() {
 /// «Borrar historial»: corta y destruye todas las ventanas, para que
 /// ninguna conserve en memoria una conversación ya borrada del disco.
 pub fn forget() {
-    // Primero restaura lo ocultado para capturar (Ajustes y chats): si
-    // la foto se borrara sin restaurar, Ajustes no volvería nunca.
+    // Primero restaura lo ocultado para capturar (ventanas auxiliares
+    // y chats): si la foto se borrara sin restaurar, no volverían nunca.
     // Sin foto no hace nada; con foto, los chats restaurados se
     // destruyen abajo y Ajustes queda visible.
     let _ = restore_after_capture(false);
@@ -1749,6 +1750,66 @@ mod tests {
         assert!(unsafe { IsWindowVisible(settings).as_bool() }, "forget restaura Ajustes antes de destruir los chats");
         assert!(all_hwnds().is_empty(), "los chats se destruyen");
         unsafe { let _ = DestroyWindow(settings); }
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn ocultar_y_restaurar_busqueda_para_capturar() {
+        let (data_dir, _lock) = test_data_dir("find-hide");
+        crate::find_window::open(HWND::default());
+        let find = crate::find_window::window();
+        assert!(!find.0.is_null(), "búsqueda abierta");
+        unsafe {
+            let _ = SetWindowPos(find, None, -4000, -2000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        hide_for_capture();
+        assert!(!unsafe { IsWindowVisible(find).as_bool() }, "la búsqueda se oculta para capturar");
+        assert!(restore_after_capture(false), "había foto");
+        assert!(unsafe { IsWindowVisible(find).as_bool() }, "la búsqueda vuelve");
+        crate::find_window::close();
+        assert!(!unsafe { IsWindow(find) }.as_bool());
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn ocultar_y_restaurar_ajustes_y_busqueda_en_orden_z() {
+        let (data_dir, _lock) = test_data_dir("find-settings-z");
+        crate::settings::open(HWND::default());
+        let settings = crate::settings::window();
+        crate::find_window::open(HWND::default());
+        let find = crate::find_window::window();
+        assert!(!settings.0.is_null() && !find.0.is_null(), "Ajustes y búsqueda abiertos");
+        unsafe {
+            let _ = SetWindowPos(settings, None, -4000, -2000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            let _ = SetWindowPos(find, HWND_TOP, -4000, -2000, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+        let before = z_order_top_to_bottom(&[find, settings]);
+        assert_eq!(before, vec![find, settings], "la búsqueda queda por encima");
+        hide_for_capture();
+        assert!(!unsafe { IsWindowVisible(settings).as_bool() }, "Ajustes oculto");
+        assert!(!unsafe { IsWindowVisible(find).as_bool() }, "búsqueda oculta");
+        assert!(restore_after_capture(false), "había foto");
+        assert!(unsafe { IsWindowVisible(settings).as_bool() && IsWindowVisible(find).as_bool() }, "vuelven las dos");
+        assert_eq!(z_order_top_to_bottom(&[find, settings]), before, "vuelven en su orden Z");
+        crate::find_window::close();
+        unsafe { let _ = DestroyWindow(settings); }
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn restaurar_no_falla_si_busqueda_se_cierra_oculta() {
+        let (data_dir, _lock) = test_data_dir("find-hide-closed");
+        crate::find_window::open(HWND::default());
+        let find = crate::find_window::window();
+        unsafe {
+            let _ = SetWindowPos(find, None, -4000, -2000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        hide_for_capture();
+        assert!(!unsafe { IsWindowVisible(find).as_bool() }, "oculta para capturar");
+        unsafe { let _ = DestroyWindow(find); }
+        drain_queue();
+        assert!(restore_after_capture(false), "restaurar con la búsqueda cerrada no falla");
+        assert!(!unsafe { IsWindow(find) }.as_bool());
         let _ = std::fs::remove_dir_all(&data_dir);
     }
 

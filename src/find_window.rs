@@ -133,14 +133,10 @@ pub fn window() -> HWND {
     STATE.with_borrow(|s| s.as_ref().map(|s| s.hwnd).unwrap_or_default())
 }
 
-/// `#[allow(dead_code)]` solo hasta conectarla al menú.
-#[allow(dead_code)]
 pub fn open(owner: HWND) {
     open_impl(owner, None, false);
 }
 
-/// `#[allow(dead_code)]` solo hasta conectarla al menú.
-#[allow(dead_code)]
 pub fn close() {
     let hwnd = window();
     if !hwnd.0.is_null() {
@@ -150,14 +146,13 @@ pub fn close() {
     }
 }
 
-/// `#[allow(dead_code)]` solo hasta conectarla al menú.
-#[allow(dead_code)]
 pub fn config_changed() {
     let Some((hwnd, edit, list)) = STATE.with_borrow(|s| s.as_ref().map(|s| (s.hwnd, s.edit, s.list))) else { return };
     unsafe {
         set_text(hwnd, i18n::t_current(i18n::Key::FindTitle));
-        let cue = wide(i18n::t_current(i18n::Key::FindPlaceholder));
-        let _ = send(edit, EM_SETCUEBANNER, 1, cue.as_ptr() as isize);
+        // La caja vacía se pinta en `edit_proc`: invalidarla repinta
+        // el texto de guía en el idioma nuevo.
+        let _ = InvalidateRect(edit, None, true);
         let _ = InvalidateRect(hwnd, None, true);
         // Con WS_CLIPCHILDREN invalidar el padre no repinta los hijos:
         // sin esto las filas seguirían en el idioma anterior.
@@ -273,8 +268,6 @@ fn open_impl(owner: HWND, force_dpi: Option<u32>, offscreen: bool) {
         let _ = send(list, WM_SETFONT, font.0 as usize, 1);
         let _ = SetWindowTheme(list, w!("DarkMode_Explorer"), None);
         let _ = send(list, LB_SETITEMHEIGHT, 0, scale(ROW_H, dpi) as isize);
-        let cue = wide(i18n::t_current(i18n::Key::FindPlaceholder));
-        let _ = send(edit, EM_SETCUEBANNER, 1, cue.as_ptr() as isize);
         let _ = SetWindowSubclass(edit, Some(edit_proc), 1, 0);
         let _ = SetWindowSubclass(list, Some(list_proc), 2, 0);
         STATE.with_borrow_mut(|s| {
@@ -548,6 +541,22 @@ extern "system" fn edit_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, u_id: us
                 let _ = RemoveWindowSubclass(h, Some(edit_proc), u_id);
                 return DefSubclassProc(h, msg, wp, lp);
             }
+            WM_PAINT => {
+                let r = DefSubclassProc(h, msg, wp, lp);
+                if GetWindowTextLengthW(h) == 0 {
+                    let dc = GetDC(h);
+                    let old = SelectObject(dc, HGDIOBJ(send(h, WM_GETFONT, 0, 0) as *mut _));
+                    SetBkMode(dc, TRANSPARENT);
+                    SetTextColor(dc, theme::MUTED);
+                    let mut rc = RECT::default();
+                    let _ = GetClientRect(h, &mut rc);
+                    let mut t = wide(i18n::t_current(i18n::Key::FindPlaceholder));
+                    let _ = DrawTextW(dc, &mut t, &mut rc, DT_LEFT | DT_NOPREFIX);
+                    SelectObject(dc, old);
+                    ReleaseDC(h, dc);
+                }
+                return r;
+            }
             WM_KEYDOWN => match wp.0 as u16 {
                 k if k == VK_UP.0 || k == VK_DOWN.0 || k == VK_PRIOR.0 || k == VK_NEXT.0 => {
                     let (_, _, _, list) = state_hwnds();
@@ -684,6 +693,10 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 let notify = (wp.0 >> 16) as u32;
                 let (_, edit, _, list) = state_hwnds();
                 if notify == EN_CHANGE && lp.0 == edit.0 as isize {
+                    // Vacía <-> con texto: repintar entera para que el
+                    // texto de guía (pintado en `edit_proc`) aparezca o
+                    // desaparezca, no solo el carácter editado.
+                    let _ = InvalidateRect(edit, None, true);
                     refill(false);
                     return LRESULT(0);
                 }
@@ -782,9 +795,15 @@ mod tests {
         _inner: std::sync::MutexGuard<'static, ()>,
         _data: std::sync::MutexGuard<'static, ()>,
         handle: windows::Win32::Foundation::HANDLE,
+        /// Carpeta temporal creada por `setup`: el `Drop` la borra,
+        /// solo la de este test.
+        dir: std::cell::RefCell<Option<PathBuf>>,
     }
     impl Drop for TestGuard {
         fn drop(&mut self) {
+            if let Some(dir) = self.dir.take() {
+                let _ = std::fs::remove_dir_all(&dir);
+            }
             unsafe { let _ = windows::Win32::Foundation::CloseHandle(self.handle); }
         }
     }
@@ -798,6 +817,7 @@ mod tests {
                 _inner: LOCAL.lock().unwrap_or_else(|e| e.into_inner()),
                 _data: crate::config::TEST_DATA_LOCK.lock().unwrap_or_else(|e| e.into_inner()),
                 handle,
+                dir: std::cell::RefCell::new(None),
             }
         }
     }
@@ -805,13 +825,18 @@ mod tests {
         static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         std::env::temp_dir().join(format!("localcompanion-find-test-{}-{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::SeqCst)))
     }
-    /// Carpeta temporal nueva y idioma fijado (nunca la real).
-    fn setup(lang: &str) -> PathBuf {
+    /// Carpeta temporal nueva y idioma fijado (nunca la real). La
+    /// registra en el guardián para que la borre al terminar el test.
+    fn setup(guard: &TestGuard, lang: &str) -> PathBuf {
+        if let Some(prev) = guard.dir.take() {
+            let _ = std::fs::remove_dir_all(&prev);
+        }
         let dir = unique_data_dir();
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("history")).unwrap();
         std::env::set_var("LOCALCOMPANION_DATA", &dir);
         crate::i18n::set_from_config_value(lang);
+        guard.dir.replace(Some(dir.clone()));
         dir
     }
     fn msg(role: &str, text: &str, auto: bool) -> Message {
@@ -887,7 +912,7 @@ mod tests {
     #[test]
     fn carga_y_lista_mas_de_25() {
         let _guard = test_guard();
-        let dir = setup("es");
+        let dir = setup(&_guard, "es");
         for i in 0..30 {
             write_conv(&dir, &format!("c{i}"), 1_700_000_000 + i, Some("texto de la imagen"), vec![msg("assistant", &format!("Conversación {i} tema general"), false)]);
         }
@@ -901,7 +926,7 @@ mod tests {
     #[test]
     fn escribir_filtra_y_factura_con_tilde() {
         let _guard = test_guard();
-        let dir = setup("es");
+        let dir = setup(&_guard, "es");
         seed_tres(&dir);
         let hwnd = open_find(96);
         wait_loaded();
@@ -916,22 +941,68 @@ mod tests {
     #[test]
     fn flecha_abajo_mueve_la_seleccion() {
         let _guard = test_guard();
-        let dir = setup("es");
+        let dir = setup(&_guard, "es");
         seed_tres(&dir);
         let hwnd = open_find(96);
         wait_loaded();
         assert_eq!(list_sel(), 0);
-        let (_, _, list) = hwnds();
-        let _ = send(list, WM_KEYDOWN, VK_DOWN.0 as usize, 0);
+        // La tecla va a la caja, que es lo que hace el usuario: el
+        // subclase la reenvía a la lista sin salir de la caja.
+        let (edit, _, _) = hwnds();
+        let _ = send(edit, WM_KEYDOWN, VK_DOWN.0 as usize, 0);
         drain_queue();
         assert_eq!(list_sel(), 1);
+        assert_eq!(window_text(edit), "", "la flecha no se escribe en la caja");
         close_find(hwnd);
+    }
+
+    #[test]
+    fn tab_en_la_caja_pasa_a_la_lista_sin_escribir() {
+        let _guard = test_guard();
+        let dir = setup(&_guard, "es");
+        seed_tres(&dir);
+        let hwnd = open_find(96);
+        wait_loaded();
+        let (edit, _, list) = hwnds();
+        let _ = send(edit, WM_KEYDOWN, VK_TAB.0 as usize, 0);
+        drain_queue();
+        assert_eq!(window_text(edit), "", "Tab no se escribe en la caja");
+        assert_eq!(unsafe { GetFocus() }, list, "Tab pasa el foco a la lista");
+        close_find(hwnd);
+    }
+
+    #[test]
+    fn caracter_en_la_lista_acaba_en_la_caja() {
+        let _guard = test_guard();
+        let dir = setup(&_guard, "es");
+        seed_tres(&dir);
+        let hwnd = open_find(96);
+        wait_loaded();
+        let (edit, _, list) = hwnds();
+        let _ = send(list, WM_CHAR, 'x' as usize, 0);
+        drain_queue();
+        assert_eq!(window_text(edit), "x", "escribir con la lista activa sigue en la caja");
+        close_find(hwnd);
+    }
+
+    #[test]
+    fn esc_en_la_caja_cierra_la_ventana() {
+        let _guard = test_guard();
+        let dir = setup(&_guard, "es");
+        seed_tres(&dir);
+        let hwnd = open_find(96);
+        wait_loaded();
+        let (edit, _, _) = hwnds();
+        let _ = send(edit, WM_KEYDOWN, VK_ESCAPE.0 as usize, 0);
+        drain_queue();
+        assert!(!unsafe { IsWindow(hwnd) }.as_bool(), "Esc cierra la búsqueda");
+        assert!(STATE.with_borrow(|s| s.is_none()));
     }
 
     #[test]
     fn sin_resultados_muestra_find_none() {
         let _guard = test_guard();
-        let dir = setup("es");
+        let dir = setup(&_guard, "es");
         for i in 0..2 {
             write_conv(&dir, &format!("c{i}"), 1_700_000_000 + i, Some("texto de la imagen"), vec![msg("assistant", "Tema general", false)]);
         }
@@ -947,7 +1018,7 @@ mod tests {
     #[test]
     fn historial_vacio_muestra_sin_conversaciones() {
         let _guard = test_guard();
-        let _dir = setup("es");
+        let _dir = setup(&_guard, "es");
         let hwnd = open_find(96);
         wait_loaded();
         assert_eq!(list_count(), 0);
@@ -958,7 +1029,7 @@ mod tests {
     #[test]
     fn gen_vieja_se_descarta() {
         let _guard = test_guard();
-        let dir = setup("es");
+        let dir = setup(&_guard, "es");
         seed_tres(&dir);
         let hwnd = open_find(96);
         wait_loaded();
@@ -975,7 +1046,7 @@ mod tests {
     #[test]
     fn recargar_conserva_seleccion_y_consulta() {
         let _guard = test_guard();
-        let dir = setup("es");
+        let dir = setup(&_guard, "es");
         // Cuatro con «factura»; la segunda por orden es «d».
         write_conv(&dir, "a", 1_700_000_004, None, vec![msg("assistant", "factura uno", false)]);
         write_conv(&dir, "d", 1_700_000_003, None, vec![msg("assistant", "factura dos", false)]);
@@ -1002,7 +1073,7 @@ mod tests {
     #[test]
     fn borrar_json_e_intro_muestra_find_gone() {
         let _guard = test_guard();
-        let dir = setup("es");
+        let dir = setup(&_guard, "es");
         seed_tres(&dir);
         let hwnd = open_find(96);
         wait_loaded();
@@ -1018,7 +1089,7 @@ mod tests {
     #[test]
     fn cerrar_con_carga_pendiente_no_rompe_nada() {
         let _guard = test_guard();
-        let dir = setup("es");
+        let dir = setup(&_guard, "es");
         seed_tres(&dir);
         let hwnd = open_find(96);
         // Sin esperar a la carga: el hilo puede publicar tras destruir,
@@ -1037,7 +1108,7 @@ mod tests {
             return;
         }
         let _guard = test_guard();
-        let _dir = setup("es");
+        let _dir = setup(&_guard, "es");
         for _ in 0..2 {
             let hwnd = open_find(96);
             close_find(hwnd);
@@ -1112,7 +1183,7 @@ mod tests {
     #[test]
     fn draw_row_borra_el_fondo_antes_de_pintar() {
         let _guard = test_guard();
-        let dir = setup("es");
+        let dir = setup(&_guard, "es");
         write_conv(&dir, "a", 1_700_000_001, Some("texto de la imagen con factura"), vec![msg("assistant", "La Factura del proveedor", false)]);
         let hwnd = open_find(96);
         wait_loaded();
@@ -1219,7 +1290,7 @@ mod tests {
     fn find_screenshots() {
         let _guard = test_guard();
         for lang in ["es", "en", "gl"] {
-            let dir = setup(lang);
+            let dir = setup(&_guard, lang);
             seed_screenshots(&dir);
             for dpi in [96u32, 144] {
                 for (caso, consulta) in [

@@ -27,6 +27,7 @@ pub const ID_AUTOSTART: usize = 3;
 pub const ID_CLEAR: usize = 4;
 pub const ID_EXIT: usize = 5;
 pub const ID_CLOSE_ALL: usize = 6;
+pub const ID_FIND: usize = 7;
 pub const ID_HISTORY: usize = 100;
 pub const ID_OPEN: usize = 200;
 
@@ -89,6 +90,7 @@ pub enum Row {
     Header { model: String, vision: VisionState },
     Capture { hotkey: String },
     HistoryPopup,
+    Find,
     History { title: String, time: String },
     HistoryEmpty,
     OpenPopup,
@@ -227,6 +229,7 @@ pub fn test_rows() -> Vec<Row> {
         Row::Header { model: "modelo-ficticio".into(), vision: VisionState::Yes },
         Row::Capture { hotkey: "Ctrl+Shift+Space".into() },
         Row::HistoryPopup,
+        Row::Find,
         Row::OpenPopup,
         Row::Separator,
         Row::Settings,
@@ -261,6 +264,7 @@ pub fn test_open_rows() -> Vec<Row> {
 fn row_id(row: &Row) -> usize {
     match row {
         Row::Capture { .. } => ID_CAPTURE,
+        Row::Find => ID_FIND,
         Row::History { .. } => 0, // se asigna por posición en `build`
         Row::Settings => ID_SETTINGS,
         Row::Autostart { .. } => ID_AUTOSTART,
@@ -329,6 +333,7 @@ pub fn build(owner: HWND, convs: &[Conversation], open_convs: &[Conversation], a
             Row::Header { model: cfg.model.clone(), vision: VisionState::from_config(&cfg) },
             Row::Capture { hotkey: hotkey.to_string() },
             Row::HistoryPopup,
+            Row::Find,
             Row::OpenPopup,
             Row::Separator,
             Row::Settings,
@@ -485,6 +490,9 @@ pub fn measure(row: &Row, dpi: u32) -> (i32, i32) {
         Row::OpenPopup => {
             total = (s(36) + measure_text(dc, font, crate::i18n::t_current(crate::i18n::Key::OpenTitle)) + s(34)).max(s(220));
         }
+        Row::Find => {
+            total = (s(36) + measure_text(dc, font, crate::i18n::t_current(crate::i18n::Key::FindEllipsis)) + s(12)).max(s(220));
+        }
         Row::History { title, time } | Row::Open { title, time } => {
             // Ancho total del historial limitado a ~420 px lógicos: el
             // título se recorta con elipsis en el dibujo.
@@ -524,6 +532,7 @@ fn icon_for(row: &Row) -> char {
     match row {
         Row::Capture { .. } => '\u{e722}',
         Row::HistoryPopup => '\u{e823}',
+        Row::Find => '\u{e721}',
         Row::OpenPopup => '\u{e916}',
         Row::Settings => '\u{e713}',
         Row::Autostart { .. } => '\u{e895}',
@@ -545,6 +554,7 @@ fn access_key(row: &Row) -> Option<char> {
     match row {
         Row::Capture { .. } => Some('S'),
         Row::HistoryPopup => Some('H'),
+        Row::Find => Some(if lang == LanguageCode::En { 'R' } else { 'B' }),
         Row::OpenPopup => Some(if lang == LanguageCode::En { 'O' } else { 'C' }),
         Row::CloseAll => Some(if lang == LanguageCode::Gl { 'P' } else { 'C' }),
         Row::Settings => Some(if lang == LanguageCode::En { 'T' } else { 'A' }),
@@ -647,6 +657,7 @@ fn layout(dc: HDC, rc: &RECT, row: &Row, active: bool, dpi: u32, underline: bool
         _ => {
             let label = match row {
                 Row::HistoryPopup => crate::i18n::t_current(crate::i18n::Key::HistoryTitle),
+                Row::Find => crate::i18n::t_current(crate::i18n::Key::FindEllipsis),
                 Row::OpenPopup => crate::i18n::t_current(crate::i18n::Key::OpenTitle),
                 Row::Settings => crate::i18n::t_current(crate::i18n::Key::SettingsEllipsis),
                 Row::Autostart { .. } => crate::i18n::t_current(crate::i18n::Key::Autostart),
@@ -904,13 +915,15 @@ mod tests {
         assert_eq!(menu_char(WPARAM('s' as usize), LPARAM(main.0 as isize)), LRESULT(((MNC_EXECUTE << 16) | 1) as isize));
         // H = «Historial»: posición 2 del menú principal (su id es 0).
         assert_eq!(menu_char(WPARAM('h' as usize), LPARAM(main.0 as isize)), LRESULT(((MNC_EXECUTE << 16) | 2) as isize));
-        // C = «Consultas abiertas»: posición 3 del menú principal.
-        assert_eq!(menu_char(WPARAM('c' as usize), LPARAM(main.0 as isize)), LRESULT(((MNC_EXECUTE << 16) | 3) as isize));
-        // A = «Ajustes…» (id 2) en la posición 5; I = «Iniciar con Windows» (id 3) en la 6.
-        assert_eq!(menu_char(WPARAM('a' as usize), LPARAM(main.0 as isize)), LRESULT(((MNC_EXECUTE << 16) | 5) as isize));
-        assert_eq!(menu_char(WPARAM('i' as usize), LPARAM(main.0 as isize)), LRESULT(((MNC_EXECUTE << 16) | 6) as isize));
-        // L = «Salir» (id 5) en la posición 8.
-        assert_eq!(menu_char(WPARAM('l' as usize), LPARAM(main.0 as isize)), LRESULT(((MNC_EXECUTE << 16) | 8) as isize));
+        // B = «Buscar en el historial…» (id 7) en la posición 3 del menú principal.
+        assert_eq!(menu_char(WPARAM('b' as usize), LPARAM(main.0 as isize)), LRESULT(((MNC_EXECUTE << 16) | 3) as isize));
+        // C = «Consultas abiertas»: posición 4 del menú principal.
+        assert_eq!(menu_char(WPARAM('c' as usize), LPARAM(main.0 as isize)), LRESULT(((MNC_EXECUTE << 16) | 4) as isize));
+        // A = «Ajustes…» (id 2) en la posición 6; I = «Iniciar con Windows» (id 3) en la 7.
+        assert_eq!(menu_char(WPARAM('a' as usize), LPARAM(main.0 as isize)), LRESULT(((MNC_EXECUTE << 16) | 6) as isize));
+        assert_eq!(menu_char(WPARAM('i' as usize), LPARAM(main.0 as isize)), LRESULT(((MNC_EXECUTE << 16) | 7) as isize));
+        // L = «Salir» (id 5) en la posición 9.
+        assert_eq!(menu_char(WPARAM('l' as usize), LPARAM(main.0 as isize)), LRESULT(((MNC_EXECUTE << 16) | 9) as isize));
         // B = «Borrar historial…» (id 4) en la posición 3 del submenú.
         assert_eq!(menu_char(WPARAM('b' as usize), LPARAM(sub.0 as isize)), LRESULT(((MNC_EXECUTE << 16) | 3) as isize));
         // Letra sin acceso o menú sin registrar: se deja a Windows.
@@ -1031,13 +1044,28 @@ mod tests {
     }
 
     #[test]
+    fn find_row_tiene_id_find_y_texto_en_tres_idiomas() {
+        let _lock = crate::config::TEST_DATA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(row_id(&Row::Find), ID_FIND);
+        for (lang, key) in [("es", 'B'), ("en", 'R'), ("gl", 'B')] {
+            crate::i18n::set_from_config_value(lang);
+            assert_eq!(access_key(&Row::Find), Some(key), "{lang}");
+            assert!(!crate::i18n::t_current(crate::i18n::Key::FindEllipsis).is_empty(), "{lang}");
+            let (w, h) = measure(&Row::Find, 96);
+            assert!(w >= 220 && h > 0, "{lang}: {w}x{h}");
+        }
+        crate::i18n::set_from_config_value("es");
+    }
+
+    #[test]
     fn mnemonicos_unicos_por_menu_e_idioma() {
         let _lock = crate::config::TEST_DATA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         use crate::i18n::Key;
         // (fila, etiqueta) de las filas fijas de cada menú.
-        let main: [(Row, Key); 6] = [
+        let main: [(Row, Key); 7] = [
             (Row::Capture { hotkey: String::new() }, Key::SelectAreaRow),
             (Row::HistoryPopup, Key::HistoryTitle),
+            (Row::Find, Key::FindEllipsis),
             (Row::OpenPopup, Key::OpenTitle),
             (Row::Settings, Key::SettingsEllipsis),
             (Row::Autostart { on: false }, Key::Autostart),

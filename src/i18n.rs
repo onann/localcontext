@@ -314,6 +314,7 @@ pub fn t(lang: LanguageCode, key: Key) -> &'static str {
             Key::LanguageSpanish => "Español",
             Key::LanguageGalician => "Galego",
             Key::FindTitle => "Search history",
+            Key::FindEllipsis => "Search history…",
             Key::FindPlaceholder => "Words from the answers or the image",
             Key::FindLoading => "Loading history…",
             Key::FindNone => "No conversation contains “{}”",
@@ -511,6 +512,7 @@ pub fn t(lang: LanguageCode, key: Key) -> &'static str {
             Key::LanguageSpanish => "Español",
             Key::LanguageGalician => "Galego",
             Key::FindTitle => "Buscar en el historial",
+            Key::FindEllipsis => "Buscar en el historial…",
             Key::FindPlaceholder => "Palabras de las respuestas o de la imagen",
             Key::FindLoading => "Cargando el historial…",
             Key::FindNone => "Ninguna conversación contiene «{}»",
@@ -708,6 +710,7 @@ pub fn t(lang: LanguageCode, key: Key) -> &'static str {
             Key::LanguageSpanish => "Español",
             Key::LanguageGalician => "Galego",
             Key::FindTitle => "Buscar no historial",
+            Key::FindEllipsis => "Buscar no historial…",
             Key::FindPlaceholder => "Palabras das respostas ou da imaxe",
             Key::FindLoading => "Cargando o historial…",
             Key::FindNone => "Ningunha conversa contén «{}»",
@@ -910,6 +913,7 @@ pub enum Key {
     TextCopyFailed,
     TextAiIncomplete,
     FindTitle,
+    FindEllipsis,
     FindPlaceholder,
     FindLoading,
     FindNone,
@@ -1063,7 +1067,7 @@ mod tests {
             CheckingCard, LanguageLabel, Unverified, CapturePrefix, CaptureNotSaved,
             ClipboardLockFailed, ComInitFailed, DialogFailed, ProviderStatus, SaveFailedGeneric, LanguageEnglish, LanguageSpanish, LanguageGalician,
             NewCapture, Preparing, CaptureGone, ImageCopied, CopyImageFailed, QuestionPlaceholder, AskAboutThis, NoText, NoModelConfigured, SelectAreaRow, HistoryTitle, NoConversations, SettingsEllipsis, Autostart, ClearHistoryEllipsis, Exit, OpenTitle, NoOpenConsultations, CloseAll, MaxWindows, SaveAsDialogDefault, DestinationNotAbsolute, DestinationReadFailed, SaveFailedShort, EndpointUrlInvalid, ServerRedirect, ServerNeedsApiKey, ServerResponded, ConnectFailed, NameNotResolved, RequestTimeout, ConnectionDropped, CertificateFailed, VisionCheckStopped, VisionCheckFailed, VisionCheckEmpty, SearchEmptyQuery, ProviderUnrecognized, ProviderNoResults, FirecrawlError, CamofoxDeadline, CamofoxNeedsKey, CamofoxNoTab, CamofoxNavFailed, CamofoxBlockedPage, CamofoxNoResults, CamofoxUnconfigured, NoSearchProvider, NavModel, NavCapture, NavSearch, ModelHelp, EndpointLabel, ApiKeyLabel, RefreshList, HotkeyHelp, HotkeyLabel, HotkeyExample, SendImageOn, VisionOcrHelp, BrowserSearchLabel, BrowserSearchHelp, WebHelp, OnlyQueryHelp, WebOn, DiagLogOn, DiagLogHelp, DiagOpenLog, OrderHelp, Ready, Disabled, MissingKey, MissingAddress, ProviderGeneric, MoveUp, MoveDown, KeyLabel, AddressLabel, AccessKeyOptional, CamofoxExample, EncryptApiKeyFailed, EncryptSearchKeyFailed, ActivateAtLeastOne, MissingKeyOrAddress, InvalidBrowserSearch, InvalidHotkeyNote, FetchingModels, EnterEndpointModelFirst, ConnectedModels, ModelsListFailed, VisionCheckNotSaved, SystemOption, SendImageSubtitle, ReadOcrSubtitle, PressCheckSubtitle, FirstCaptureSubtitle, ConsultingSubtitle, CheckedOrigin, DeclaredOrigin, ServerTextOnlyOrigin, SelectText, TextBack, TextCopyAll, TextOcrLabel, TextAiLabel, TextAiNote, TextNoText, TextNoVisionNote, TextAiFailed, TextReadingAi, TextActivate, TextCopied, TextCopyFailed, TextAiIncomplete,
-            FindTitle, FindPlaceholder, FindLoading, FindNone, FindCount, FindNoImageText, FindSourceAnswer, FindSourceImage, FindSourceQuestion, FindMaxWindows, FindGone,
+            FindTitle, FindEllipsis, FindPlaceholder, FindLoading, FindNone, FindCount, FindNoImageText, FindSourceAnswer, FindSourceImage, FindSourceQuestion, FindMaxWindows, FindGone,
         ];
         for lang in [LanguageCode::En, LanguageCode::Es, LanguageCode::Gl] {
             for k in keys {

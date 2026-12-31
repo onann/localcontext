@@ -82,8 +82,8 @@ pub(super) fn z_order_top_to_bottom(hwnds: &[HWND]) -> Vec<HWND> {
     sorted
 }
 
-/// Oculta chats y Ajustes para capturar, sin tocar su estado: sin
-/// temporizadores ni limpieza de respuestas, textos ni miniaturas.
+/// Oculta chats y ventanas auxiliares (Ajustes y búsqueda) para
+/// capturar, sin tocar su estado: sin temporizadores ni limpieza.
 /// Guarda `HWND` + id, posición, si estaba maximizada y el foco previo.
 /// Minimizadas o ya ocultas no se tocan; si ya hay una foto, no se
 /// vuelve a ocultar (el selector ya está abierto).
@@ -105,26 +105,26 @@ pub fn hide_for_capture() {
                 }
             }
         }
-        let settings = crate::settings::window();
-        let settings_snap = if !settings.0.is_null() && IsWindowVisible(settings).as_bool() && !IsIconic(settings).as_bool() {
-            let mut rect = RECT::default();
-            if GetWindowRect(settings, &mut rect).is_ok() {
-                Some(SettingsSnapshot { hwnd: settings, rect, maximized: IsZoomed(settings).as_bool() })
-            } else { None }
-        } else { None };
+        let mut tools: Vec<ToolSnapshot> = Vec::new();
+        for candidate in [crate::settings::window(), crate::find_window::window()] {
+            if !candidate.0.is_null() && IsWindowVisible(candidate).as_bool() && !IsIconic(candidate).as_bool() {
+                let mut rect = RECT::default();
+                if GetWindowRect(candidate, &mut rect).is_ok() {
+                    tools.push(ToolSnapshot { hwnd: candidate, rect, maximized: IsZoomed(candidate).as_bool() });
+                }
+            }
+        }
         let foreground = GetForegroundWindow();
-        if chats.is_empty() && settings_snap.is_none() {
+        if chats.is_empty() && tools.is_empty() {
             // Nada que ocultar: no se crea foto; el foco no se toca.
             // (Si había una foto previa ya se habría salido arriba.)
             return;
         }
         let mut hidden: Vec<HWND> = chats.iter().map(|c| c.hwnd).collect();
-        if let Some(s) = settings_snap {
-            hidden.push(s.hwnd);
-        }
+        hidden.extend(tools.iter().map(|t| t.hwnd));
         let z = z_order_top_to_bottom(&hidden);
         CAPTURE_SNAPSHOT.with(|s| {
-            *s.borrow_mut() = Some(CaptureSnapshot { chats: chats.clone(), settings: settings_snap, foreground, z });
+            *s.borrow_mut() = Some(CaptureSnapshot { chats: chats.clone(), tools: tools.clone(), foreground, z });
         });
         for snap in &chats {
             let _ = SetWindowDisplayAffinity(snap.hwnd, WDA_EXCLUDEFROMCAPTURE);
@@ -135,9 +135,9 @@ pub fn hide_for_capture() {
                 }
             });
         }
-        if let Some(s) = settings_snap {
-            let _ = SetWindowDisplayAffinity(s.hwnd, WDA_EXCLUDEFROMCAPTURE);
-            let _ = ShowWindow(s.hwnd, SW_HIDE);
+        for tool in &tools {
+            let _ = SetWindowDisplayAffinity(tool.hwnd, WDA_EXCLUDEFROMCAPTURE);
+            let _ = ShowWindow(tool.hwnd, SW_HIDE);
         }
     }
 }
@@ -159,7 +159,7 @@ pub(super) unsafe fn show_restored(hwnd: HWND, rect: RECT, maximized: bool, inse
 /// vuelven detrás de la nueva sin activarse y sin tocar el foco; en
 /// cancelación/fallo el foco vuelve al previo. El orden Z se guarda en
 /// la foto y se restaura en ese orden, con `SetWindowPos` encadenando
-/// cada ventana detrás de la anterior, y con Ajustes en su sitio.
+/// cada ventana detrás de la anterior, y con las auxiliares en su sitio.
 /// Devuelve si había foto.
 pub fn restore_after_capture(success: bool) -> bool {
     let Some(snap) = CAPTURE_SNAPSHOT.with(|s| s.borrow_mut().take()) else {
@@ -178,21 +178,25 @@ pub fn restore_after_capture(success: bool) -> bool {
         }
         let insert_after = insert_after.unwrap_or(HWND_TOP);
         // Sin orden Z guardado (foto creada a mano en pruebas): chats
-        // y luego Ajustes.
+        // y luego ventanas auxiliares.
         let order = if snap.z.is_empty() {
             let mut v: Vec<HWND> = snap.chats.iter().map(|c| c.hwnd).collect();
-            if let Some(s) = snap.settings {
-                v.push(s.hwnd);
-            }
+            v.extend(snap.tools.iter().map(|t| t.hwnd));
             v
         } else {
             snap.z.clone()
         };
         let mut behind: HWND = insert_after;
         for hwnd in order {
-            if let Some(s) = snap.settings.filter(|s| s.hwnd == hwnd) {
-                show_restored(hwnd, s.rect, s.maximized, behind);
-                behind = hwnd;
+            if let Some(tool) = snap.tools.iter().find(|t| t.hwnd == hwnd) {
+                // Solo si sigue viva y es la ventana actual de su
+                // módulo: la búsqueda puede haberse cerrado oculta.
+                if IsWindow(hwnd).as_bool()
+                    && (crate::settings::window() == hwnd || crate::find_window::window() == hwnd)
+                {
+                    show_restored(hwnd, tool.rect, tool.maximized, behind);
+                    behind = hwnd;
+                }
             } else if let Some(snap_chat) = snap.chats.iter().find(|c| c.hwnd == hwnd) {
                 // Solo restaurar la ventana que se ocultó: descarta si
                 // el HWND se reutilizó o la conversación cambió.

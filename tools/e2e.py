@@ -60,7 +60,7 @@ BM_GETCHECK=240;BM_SETCHECK=241;BM_CLICK=245
 PW_RENDERFULLCONTENT=2
 VK_DOWN=40;VK_ESCAPE=27;VK_LEFT=37;VK_RETURN=13;VK_RIGHT=39;VK_SHIFT=16;VK_UP=38
 SM_CXSCREEN=0;SM_CYSCREEN=1;SM_CXVIRTUALSCREEN=78;SM_CYVIRTUALSCREEN=79;SM_XVIRTUALSCREEN=76;SM_YVIRTUALSCREEN=77
-ID_CHECK=21;ID_SEND=10;ID_TRANSLATE=14;ID_SAVE=20;ID_SAVE_AS=21;ID_COPY_CAPTURE=22;ID_SELECT_TEXT=24;ID_TEXT_BACK=25;ID_TEXT_COPY_ALL=26;ID_TEXT_STOP=28;ID_DIAG_ON=24;ID_DIAG_OPEN=25;ID_CLOSE_ALL=6
+ID_CHECK=21;ID_SEND=10;ID_TRANSLATE=14;ID_SAVE=20;ID_SAVE_AS=21;ID_COPY_CAPTURE=22;ID_SELECT_TEXT=24;ID_TEXT_BACK=25;ID_TEXT_COPY_ALL=26;ID_TEXT_STOP=28;ID_DIAG_ON=24;ID_DIAG_OPEN=25;ID_CLOSE_ALL=6;ID_SETTINGS=2;ID_FULLSCREEN=300;ID_FULLSCREEN_MONITORS_BASE=301
 GW_OWNER=4;GW_CHILD=5;IDOK=1;IDCANCEL=2;GWL_STYLE=-16;GWLP_ID=-12
 WS_POPUP=0x80000000;WS_VISIBLE=0x10000000;WS_CHILD=0x40000000;WS_EX_TOOLWINDOW=0x00000080;WS_VSCROLL=0x200000
 BS_AUTOCHECKBOX=3;BS_TYPEMASK=0xF
@@ -487,6 +487,19 @@ u.GetMenuItemInfoW.argtypes=[C.c_void_p,C.c_uint,C.c_uint,C.POINTER(MENUITEMINFO
 def menu_info(hmenu,pos):
     mi=MENUITEMINFOW();mi.cbSize=C.sizeof(mi);mi.fMask=MIIM_STATE|MIIM_ID|MIIM_SUBMENU|MIIM_FTYPE
     return mi if u.GetMenuItemInfoW(hmenu,pos,True,C.byref(mi)) else None
+def menu_pos_by_id(hmenu,wid):
+    for i in range(u.GetMenuItemCount(hmenu)):
+        mi=menu_info(hmenu,i)
+        if mi and mi.wID==wid:return i
+    return None
+def submenu_pos_by_child_id(hmenu,child_id):
+    for i in range(u.GetMenuItemCount(hmenu)):
+        mi=menu_info(hmenu,i)
+        if mi and mi.hSubMenu:
+            for j in range(u.GetMenuItemCount(mi.hSubMenu)):
+                cmi=menu_info(mi.hSubMenu,j)
+                if cmi and cmi.wID==child_id:return i
+    return None
 def highlighted_pos(hmenu):
     for i in range(u.GetMenuItemCount(hmenu)):
         mi=menu_info(hmenu,i)
@@ -722,13 +735,13 @@ try:
     check('MN_GETHMENU devuelve el menú',bool(hmain),str(hmain))
     r=u.SendMessageW(main,WM_MENUCHAR,ord('h'),hmain) if hmain else 0
     check('WM_MENUCHAR H devuelve posición',bool(hmain) and r>>16==MNC_EXECUTE and r&0xffff>=0,hex(r))
-    popup=next((i for i in range(u.GetMenuItemCount(hmain)) if (mi:=menu_info(hmain,i)) and mi.hSubMenu),None) if hmain else None
-    check('submenú de historial localizado por MIIM_SUBMENU',popup is not None and popup==(r&0xffff),f'popup={popup} pos={r&0xffff}')
     mi0=menu_info(hmain,0) if hmain else None;mi1=menu_info(hmain,1) if hmain else None
     check('cabecera no seleccionable',bool(mi0 and mi0.fState & MFS_DISABLED and mi1 and not (mi1.fState & MFS_DISABLED)),f'mi0={mi0.fState if mi0 else None} mi1={mi1.fState if mi1 else None}')
     recent=sorted(convs(),key=lambda c:c.get('updated',0),reverse=True)
     target_pos=next((idx for idx,c in enumerate(recent) if os.path.exists(os.path.join(data,'history',str(c.get('id',''))+'.png')) and any('Seat' in str(m.get('text','')) for m in c.get('messages',[]))),None)
     check('historial: hay conversación con «Seat» y captura',target_pos is not None,f'conversaciones={[(c.get("id"),c.get("updated")) for c in recent]}')
+    popup=submenu_pos_by_child_id(hmain,100+target_pos) if hmain and target_pos is not None else None
+    check('submenú de historial localizado por MIIM_SUBMENU',popup is not None and popup==(r&0xffff),f'popup={popup} pos={r&0xffff}')
     if popup is None or not hmain or not mwin:
         check('retomar desde historial',False,'sin submenú de historial localizado')
     elif target_pos is None:
@@ -765,7 +778,8 @@ try:
     wins=wait(lambda:menu_windows() or None);mwin=wins[0] if wins else None
     check('idioma: menú de la bandeja abierto para Ajustes',bool(mwin))
     hmain_lang=u.SendMessageW(mwin,MN_GETHMENU,0,0) if mwin else 0
-    nav_lang=press_and_highlight(mwin,hmain_lang,5,u.GetMenuItemCount(hmain_lang)+2) if mwin and hmain_lang else False
+    settings_pos=menu_pos_by_id(hmain_lang,ID_SETTINGS) if hmain_lang else None
+    nav_lang=press_and_highlight(mwin,hmain_lang,settings_pos,u.GetMenuItemCount(hmain_lang)+2) if mwin and hmain_lang and settings_pos is not None else False
     check('idioma: navegación a Ajustes por MFS_HILITE',nav_lang)
     if nav_lang:u.PostMessageW(mwin,WM_KEYDOWN,VK_RETURN,0)
     st_lang=wait(lambda:find_one('LocalCompanionSettings'))
@@ -909,8 +923,9 @@ try:
         diag=f'paso=menú abierto: mwin={mwin} hmain={hmain} ventanas de menú={menu_windows()}'
     else:
         paso='fila «Consultas abiertas»'
-        if not press_and_highlight(mwin,hmain,3,u.GetMenuItemCount(hmain)+2):
-            diag=f'paso=fila «Consultas abiertas»: hilite={highlighted_pos(hmain)} objetivo=3 ventanas de menú={menu_windows()}'
+        open_pos=submenu_pos_by_child_id(hmain,ID_CLOSE_ALL)
+        if open_pos is None or not press_and_highlight(mwin,hmain,open_pos,u.GetMenuItemCount(hmain)+2):
+            diag=f'paso=fila «Consultas abiertas»: hilite={highlighted_pos(hmain)} objetivo={open_pos} ventanas de menú={menu_windows()}'
         else:
             paso='submenú abierto'
             u.PostMessageW(mwin,WM_KEYDOWN,VK_RIGHT,0);time.sleep(.4)
@@ -968,6 +983,37 @@ try:
     close_visible_chats()
     check('bandeja: limpieza tras los clics de bandeja',not chats_visible())
     check('varias: la app sigue viva tras cerrar todas',app.poll() is None)
+    conf('vis');close_visible_chats()
+    def tray_menu():
+        u.PostMessageW(main,WM_APP_TRAY,0,0x205);time.sleep(.6)
+        wins=wait(lambda:menu_windows() or None)
+        mw=wins[0] if wins else None
+        return mw,u.SendMessageW(mw,MN_GETHMENU,0,0) if mw else 0
+    def fullscreen_via_menu(pos):
+        mw,hm=tray_menu()
+        if not mw or not hm:return False,'sin menú de bandeja'
+        popup=submenu_pos_by_child_id(hm,ID_FULLSCREEN_MONITORS_BASE)
+        if popup is not None:
+            if not press_and_highlight(mw,hm,popup,u.GetMenuItemCount(hm)+2):return False,f'popup hilite={highlighted_pos(hm)} objetivo={popup}'
+            u.PostMessageW(mw,WM_KEYDOWN,VK_RIGHT,0);time.sleep(.4)
+            sw=wait(lambda:next((w for w in menu_windows() if w!=mw),None),t=3)
+            if not sw:return False,'sin submenú de pantalla completa'
+            hsub=u.SendMessageW(sw,MN_GETHMENU,0,0);n=u.GetMenuItemCount(hsub)
+            if not press_and_highlight(sw,hsub,pos,n+2):return False,f'submenú hilite={highlighted_pos(hsub)} objetivo={pos} n={n}'
+            u.PostMessageW(sw,WM_KEYDOWN,VK_RETURN,0)
+            return True,n
+        single=menu_pos_by_id(hm,ID_FULLSCREEN)
+        if single is None or not press_and_highlight(mw,hm,single,u.GetMenuItemCount(hm)+2):return False,f'renglón único hilite={highlighted_pos(hm)} objetivo={single}'
+        u.PostMessageW(mw,WM_KEYDOWN,VK_RETURN,0);return True,1
+    def fullscreen_answer():
+        return wait(lambda:vis() and 'para más datos' in view() and idle()) and isinstance(reqs[-1]['messages'][1]['content'],list)
+    ok_fs,n_fs=fullscreen_via_menu(0)
+    check('pantalla completa: primera pantalla abre chat con visión',bool(ok_fs and fullscreen_answer()),f'ok={ok_fs} n={n_fs} diag={n_fs if isinstance(n_fs,str) else ""}')
+    close_visible_chats()
+    if n_fs>1:
+        ok_all,n_all=fullscreen_via_menu(n_fs-1)
+        check('pantalla completa: «todas» abre chat con visión',bool(ok_all and fullscreen_answer()),f'ok={ok_all} n={n_all}')
+        close_visible_chats()
 finally:
     for _p in(globals().get('app'),globals().get('tk'),globals().get('tk2'),globals().get('tk3')):
         if _p is not None:

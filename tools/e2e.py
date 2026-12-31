@@ -630,13 +630,14 @@ def wait_highlighted(hmenu,target,timeout=2.0):
         if highlighted_pos(hmenu)==target:return True
         time.sleep(.05)
     return highlighted_pos(hmenu)==target
-def press_and_highlight(hwin,hmenu,target,max_press):
-    # Pulsa VK_DOWN hasta que el resaltado sea `target` (o se agote el
+def press_and_highlight(hwin,hmenu,target,max_press,tecla=VK_DOWN):
+    # Pulsa `tecla` hasta que el resaltado sea `target` (o se agote el
     # máximo): Windows puede resaltar filas deshabilitadas, así que la
-    # cuenta de pulsaciones no es fiable.
+    # cuenta de pulsaciones no es fiable. Con VK_UP desde la primera
+    # fila se llega a la última dando la vuelta, sin recorrer todas.
     for _ in range(max_press+1):
         if wait_highlighted(hmenu,target,timeout=.6):return True
-        u.PostMessageW(hwin,WM_KEYDOWN,VK_DOWN,0);time.sleep(.25)
+        u.PostMessageW(hwin,WM_KEYDOWN,tecla,0);time.sleep(.25)
     return wait_highlighted(hmenu,target,timeout=.6)
 def menu_windows():return find_top('#32768')
 def card_title(st):
@@ -1116,7 +1117,8 @@ try:
     conf('vis');n=len(reqs);capture(rect=R,close_prev=False)
     second=wait(lambda:next((h for h in chats_visible() if h!=first),None))
     check('varias: segunda captura abre otra ventana',bool(second),str(chats_visible()))
-    check('varias: la primera queda intacta',bool(first) and u.IsWindowVisible(first) and view_h(first)==view_first,view_h(first) if first else 'sin primera')
+    primera_intacta=wait(lambda:bool(first) and u.IsWindowVisible(first) and view_h(first)==view_first,t=3)
+    check('varias: la primera queda intacta',primera_intacta,f"visible={bool(first) and bool(u.IsWindowVisible(first))} texto igual={bool(first) and view_h(first)==view_first} texto={view_h(first) if first else 'sin primera'}")
     check('varias: la segunda responde',bool(second) and wait(lambda:'para más datos' in view_h(second) and idle_h(second)) and len(reqs)>n,view_h(second) if second else 'sin segunda')
     # Ocultado para capturar y restauración al cancelar: con el
     # selector abierto ninguna ventana de consulta es visible (no
@@ -1158,16 +1160,52 @@ try:
     u.PostMessageW(main,WM_APP_TRAY,0,0x205);time.sleep(.6)
     wins=wait(lambda:menu_windows() or None);mwin=wins[0] if wins else None
     hmain=u.SendMessageW(mwin,MN_GETHMENU,0,0) if mwin else 0
-    ok_close=False
-    if mwin and hmain and press_and_highlight(mwin,hmain,3,u.GetMenuItemCount(hmain)+2):
-        u.PostMessageW(mwin,WM_KEYDOWN,VK_RIGHT,0);time.sleep(.4)
-        sub_win=wait(lambda:next((w for w in menu_windows() if w!=mwin),None),t=3)
-        if sub_win:
-            hsub=u.SendMessageW(sub_win,MN_GETHMENU,0,0)
-            pos=next((i for i in range(u.GetMenuItemCount(hsub)) if (mi:=menu_info(hsub,i)) and mi.wID==ID_CLOSE_ALL),None)
-            if pos is not None and press_and_highlight(sub_win,hsub,pos,u.GetMenuItemCount(hsub)+2):
-                u.PostMessageW(sub_win,WM_KEYDOWN,VK_RETURN,0);ok_close=True
-    check('varias: «Cerrar todas» cierra todas y conserva el historial',ok_close and wait(lambda:not chats_visible()) and len(convs())==n_convs,f'ok={ok_close} visibles={chats_visible()} convs={len(convs())}/{n_convs}')
+    ok_close=False;paso='menú abierto';diag='';sub_win=None;hsub=0;pos=None;hilite=None
+    if not (mwin and hmain):
+        diag=f'paso=menú abierto: mwin={mwin} hmain={hmain} ventanas de menú={menu_windows()}'
+    else:
+        paso='fila «Consultas abiertas»'
+        if not press_and_highlight(mwin,hmain,3,u.GetMenuItemCount(hmain)+2):
+            diag=f'paso=fila «Consultas abiertas»: hilite={highlighted_pos(hmain)} objetivo=3 ventanas de menú={menu_windows()}'
+        else:
+            paso='submenú abierto'
+            u.PostMessageW(mwin,WM_KEYDOWN,VK_RIGHT,0);time.sleep(.4)
+            sub_win=wait(lambda:next((w for w in menu_windows() if w!=mwin),None),t=3)
+            if not sub_win:
+                diag=f'paso=submenú abierto: sin ventana de submenú ventanas de menú={menu_windows()}'
+            else:
+                paso='posición'
+                hsub=u.SendMessageW(sub_win,MN_GETHMENU,0,0)
+                pos=next((i for i in range(u.GetMenuItemCount(hsub)) if (mi:=menu_info(hsub,i)) and mi.wID==ID_CLOSE_ALL),None) if hsub else None
+                if pos is None:
+                    diag=f'paso=posición: fila ID_CLOSE_ALL no localizada hsub={hsub} ventanas de menú={menu_windows()}'
+                else:
+                    paso='fila resaltada'
+                    # CloseAll es la última fila: con VK_UP desde la
+                    # primera se llega dando la vuelta, sin bajar una a
+                    # una por las 22 filas de 20 consultas.
+                    if not press_and_highlight(sub_win,hsub,pos,2,tecla=VK_UP):
+                        hilite=highlighted_pos(hsub)
+                        diag=f'paso=fila resaltada: hilite={hilite} objetivo={pos} ventanas de menú={menu_windows()}'
+                    else:
+                        hilite=highlighted_pos(hsub)
+                        mit=menu_info(hsub,hilite) if hilite is not None else None
+                        if hilite!=pos or not mit or mit.wID!=ID_CLOSE_ALL:
+                            diag=f'paso=fila resaltada: hilite={hilite} objetivo={pos} wID={mit.wID if mit else None} esperado={ID_CLOSE_ALL} ventanas de menú={menu_windows()}'
+                        else:
+                            u.PostMessageW(sub_win,WM_KEYDOWN,VK_RETURN,0);ok_close=True
+    cierre_ok=bool(ok_close and wait(lambda:not chats_visible()) and len(convs())==n_convs)
+    if not cierre_ok:
+        if not diag:
+            diag=f'paso={paso}: ok={ok_close} visibles={chats_visible()} convs={len(convs())}/{n_convs} ventanas de menú={menu_windows()}'
+        # Limpieza sin ocultar el fallo: el check de abajo sigue
+        # fallando, pero el menú y las consultas no arrastran el
+        # fallo a las comprobaciones siguientes.
+        for _w in menu_windows():u.PostMessageW(_w,WM_KEYDOWN,VK_ESCAPE,0)
+        time.sleep(.2)
+        for _w in menu_windows():u.PostMessageW(_w,WM_KEYDOWN,VK_ESCAPE,0)
+        close_visible_chats()
+    check('varias: «Cerrar todas» cierra todas y conserva el historial',cierre_ok,diag or f'ok={ok_close} visibles={chats_visible()} convs={len(convs())}/{n_convs}')
     # Clic izquierdo en la bandeja sin consultas abiertas: captura.
     u.PostMessageW(main,WM_APP_TRAY,0,WM_LBUTTONUP)
     check('varias: clic en la bandeja sin consultas captura',wait(ov))
@@ -1187,7 +1225,8 @@ try:
         u.PostMessageW(tray_ov,WM_LBUTTONDOWN,1,L(R[0],R[1]));u.PostMessageW(tray_ov,WM_MOUSEMOVE,1,L(R[2],R[3]));u.PostMessageW(tray_ov,WM_LBUTTONUP,0,L(R[2],R[3]))
         second_tray=wait(lambda:next((h for h in chats_visible() if h!=first_tray),None))
         check('bandeja: la selección abre una segunda ventana',bool(second_tray),str(chats_visible()))
-        check('bandeja: la primera sigue intacta',bool(first_tray) and u.IsWindowVisible(first_tray) and view_h(first_tray)==view_tray,view_h(first_tray) if first_tray else 'sin primera')
+        primera_tray_intacta=wait(lambda:bool(first_tray) and u.IsWindowVisible(first_tray) and view_h(first_tray)==view_tray,t=3)
+        check('bandeja: la primera sigue intacta',primera_tray_intacta,f"visible={bool(first_tray) and bool(u.IsWindowVisible(first_tray))} texto igual={bool(first_tray) and view_h(first_tray)==view_tray} texto={view_h(first_tray) if first_tray else 'sin primera'}")
     # Doble clic en la bandeja: dos `WM_LBUTTONUP` seguidos dejan un
     # solo selector (el segundo no duplica ni oculta sin restaurar).
     u.PostMessageW(main,WM_APP_TRAY,0,WM_LBUTTONUP);u.PostMessageW(main,WM_APP_TRAY,0,WM_LBUTTONUP)

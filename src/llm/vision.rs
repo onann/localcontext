@@ -160,24 +160,24 @@ pub(crate) fn initial(cfg: &crate::config::Config, probe_declared: bool) -> bool
     declared_vision_for(cfg, probe_declared, None).unwrap_or(true)
 }
 
-/// Activa el envío de la imagen releyendo la configuración del disco
-/// (sin pisar los demás campos, igual que `save_checked`).
-/// Devuelve el error de guardado si no se ha podido.
+/// Activa el envío de la imagen con la operación única de guardado
+/// parcial de `Config` (sin pisar los demás campos, igual que
+/// `save_checked`). Devuelve el error de guardado si no se ha podido.
 pub(crate) fn enable_vision() -> Result<(), String> {
-    let mut disk = Config::load();
-    disk.use_vision = true;
-    disk.save().map_err(|e| e.to_string())
+    Config::update(|cfg| cfg.use_vision = true).map_err(|e| e.to_string())
 }
 
-/// Guarda un resultado comprobado releyendo la configuración del
-/// disco (sin pisar los demás campos, igual que Ajustes) y lo deja
-/// también en la caché de sesión. Es el único camino para guardar lo
-/// comprobado. `false` si no se ha podido guardar.
+/// Guarda un resultado comprobado con la operación única de guardado
+/// parcial de `Config` (sin pisar los demás campos, igual que Ajustes)
+/// y lo deja también en la caché de sesión. Es el único camino para
+/// guardar lo comprobado. `false` si no se ha podido guardar.
 pub(crate) fn save_checked(endpoint: &str, model: &str, yes: bool) -> bool {
     let key = key(endpoint, model);
-    let mut disk = Config::load();
-    disk.vision_checked.insert(key.clone(), yes);
-    if disk.save().is_ok() {
+    if Config::update(|cfg| {
+        cfg.vision_checked.insert(key.clone(), yes);
+    })
+    .is_ok()
+    {
         vision_set(&key, yes);
         true
     } else {

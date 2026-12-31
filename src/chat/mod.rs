@@ -397,8 +397,11 @@ fn submit(hwnd: HWND) {
 
 /// Recarga el estado visible tras cambiar los ajustes.
 pub fn config_changed() {
-    crate::i18n::set_from_config_value(&Config::load().ui_language);
-    let template = Config::load().browser_search_url.clone();
+    // Una sola lectura: el idioma y la plantilla salen del mismo
+    // `Config`, para no releer el disco en el mismo evento.
+    let cfg = Config::load();
+    crate::i18n::set_from_config_value(&cfg.ui_language);
+    let template = cfg.browser_search_url.clone();
     for hwnd in all_hwnds() {
         retext_buttons(hwnd);
         if with(hwnd, |c| c.text_active).unwrap_or(false) {

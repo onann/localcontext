@@ -2010,9 +2010,10 @@ mod tests {
         // sesión y declarado: un modelo distinto por fila, porque las
         // cachés de sesión son globales.
         let seed_disk = |model: &str, v: bool| {
-            let mut cfg = Config::load();
-            cfg.vision_checked.insert(llm::key(ep, model), v);
-            let _ = cfg.save();
+            let key = llm::key(ep, model);
+            let _ = Config::update(|cfg| {
+                cfg.vision_checked.insert(key, v);
+            });
         };
         // (modelo, disco, sesión, declarado, use_vision) -> tarjeta.
         type Row<'a> = (&'a str, Option<bool>, Option<bool>, Option<bool>, bool, VisionUi);

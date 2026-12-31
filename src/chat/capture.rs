@@ -60,11 +60,12 @@ pub(super) fn on_save_as_click(hwnd: HWND) {
                 }
                 if persist_default {
                     if let Some(dir) = choice.path.parent() {
-                        let mut cfg = Config::load();
-                        if cfg.save_dir != dir.to_string_lossy() {
-                            cfg.save_dir = dir.to_string_lossy().into();
-                            let _ = cfg.save();
-                        }
+                        let dir = dir.to_string_lossy().into_owned();
+                        let _ = Config::update(|cfg| {
+                            if cfg.save_dir != dir {
+                                cfg.save_dir = dir;
+                            }
+                        });
                     }
                 }
                 post_capture_result(target, window_id, crate::i18n::t_current(crate::i18n::Key::SavedIn).replace("{}", &choice.path.display().to_string()));

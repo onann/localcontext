@@ -21,12 +21,12 @@ Rust y Win32 nativo (crate `windows` 0.58).
 - `src/image.rs`: captura, reescalado y guardado de imágenes PNG; `preserve_full` conserva el original completo antes de soltar el BGRA.
 - `src/language.rs`: idioma de Windows y detección heurística local para el botón «Traducir».
 - `src/links.rs`: cálculo de destinos de enlace (búsqueda o URL directa) y validación http/https, sin abrir nada.
-- `src/llm.rs`: cliente OpenAI sobre WinHTTP con streaming y tool calling (`buscar_web`, máx. 3 rondas) y comprobación real de visión (`probe_vision`).
+- `src/llm/`: cliente OpenAI sobre WinHTTP con streaming y tool calling (`buscar_web`, máx. 3 rondas) y comprobación real de visión (`probe_vision`). `transport.rs` (sesión WinHTTP compartida, `Stop`/`Waiter`, `request_ext`), `protocol.rs` (mensajes, cuerpos, SSE y llamadas de herramienta) y `vision.rs` (cachés comprobado/declarado, lista de modelos y sonda); `mod.rs` conserva la transcripción y la conversación.
 - `src/markdown.rs`: conversión de Markdown a RTF para RichEdit.
 - `src/search.rs`: búsqueda web con fallback configurable (Tavily, Firecrawl, Camofox); search_providers decide orden y activación (solo sale la consulta, máx. 300 caracteres).
 - `src/ocr.rs`: OCR local de Windows para modelos sin visión.
 - `src/overlay.rs`: congela la pantalla para elegir un rectángulo.
-- `src/settings.rs`: ventana de ajustes con navegación lateral (Modelo, Captura y chat, Búsqueda web), tarjeta de visión con «Comprobar», tarjetas de proveedores en el orden de `search_providers` y botones owner-drawn.
+- `src/settings/`: ventana de ajustes con navegación lateral (Modelo, Captura y chat, Búsqueda web), tarjeta de visión con «Comprobar», tarjetas de proveedores en el orden de `search_providers` y botones owner-drawn. `vision.rs` (tarjeta, estados y sonda) y `draw.rs` (dibujo owner-drawn de interruptores y botones); `mod.rs` conserva la ventana, el guardado y el `wndproc`.
 - `src/trace.rs`: trazas JSON por línea del arnés (opción `harness_trace`, retención de 7 días).
 - `src/eval.rs`: evaluación `#[ignore]` de `evals/casos.json` contra `LC_EVAL_ENDPOINT`/`LC_EVAL_MODEL`, con búsqueda siempre simulada.
 - `docs/ARNES.md`: qué es el arnés, cómo está hecho, cómo añadir modo/herramienta/caso, trazas y ciclo de mantenimiento.

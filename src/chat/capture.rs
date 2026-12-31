@@ -31,7 +31,6 @@ pub(super) fn on_save_as_click(hwnd: HWND) {
         with(hwnd, |c| c.dialog_open = false);
         return;
     };
-    // Sin ningún préstamo activo: el diálogo bombea mensajes.
     let dir = capture_io::effective_save_dir(&Config::load());
     let _ = std::fs::create_dir_all(&dir);
     let outcome = capture_io::save_as_dialog(hwnd, &dir, &capture_io::capture_file_name());
@@ -44,10 +43,6 @@ pub(super) fn on_save_as_click(hwnd: HWND) {
             }
         }
         capture_io::SaveAsOutcome::Chosen(choice) => {
-            // Siempre: el guardado de Ajustes aplica solo los campos
-            // de los controles con `Config::update` y no toca
-            // `save_dir`, así que al guardar conserva el que haya en
-            // disco en ese momento (esta elección incluida).
             let persist_default = choice.use_as_default
                 && choice.path.parent().is_some_and(|p| !p.as_os_str().is_empty());
             let target = hwnd.0 as isize;

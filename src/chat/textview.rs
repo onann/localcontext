@@ -1,8 +1,6 @@
 use super::*;
 use super::{window::*, layout::*, selection::*};
 
-/// Cancela la lectura en curso (si la hay) y descarta su estado: los
-/// resultados con la generación anterior no se aplican.
 pub(super) fn cancel_text_reading(hwnd: HWND) {
     cancel_text_ocr(hwnd);
     with(hwnd, |c| {
@@ -15,9 +13,6 @@ pub(super) fn cancel_text_reading(hwnd: HWND) {
     });
 }
 
-/// «Parar» de la vista de texto: corta la lectura de la IA y conserva
-/// el OCR y lo ya escrito, marcándolo como detenido. Los eventos de
-/// la generación anterior se descartan al subir `text_gen`.
 pub(super) fn stop_text_reading(hwnd: HWND) {
     cancel_text_ocr(hwnd);
     with(hwnd, |c| {
@@ -61,7 +56,6 @@ pub(super) fn render_text_view(hwnd: HWND) {
         c.text_state.as_ref().map(|s| (c.text_view, s.render_segments()))
     }).flatten() else { return };
     text_view::set_segments_preserving(view, &segments);
-    // El botón «Copiar todo» se desactiva si no hay nada que copiar.
     if let Some(copy) = with(hwnd, |c| c.text_copy_btn) {
         let enabled = with(hwnd, |c| c.text_state.as_ref().is_some_and(|s| s.copy_all_text().is_some())).unwrap_or(false);
         unsafe {
@@ -70,9 +64,6 @@ pub(super) fn render_text_view(hwnd: HWND) {
     }
 }
 
-/// Solo cambia el texto del botón «Copiar todo» («Copiado» o su texto
-/// normal): el layout mide siempre el texto normal, así que el ancho
-/// no varía, y el RichEdit no se toca.
 pub(super) fn refresh_text_copy_button(hwnd: HWND) {
     let Some((btn, copied)) = with(hwnd, |c| (c.text_copy_btn, c.text_copied)) else { return };
     let key = if copied { crate::i18n::Key::TextCopied } else { crate::i18n::Key::TextCopyAll };
@@ -98,11 +89,6 @@ pub(super) fn text_cache_key(cfg: &Config) -> String {
     format!("{}|{}", cfg.endpoint, cfg.model)
 }
 
-/// Plan puro de apertura de la vista de texto: `(checking, ai_requested,
-/// off_sees)`. `checking` solo si `use_vision` y lo declarado es solo
-/// texto sin comprobar (la sonda corre en hilo, sin bloquear aquí);
-/// `ai_requested` reusa lo ya terminal de la caché; `off_sees` marca
-/// el modelo que ve con el envío desactivado. Sin red.
 fn text_view_plan(use_vision: bool, knowledge: &llm::VisionKnowledge, cached_ai_terminal: bool) -> (bool, bool, bool) {
     let checking = use_vision && matches!(knowledge, llm::VisionKnowledge::Declared(false));
     let ai_requested = if cached_ai_terminal {
@@ -133,9 +119,6 @@ pub(super) fn open_text_view(hwnd: HWND) {
         .or_else(|| cached_ocr_conv.filter(|t| !t.trim().is_empty()));
     let cached_ai = cached_entry.as_ref().and_then(|e| e.ai.clone());
     let cached_ai_terminal = cached_ai.as_ref().is_some_and(|a| matches!(a, text_view::AiState::Done(_) | text_view::AiState::DoneIncomplete(_) | text_view::AiState::NoText));
-    // Conocimiento del módulo de `llm` (disco, sesión y declarado),
-    // sin red. Solo si lo declarado es solo texto se comprueba en
-    // hilo; si no se sabe, se intenta la IA como en `answer_mode_search`.
     let knowledge = llm::knowledge(&cfg);
     let (checking, ai_requested, off_sees) = text_view_plan(cfg.use_vision, &knowledge, cached_ai_terminal);
     let vision_off_model = if off_sees { Some(cfg.model.clone()) } else { None };
@@ -174,8 +157,6 @@ pub(super) fn open_text_view(hwnd: HWND) {
     }
     if cached_ocr.is_none() {
         let target = hwnd.0 as isize;
-        // Por la cola única de OCR: el resultado se aplica solo si la
-        // generación sigue vigente, así que esperar en cola es seguro.
         let text_ocr_cancel = crate::ocr::submit(shot.clone(), Box::new(move |result| {
             let result = result.map_err(|e| e.message().to_string());
             post_box(HWND(target as *mut _), WM_APP_TEXT_OCR, (window_id, gen, result));
@@ -198,7 +179,6 @@ pub(super) fn open_text_view(hwnd: HWND) {
 pub(super) fn close_text_view(hwnd: HWND) {
     if with(hwnd, |c| c.text_active).unwrap_or(false) {
         cancel_text_reading(hwnd);
-        // La caché se conserva: volver a abrir no repite OCR ni IA.
         with(hwnd, |c| {
             c.text_active = false;
             c.text_copied = false;
@@ -224,7 +204,6 @@ pub(super) fn on_text_copy_all_click(hwnd: HWND) {
             let _ = SetTimer(hwnd, TIMER_TEXT_COPY, 2_000, None);
         }
     }
-    // Éxito: solo el botón. Error: línea fuera del texto, con hueco.
     if with(hwnd, |c| c.text_error.is_some()).unwrap_or(false) {
         layout(hwnd);
         if let Some(hwnd) = with(hwnd, |c| c.hwnd) {
@@ -244,14 +223,11 @@ pub(super) fn on_text_activate_click(hwnd: HWND) {
     match crate::llm::enable_vision() {
         Ok(()) => {
             crate::settings::vision_enabled_from_chat();
-            // Sin salir de la vista: se relanza la IA con el envío on.
             let Some((shot, gen, cancel, window_id)) = with(hwnd, |c| {
                 c.text_state.as_ref().map(|_| (c.shot.clone(), c.text_gen, c.text_cancel.clone(), c.id))
             }).flatten() else { return };
             let Some(shot) = shot else { return };
             let Some(cancel) = cancel else { return };
-            // Marcar Pending sin tocar el OCR ya aplicado: la sonda
-            // `Some(true)` hace exactamente eso si la generación cuadra.
             with(hwnd, |c| {
                 if let Some(s) = &mut c.text_state {
                     s.apply_vision_probe(gen, Some(true));
@@ -263,8 +239,6 @@ pub(super) fn on_text_activate_click(hwnd: HWND) {
             launch_text_ai(hwnd, shot, cfg, gen, window_id, cancel);
         }
         Err(e) => {
-            // Sin fingir que se activó: error en una línea fuera del
-            // texto, durante 2 s, como en «Copiar todo».
             with(hwnd, |c| c.text_error = Some(e));
             if let Some(hwnd) = with(hwnd, |c| c.hwnd) {
                 unsafe {
@@ -288,8 +262,6 @@ mod tests {
 
     #[test]
     fn text_view_plan_tabla_interruptor_conocimiento_cache() {
-        // (use_vision, conocimiento, caché IA terminal)
-        // -> (checking, ai_requested, off_sees).
         type Row = (bool, K, bool, (bool, bool, bool));
         let rows: &[Row] = &[
             (true, K::Checked(true), false, (false, true, false)),
@@ -300,9 +272,6 @@ mod tests {
             (true, K::Checked(true), true, (false, true, false)),
             (true, K::Checked(false), true, (false, true, false)),
             (true, K::Declared(true), true, (false, true, false)),
-            // La caché terminal reutiliza la IA, pero la sonda del
-            // declarado solo texto sigue marcando `checking` (como
-            // antes: el hilo de sonda se lanza igualmente).
             (true, K::Declared(false), true, (true, true, false)),
             (true, K::Unknown, true, (false, true, false)),
             (false, K::Checked(true), false, (false, false, true)),

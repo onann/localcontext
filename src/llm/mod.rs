@@ -1,9 +1,3 @@
-//! Cliente mínimo de la API compatible con OpenAI sobre WinHTTP (sin runtime asíncrono ni TLS propio).
-//!
-//! El transporte WinHTTP está en `transport`, la construcción y el
-//! desmontaje del protocolo en `protocol` y la caché y sonda de visión
-//! en `vision`. Aquí quedan la transcripción y la conversación.
-
 use crate::{
     config::Config, harness,
     history::{image_path, Conversation, Source},
@@ -37,41 +31,24 @@ pub(crate) use vision::vision_set;
 
 pub enum Event {
     Status(String),
-    /// El texto OCR ya calculado, para guardarlo con la conversación.
     Ocr(String),
     Delta(String),
-    /// Fuentes acumuladas del turno (número, título, URL), en orden.
     Sources(Vec<Source>),
     Done,
     Error(String),
-    /// Sin texto legible y con el envío de la imagen desactivado:
-    /// `sees` es `Some(true)` solo si está comprobado o declarado que
-    /// el modelo ve imágenes; en otro caso, `None` (no se afirma nada).
     VisionOffNoText { model: String, sees: Option<bool> },
-    /// Con texto legible y envío desactivado: sugerencia discreta,
-    /// sin bloquear la respuesta con el texto.
     VisionOffWithText { model: String, sees: Option<bool> },
 }
 
-/// Eventos de la lectura de texto de la vista «Seleccionar texto»:
-/// texto plano, sin herramientas ni búsqueda, y sin tocar el historial.
 pub enum TextEvent {
-    /// Fragmento de la lectura, a medida que llega.
     Delta(String),
-    /// Lectura completa.
     Done(String),
-    /// `SIN_TEXTO`: la IA no vio texto legible.
     NoText,
-    /// Lectura completa pero cortada por `finish_reason == "length"`.
     Truncated(String),
-    // El mensaje se conserva para diagnóstico y pruebas; la vista muestra
-    // un aviso genérico sin borrar el OCR.
     #[allow(dead_code)]
     Error(String),
 }
 
-/// Lee el texto de la imagen (PNG ya ampliada por el llamador) y lo emite
-/// como texto plano. Sin `tools`, sin búsqueda y sin tocar `conv`.
 #[cfg(test)]
 pub fn transcribe_text(cfg: &Config, png: &[u8], stop: &Stop, emit: &dyn Fn(TextEvent)) {
     let (w, h) = crate::image::Image::from_png(png).map(|i| (i.w, i.h)).unwrap_or((0, 0));
@@ -128,8 +105,6 @@ pub fn transcribe_text_info(
     let body = transcribe_body(cfg, &url).to_string();
     let mut sse = Sse::default();
     let mut text = String::new();
-    // Fragmento retenido mientras lo acumulado sea un prefijo de
-    // `SIN_TEXTO`: se emite entero solo al dejar de serlo.
     let mut pending = String::new();
     let mut truncated = false;
     let mut stream_err: Option<Vec<u8>> = None;
@@ -204,9 +179,6 @@ pub fn transcribe_text_info(
     }
 }
 
-/// Escribe la traza del turno si `harness_trace` está activo. Sin claves
-/// ni cabeceras: solo modo, consultas, proveedor, resultados, tiempos,
-/// citas y motivo de parada.
 fn write_turn_trace(
     cfg: &Config,
     started: Instant,
@@ -231,9 +203,6 @@ fn write_turn_trace(
     });
 }
 
-/// Escribe el registro de diagnóstico del turno si `diagnostics_log`
-/// está activo. Solo metadatos: nunca el texto, la pregunta ni el
-/// cuerpo de error del servidor (solo código y categoría propia).
 #[allow(clippy::too_many_arguments)]
 fn write_turn_diag(
     cfg: &Config,
@@ -280,10 +249,6 @@ fn write_turn_diag(
     });
 }
 
-/// Une el guardado asíncrono de `preserve_full_async` al salir de
-/// `answer_mode_search`, por cualquier retorno. No libera el BGRA: eso
-/// lo hace el propio hilo de guardado al escribir el `-full.png`, o
-/// `release_img` de inmediato para las capturas que no lo necesitan.
 struct PreserveGuard<'a> {
     shot: &'a Shot,
 }
@@ -294,7 +259,6 @@ impl Drop for PreserveGuard<'_> {
     }
 }
 
-/// Responde al último mensaje de `conv`. Se ejecuta en un hilo propio.
 pub fn answer_mode(
     cfg: &Config,
     conv: Conversation,
@@ -306,13 +270,9 @@ pub fn answer_mode(
     answer_mode_search(cfg, conv, shot, stop, emit, forced, None)
 }
 
-/// Búsqueda inyectable: devuelve resultados y el nombre del proveedor.
 pub(crate) type SearchFn<'a> =
     dyn Fn(&str) -> Result<(Vec<search::SearchResult>, &'static str), String> + 'a;
 
-/// Como `answer_mode`, pero con búsqueda inyectada: si `search` es `Some`,
-/// esa función responde a `buscar_web` y no se toca la red. Solo lo usa
-/// la evaluación (`evals/casos.json`) con resultados simulados.
 pub(crate) fn answer_mode_search<'a>(
     cfg: &Config,
     mut conv: Conversation,
@@ -322,9 +282,6 @@ pub(crate) fn answer_mode_search<'a>(
     forced: Option<harness::Mode>,
     search: Option<&'a SearchFn<'a>>,
 ) {
-    // El modo se decide una vez, a partir del último mensaje del usuario
-    // (o el forzado por el botón «Traducir»); la fecha también es la de
-    // este turno, no de cada reintento de visión.
     let (text, auto) = last_user(&conv);
     let mode = forced.unwrap_or_else(|| harness::classify(text, auto));
     let spec = harness::spec(mode);
@@ -346,9 +303,6 @@ pub(crate) fn answer_mode_search<'a>(
     }
 
     let vkey = key(&cfg.endpoint, &cfg.model);
-    // Lo comprobado manda sobre lo declarado. Declarado solo texto no
-    // se toma como definitivo (llama-swap puede mentir): se comprueba
-    // una vez, en la primera captura; lo demás usa imagen como antes.
     let mut vision = if !cfg.use_vision {
         false
     } else if let VisionKnowledge::Checked(v) = knowledge(cfg) {
@@ -370,9 +324,6 @@ pub(crate) fn answer_mode_search<'a>(
                 save_checked(&cfg.endpoint, &cfg.model, false);
                 false
             }
-            // Error (401, 5xx pasajero, red…): no se guarda nada; se
-            // intenta con imagen este turno para que el error real
-            // del servidor se vea, no un «no admite imágenes».
             LockedProbe::Probed(VisionCheck::Error(_)) => true,
             LockedProbe::Probed(VisionCheck::Cancelled) | LockedProbe::Cancelled => {
                 let _ = shot.preserve_full(&crate::history::full_path(&conv.id));
@@ -389,8 +340,6 @@ pub(crate) fn answer_mode_search<'a>(
     loop {
         if !vision && conv.ocr.is_none() {
             emit(Event::Status(crate::i18n::t_current(crate::i18n::Key::ReadingCaptureText).into()));
-            // Por la cola única: este hilo de respuesta espera su turno
-            // en vez de abrir un segundo motor de OCR a la vez.
             match ocr::recognize_shot_sync(std::sync::Arc::clone(shot), stop) {
                 Ok(t) => {
                     if cfg.diagnostics_log {
@@ -414,9 +363,6 @@ pub(crate) fn answer_mode_search<'a>(
             let _ = shot.preserve_full(&crate::history::full_path(&conv.id));
             write_turn_trace(cfg, trace_started, mode, &[], "", &[], "no_text_in_capture");
             write_turn_diag(cfg, trace_started, shot, &vkey, false, diag_ocr_chars, None, None, "error", Some("no_text"));
-            // Comprobado que no ve: eso se dice tal cual. Con el envío
-            // desactivado el motivo es el interruptor, no el modelo:
-            // se ofrece activarlo y reintentar sin culpar al modelo.
             if matches!(knowledge(cfg), VisionKnowledge::Checked(false)) {
                 return emit(Event::Error(crate::i18n::t_current(crate::i18n::Key::NoModelNoText).replace("{}", &cfg.model)));
             }
@@ -425,14 +371,6 @@ pub(crate) fn answer_mode_search<'a>(
             }
             return emit(Event::Error(crate::i18n::t_current(crate::i18n::Key::NoTextNoVision).into()));
         }
-        // El PNG ya existe y el OCR, si hizo falta, se hizo a tamaño
-        // completo. Si la captura supera `MAX_SEND`, se conserva el
-        // original en `-full.png` en un hilo propio, en paralelo a la
-        // petición: la primera respuesta no espera a codificarlo, y el
-        // propio hilo suelta el BGRA en cuanto el archivo está escrito.
-        // Si no lo necesita (o ya está guardado), el BGRA se suelta
-        // aquí, antes de la petición, como antes. El guard solo une el
-        // hilo al salir por cualquier retorno.
         if shot.preserve_full_async(&crate::history::full_path(&conv.id)) {
             shot.release_img();
         }
@@ -442,7 +380,6 @@ pub(crate) fn answer_mode_search<'a>(
             write_turn_diag(cfg, trace_started, shot, &vkey, diag_image_sent, diag_ocr_chars, diag_http_status, diag_first_text_ms, "stopped", None);
             return;
         }
-        // Comprobado que no ve: no se sugiere activar nada.
         if !vision && !cfg.use_vision && !vision_off_announced && !matches!(knowledge(cfg), VisionKnowledge::Checked(false)) {
             vision_off_announced = true;
             emit(Event::VisionOffWithText { model: cfg.model.clone(), sees: sees(&knowledge(cfg)) });
@@ -461,24 +398,15 @@ pub(crate) fn answer_mode_search<'a>(
         let url = vision.then(|| {
             format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(shot.png()))
         });
-        // Con búsqueda inyectada (evaluación) la instrucción debe ofrecer
-        // buscar aunque `search_active(cfg)` sea falso.
         let search_available = search.is_some() || search_active(cfg);
         let mut messages = build_messages_for(cfg, &conv, url.as_deref(), mode, &today, search_available);
         let mut tools_disabled = false;
         let mut round = 0usize;
-        // Búsquedas ya hechas en este turno, entre todas las rondas: el
-        // límite del modo se aplica también a varias `tool_calls` de una
-        // misma ronda, que se responden sin tocar la red.
         let mut searches_done = 0usize;
-        // Si la ronda anterior emitió texto y luego buscó, el siguiente texto
-        // no debe quedar pegado al anterior.
         let mut separator_pending = false;
         let mut vision_fallback = false;
-        // Fuentes del turno, numeradas por URL entre rondas.
         let mut source_by_url: HashMap<String, usize> = HashMap::new();
         let mut sources: Vec<Source> = Vec::new();
-        // Para la traza: búsquedas hechas y texto completo del turno.
         let mut trace_attempts: Vec<crate::trace::Attempt> = Vec::new();
         let mut turn_text = String::new();
         while round < spec.max_rounds {
@@ -487,7 +415,6 @@ pub(crate) fn answer_mode_search<'a>(
                 write_turn_diag(cfg, trace_started, shot, &vkey, diag_image_sent, diag_ocr_chars, diag_http_status, diag_first_text_ms, "stopped", None);
                 return;
             }
-            // La última ronda va sin tools para forzar una respuesta final.
             let with_tools = spec.tools && search_available && !tools_disabled && round + 1 < spec.max_rounds;
             let body = chat_body(cfg, &messages, with_tools).to_string();
             let (mut sse, mut err, mut stream_err, mut got, mut round_text, mut calls) =
@@ -544,8 +471,6 @@ pub(crate) fn answer_mode_search<'a>(
                     write_turn_diag(cfg, trace_started, shot, &vkey, diag_image_sent, diag_ocr_chars, diag_http_status, diag_first_text_ms, if got { "done" } else { "error" }, if got { None } else { Some("no_text") });
                     return emit(if got { Event::Done } else { Event::Error(crate::i18n::t_current(crate::i18n::Key::NoTextReturned).into()) });
                 }
-                // Los mensajes de herramienta viven solo en este turno: el
-                // historial de chat solo guarda la respuesta final.
                 messages.push(json!({
                     "role": "assistant",
                     "content": if round_text.is_empty() { Value::Null } else { json!(round_text) },
@@ -617,7 +542,6 @@ pub(crate) fn answer_mode_search<'a>(
                 continue;
             }
             if vision && !got && rejects_images(status, &err) {
-                // Solo este turno: un rechazo no tapa a lo comprobado.
                 vision = false;
                 vision_fallback = true;
                 break;
@@ -688,8 +612,6 @@ mod tests {
     }
     #[test]
     fn initial_uses_checked_before_declared() {
-        // `vision_checked` manda aunque `use_vision` sea true: el OCR
-        // de fondo no se lanza para un modelo sabido de solo texto.
         let mut cfg = Config { endpoint: "http://vision-initial-test".into(), model: "m".into(), use_vision: true, ..Default::default() };
         cfg.vision_checked.insert("http://vision-initial-test|m".into(), false);
         assert!(!initial(&cfg, false));
@@ -702,9 +624,6 @@ mod tests {
 
     #[test]
     fn initial_tabla_disco_sesion_declarado() {
-        // Sin sonda (probe_declared=false): disco -> sesión ->
-        // declarado -> desconocido (que asume visión). Un modelo
-        // distinto por fila: las cachés de sesión son globales.
         let endpoint = "http://initial-tabla/v1";
         type Row = (Option<bool>, Option<bool>, Option<bool>, bool);
         let rows: &[Row] = &[
@@ -729,7 +648,6 @@ mod tests {
                 cfg.vision_checked.insert(key(endpoint, &model), *v);
             }
             assert_eq!(initial(&cfg, false), *expected, "{disk:?}/{session:?}/{declared:?}");
-            // El interruptor manda sobre todo lo demás.
             cfg.use_vision = false;
             assert!(!initial(&cfg, false), "{disk:?}/{session:?}/{declared:?} con use_vision=false");
         }
@@ -871,8 +789,6 @@ mod tests {
         assert!(sent.contains(BOLD_INSTRUCTION), "{sent}");
         assert!(!sent.contains("buscar_web"), "{sent}");
         assert!(!cfg.system_prompt.contains("negrita"), "{}", cfg.system_prompt);
-        // Al quitar la instrucción de búsqueda, la de negrita queda y la
-        // del modo pasa a la versión sin búsqueda.
         msgs[0]["content"] = json!(format!("{BOLD_INSTRUCTION}\n\nbuscar_web"));
         strip_search_instruction(&mut msgs, &cfg, harness::Mode::Fast, "2026-12-29");
         assert_eq!(
@@ -964,9 +880,6 @@ mod tests {
     }
 
     fn run_answer_mode(cfg: Config, chat: &Fake, forced: Option<harness::Mode>, text: &str) -> Vec<String> {
-        // `LOCALCOMPANION_DATA` es global al proceso: sin este cerrojo,
-        // una comprobación automática podría guardar en el directorio
-        // de otro test en paralelo.
         let _guards = answer_guard();
         let data = std::env::temp_dir().join(format!("lc-llm-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&data);
@@ -998,12 +911,6 @@ mod tests {
         events.into_inner().unwrap()
     }
 
-    /// Tiempo del primer envío de un modelo sin visión hasta la
-    /// decisión tras el OCR de la captura (sin texto en caché).
-    /// La captura sintética no devuelve texto reconocible, así que el
-    /// envío sale por `VisionOffNoText` antes de HTTP, como en
-    /// producción con una captura sin texto: es justo la parte que
-    /// pasa por la cola de OCR. Mediana de 3 envíos 1920x1080. Solo a mano.
     #[test]
     #[ignore = "medición de tiempo de primer envío: solo a mano con --ignored -- --nocapture"]
     fn tiempo_primer_envio_sin_vision() {
@@ -1017,9 +924,6 @@ mod tests {
             let mut cfg = test_cfg(&format!("{}/v1", chat.base));
             cfg.use_vision = false;
             cfg.web_search = false;
-            // Ruido sintético (la misma imagen antes y después): el OCR
-            // devuelve 0 caracteres, así que la medida cubre OCR +
-            // decisión, no la petición HTTP.
             let mut px = Vec::new();
             for i in 0..1920u32 * 1080 {
                 px.extend([(i % 251) as u8, ((i / 251) % 251) as u8, ((i / 631) % 251) as u8, 255]);
@@ -1056,8 +960,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&data);
     }
 
-    /// Servidor que marca la petición recibida y tarda 1,5 s en responder:
-    /// permite comprobar que el BGRA se suelta antes de la respuesta.
     fn slow_server() -> (String, std::sync::Arc<AtomicBool>) {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1100,8 +1002,6 @@ mod tests {
 
     #[test]
     fn bgra_se_suelta_antes_de_que_responda_el_servidor() {
-        // `LOCALCOMPANION_DATA` es global: sin este cerrojo, otro test
-        // puede cambiarlo a mitad de esta captura.
         let _guards = answer_guard();
         for (w, h) in [(100u32, 100u32), (1600, 1000)] {
             let (base, received) = slow_server();
@@ -1149,9 +1049,6 @@ mod tests {
                     std::thread::sleep(std::time::Duration::from_millis(10));
                 }
                 assert!(received.load(Ordering::Relaxed), "el servidor no recibió la petición");
-                // La respuesta tarda 1,5 s: el BGRA debe soltarse
-                // antes, ya sea de inmediato (pequeña) o al terminar
-                // el guardado (grande), no al terminar la respuesta.
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
                 while shot.with_img(|_| ()).is_some() && std::time::Instant::now() < deadline {
                     std::thread::sleep(std::time::Duration::from_millis(10));
@@ -1193,8 +1090,6 @@ mod tests {
 
     #[test]
     fn contrastado_limit_is_three_searches_and_last_has_no_tools() {
-        // «¿Cuál es la capital…?» es Contrastado: 3 rondas con herramientas
-        // (3 búsquedas) y una última sin herramientas.
         let chat = fake_server(vec![
             (200, sse(vec![tool_delta("c1", "buscar_web", r#"{"consulta":"uno"}"#)])),
             (200, sse(vec![tool_delta("c2", "buscar_web", r#"{"consulta":"dos"}"#)])),
@@ -1213,8 +1108,6 @@ mod tests {
 
     #[test]
     fn fast_limit_is_one_search_and_last_has_no_tools() {
-        // Sin «¿» ni palabra de hechos, el modo es Rápido: una sola ronda
-        // con herramientas y la final sin ellas.
         let chat = fake_server(vec![
             (200, sse(vec![tool_delta("c1", "buscar_web", r#"{"consulta":"uno"}"#)])),
             (200, sse(vec![tool_delta("c2", "buscar_web", r#"{"consulta":"dos"}"#)])),
@@ -1230,8 +1123,6 @@ mod tests {
 
     #[test]
     fn fast_limit_counts_every_tool_call_in_a_round() {
-        // Rápido: una sola búsqueda en todo el turno. Dos `buscar_web` en
-        // la misma ronda: la segunda recibe el límite sin tocar la red.
         let chat = fake_server(vec![
             (200, sse(vec![
                 tool_delta_idx(0, "c1", "buscar_web", r#"{"consulta":"uno"}"#),
@@ -1402,7 +1293,6 @@ mod tests {
         assert_eq!(list[0].aliases, vec!["glimmer".to_string()]);
         assert_eq!(list[1].vision, Some(false));
         assert_eq!(list[2].vision, None);
-        // Un alias escrito a mano declara la misma visión que su id.
         let v: Value = serde_json::from_str(r#"{"data":[
             {"id":"with","architecture":{"input_modalities":["text","image"]},"meta":{"llamaswap":{"aliases":["glimmer"]}}}]}"#).unwrap();
         assert_eq!(declared_vision(&v, "glimmer"), Some(true));
@@ -1412,8 +1302,6 @@ mod tests {
     #[test]
     fn cache_declared_updates_without_overwriting_checked() {
         let endpoint = "http://cache-test/v1";
-        // Lo comprobado ya está en la caché: la recarga declarada no
-        // debe pisarlo (cachés separadas).
         vision_set(&format!("{endpoint}|checked"), true);
         let list = vec![
             ModelInfo { id: "m".into(), vision: Some(true), aliases: vec!["alias".into()] },
@@ -1426,7 +1314,6 @@ mod tests {
         assert_eq!(declared_known(&key(endpoint, "checked")), Some(false));
         assert_eq!(checked_known(&format!("{endpoint}|checked")), Some(true));
         assert_eq!(declared_known(&key(endpoint, "unknown")), None);
-        // Si el servidor cambia lo declarado, la siguiente recarga lo refleja.
         let changed = vec![ModelInfo { id: "m".into(), vision: Some(false), aliases: vec![] }];
         cache_declared(endpoint, &changed);
         assert_eq!(declared_known(&key(endpoint, "m")), Some(false));
@@ -1434,8 +1321,6 @@ mod tests {
 
     #[test]
     fn checked_vision_wins_in_answer() {
-        // Sin visión comprobada, `answer` pediría la lista de modelos; con
-        // `vision_checked` no hace falta y manda la imagen o el OCR.
         let chat = fake_server(vec![(200, sse(vec![content_delta("hola")]))]);
         let mut cfg = test_cfg(&format!("{}/v1", chat.base));
         cfg.use_vision = true;
@@ -1457,8 +1342,6 @@ mod tests {
 
     #[test]
     fn vision_rejection_falls_back_to_ocr_after_release() {
-        // Primera petición con imagen rechazada: la siguiente va solo con
-        // el texto OCR (sin `image_url`), tras liberar la captura.
         let chat = fake_server(vec![
             (400, r#"{"error":{"message":"image input is not supported"}}"#.into()),
             (200, sse(vec![content_delta("ok") ])),
@@ -1475,7 +1358,6 @@ mod tests {
         assert!(reqs[1].contains("captura"), "{}", reqs[1]);
     }
 
-    /// Al parar, el servidor debe notar el corte enseguida; si no, seguiría generando.
     #[test]
     fn stopping_closes_the_connection() {
         use std::io::{Read, Write};
@@ -1496,13 +1378,8 @@ mod tests {
         assert!(rx.recv_timeout(std::time::Duration::from_secs(3)).is_ok(), "la conexión sigue abierta");
     }
 
-    // --- Comprobación automática de visión declarada solo texto ---
-
     static ANSWER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-    /// ANSWER_LOCK (serializa LOCALCOMPANION_DATA dentro de llm)
-    /// más el cerrojo común de config: Ajustes fija la misma variable
-    /// global y no debe hacerlo a mitad de una captura de estos tests.
     fn answer_guard() -> (std::sync::MutexGuard<'static, ()>, std::sync::MutexGuard<'static, ()>) {
         (
             ANSWER_LOCK.lock().unwrap_or_else(|e| e.into_inner()),
@@ -1557,8 +1434,6 @@ mod tests {
 
     fn run_in_unique_dir(cfg: Config, chat: &Fake, forced: Option<harness::Mode>, text: &str) -> (Vec<String>, std::path::PathBuf) {
         let _guards = answer_guard();
-        // Las aserciones de estado van en español: se fija el idioma
-        // bajo el cerrojo para no heredar el de otro test.
         crate::i18n::set_from_config_value("es");
         let data = unique_data_dir();
         let events = run_in_dir(cfg, chat, forced, text, &data);
@@ -1574,9 +1449,6 @@ mod tests {
         (events, data)
     }
 
-    /// Como `do_answer`, pero con el OCR de la captura dado: `Some("")`
-    /// es el caso sin texto legible, que los demás helpers no cubren
-    /// (fijan `Some("captura")`).
     fn do_answer_ocr(cfg: Config, _chat: &Fake, forced: Option<harness::Mode>, text: &str, cancel: &Stop, ocr: Option<String>) -> Vec<String> {
         let conv = Conversation {
             id: "llm-cycle".into(),
@@ -1680,7 +1552,6 @@ mod tests {
         assert!(reqs[1].contains("¿Qué dos colores"), "{}", reqs[1]);
         assert!(reqs[2].contains("image_url"), "{}", reqs[2]);
         assert_eq!(read_saved_checked(&data, &cfg.endpoint, "test"), Some(true));
-        // Al guardar se relee el disco: el resto de campos no se pisa.
         let v: Value = serde_json::from_slice(&std::fs::read(data.join("config.json")).unwrap()).unwrap();
         assert_eq!(v["hotkey"], "Ctrl+Shift+Space");
         assert_eq!(v["system_prompt"], "Prompt distinto.");
@@ -1748,8 +1619,6 @@ mod tests {
 
     #[test]
     fn second_capture_does_not_probe_again() {
-        // Un solo servidor: lista, sonda, chat y luego solo el chat de
-        // la segunda captura (mismo endpoint, caché de sesión).
         let chat = fake_server(vec![
             (200, text_only_models("test")),
             (200, probe_reply("rojo y azul")),
@@ -1763,8 +1632,6 @@ mod tests {
         assert!(events.iter().any(|e| e == "done"), "{events:?}");
         assert_eq!(read_saved_checked(&data, &cfg.endpoint, "test"), Some(true));
         assert_eq!(chat.requests.lock().unwrap().len(), 3);
-        // Segunda captura con la misma configuración en memoria (sin
-        // vision_checked): la caché de sesión comprobada evita sonda y lista.
         let _guards = answer_guard();
         let events2 = run_in_dir(cfg, &chat, None, "¿Y esto?", &data);
         assert!(events2.iter().any(|e| e == "done"), "{events2:?}");
@@ -1784,11 +1651,8 @@ mod tests {
         assert!(initial(&cfg, true));
     }
 
-    // --- Envío de la imagen desactivado (`use_vision = false`) ---
-
     #[test]
     fn vision_off_no_text_checked_yes_says_off_and_sends_nothing() {
-        // Sin servidor con respuestas: cualquier petición lo notaría.
         let chat = fake_server(vec![]);
         let mut cfg = test_cfg(&format!("{}/v1", chat.base));
         cfg.web_search = false;
@@ -1823,7 +1687,6 @@ mod tests {
 
     #[test]
     fn vision_off_no_text_checked_no_keeps_no_model_no_text() {
-        // Comprobado que no ve: el motivo es el modelo, no el interruptor.
         let chat = fake_server(vec![]);
         let mut cfg = test_cfg(&format!("{}/v1", chat.base));
         cfg.web_search = false;
@@ -1874,8 +1737,6 @@ mod tests {
 
     #[test]
     fn vision_off_with_text_checked_no_does_not_suggest() {
-        // Comprobado que no ve y con texto: se responde con el texto
-        // sin sugerir activar el envío de la imagen.
         let chat = fake_server(vec![(200, sse(vec![content_delta("hola")]))]);
         let mut cfg = test_cfg(&format!("{}/v1", chat.base));
         cfg.web_search = false;
@@ -1934,8 +1795,6 @@ mod tests {
             "¿Qué es esto?",
             Some(String::new()),
             |_dir| {
-                // La configuración en disco, igual que la de memoria
-                // salvo el interruptor apagado.
                 let mut disk = cfg.clone();
                 disk.use_vision = false;
                 disk.save().unwrap();
@@ -1943,7 +1802,6 @@ mod tests {
         );
         assert_eq!(events, vec!["vision_off_no_text:test:Some(true)"], "{events:?}");
         assert!(chat.requests.lock().unwrap().is_empty());
-        // El botón del chat: activar y repetir la misma pregunta.
         let _guards = answer_guard();
         enable_vision().unwrap();
         let mut reloaded = Config::load();
@@ -1978,8 +1836,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&data);
     }
 
-    /// Servidor que no responde (o responde a medias) y registra el
-    /// instante en que la conexión del cliente se cierra de verdad.
     fn close_detect_server(phase: &'static str) -> (String, std::sync::Arc<std::sync::Mutex<Option<std::time::Instant>>>) {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2016,7 +1872,6 @@ mod tests {
                 }
                 _ => {}
             }
-            // Sin cabeceras (o a medias): esperar el cierre del cliente.
             let mut b = [0u8; 1];
             loop {
                 match stream.read(&mut b) {
@@ -2133,9 +1988,6 @@ mod tests {
         assert!(res.is_err());
     }
 
-    /// Texto esperado de un código de error en cualquiera de los tres
-    /// idiomas (el idioma actual lo fija el arranque; los tests no lo
-    /// cambian, pero no se asume aquí).
     fn any_language_text(key: crate::i18n::Key) -> Vec<String> {
         use crate::i18n::{t, LanguageCode};
         [LanguageCode::En, LanguageCode::Es, LanguageCode::Gl]
@@ -2205,11 +2057,6 @@ mod tests {
 
     #[test]
     fn connect_timeout_reports_timeout() {
-        // IP de documentación que no responde: el timeout de conexión
-        // de WinHTTP debe agotarse y el código `ERROR_WINHTTP_TIMEOUT`
-        // de `WINHTTP_ASYNC_RESULT.dwError` traducirse al texto claro.
-        // (El timeout de recepción no dispara en modo asíncrono con
-        // este WinHTTP; el de conexión sí, con reintentos.)
         let stop = Stop::new();
         let started = std::time::Instant::now();
         let res = request_ext("http://10.255.255.1:81/v1", "POST", Some(b"{}"), &[], (500, 500, 500, 500), &stop, &mut |_, _| true);
@@ -2220,8 +2067,6 @@ mod tests {
     }
 
     fn process_handle_count() -> u32 {
-        // `Win32_System_Diagnostics` no está activado en el crate
-        // `windows` de este proyecto: FFI directa a kernel32.
         use windows::Win32::{Foundation::{BOOL, HANDLE}, System::Threading::GetCurrentProcess};
         extern "system" {
             fn GetProcessHandleCount(hprocess: HANDLE, pdwhandlecount: *mut u32) -> BOOL;
@@ -2238,13 +2083,6 @@ mod tests {
         counters.WorkingSetSize
     }
 
-    /// En la batería, otros tests en paralelo abren y cierran handles
-    /// del mismo proceso y contaminan el conteo. Por eso el test se
-    /// relanza como proceso hijo con solo este test: ahí el conteo es
-    /// de la petición. Devuelve `true` si ya se ejecutó en el hijo (y
-    /// este test puede volver); en el hijo, marcado por la variable,
-    /// devuelve `false` y corre el cuerpo sin relanzar. Un fallo del
-    /// hijo es un fallo aquí, con su salida, y no se sube el tope ni
     #[test]
     fn two_hundred_stops_at_random_moments_leak_nothing() {
         if crate::util::relaunch_alone("llm::tests::two_hundred_stops_at_random_moments_leak_nothing") {
@@ -2278,8 +2116,6 @@ mod tests {
                 *seen_accepted.lock().unwrap() += 1;
                 match i % 4 {
                     0 => {
-                        // Conectando: retardo antes de cabeceras; la
-                        // parada cae a mitad de este retardo.
                         std::thread::sleep(std::time::Duration::from_millis(150));
                     }
                     2 => {
@@ -2287,15 +2123,12 @@ mod tests {
                         let _ = stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n", chunk.len(), chunk).as_bytes());
                     }
                     3 => {
-                        // Justo al acabar: respuesta completa.
                         let body = "ok";
                         let _ = stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).as_bytes());
                         continue;
                     }
                     _ => {}
                 }
-                // Sin cabeceras, a medias o con retardo: esperar el cierre
-                // del cliente y contar que se vio.
                 let mut b = [0u8; 1];
                 loop {
                     match stream.read(&mut b) {
@@ -2322,9 +2155,6 @@ mod tests {
                     let r = request(&format!("{base}/v1/chat/completions"), "", Some(b"{}"), &stop, &mut |_, _| true);
                     (r, started.elapsed())
                 });
-                // Esperar a que el servidor lea la petición: así la
-                // parada cae siempre en una petición en curso y las
-                // fases del servidor no se desincronizan.
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
                 while *accepted.lock().unwrap() <= before && std::time::Instant::now() < deadline {
                     std::thread::sleep(std::time::Duration::from_millis(1));
@@ -2335,10 +2165,6 @@ mod tests {
                 handle.join().unwrap()
             })
         };
-        // Calentamiento: 100 paradas antes de la línea base. WinHTTP
-        // reserva handles internos la primera vez (y solo la primera),
-        // así que la base debe medirse ya saturada para no confundir
-        // esa reserva con una fuga.
         for _ in 0..100 {
             let (_res, elapsed) = run_one(next_delay());
             assert!(elapsed < std::time::Duration::from_secs(1), "calentamiento: {elapsed:?}");
@@ -2499,8 +2325,6 @@ mod tests {
         assert!(!events.iter().any(|e| e == "done" || e.starts_with("error:")), "{events:?}");
         assert!(requests.lock().unwrap().len() <= 2, "{:?}", requests.lock().unwrap());
         assert_eq!(read_saved_checked(&data, &cfg.endpoint, "test"), None);
-        // Cancelada durante la sonda, el original >1568 px debe quedar
-        // en el historial a su ancho original, no solo reducido.
         let full = data.join("history").join("llm-cycle-full.png");
         let img = crate::image::Image::from_png(&std::fs::read(&full).unwrap_or_else(|e| panic!("falta {full:?}: {e}"))).unwrap();
         assert_eq!(img.w, 2000);
@@ -2595,8 +2419,6 @@ mod tests {
             let first = scope.spawn(|| {
                 do_answer(cfg.clone(), &dummy, None, "¿Qué es esto?", &first_cancel)
             });
-            // Esperar a que la primera captura esté dentro de la sonda
-            // lenta (ya tiene el cerrojo de la sonda).
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             while !probe_started.load(Ordering::Relaxed) {
                 assert!(std::time::Instant::now() < deadline, "la primera captura no llegó a la sonda");
@@ -2607,8 +2429,6 @@ mod tests {
                 let ev = do_answer(cfg.clone(), &dummy, None, "¿Y esto?", &second_cancel);
                 (ev, started.elapsed())
             });
-            // La segunda debe estar ya esperando el cerrojo cuando se
-            // pulsa «Parar»: no debe esperar a que acabe la sonda.
             std::thread::sleep(std::time::Duration::from_millis(250));
             second_cancel.request();
             let (second_events, second_elapsed) = second.join().unwrap();
@@ -2642,7 +2462,7 @@ mod tests {
         assert_eq!(v["http_status"], 200);
         assert_eq!(v["model"], "test");
         assert_eq!(v["image_sent"], false);
-        assert_eq!(v["ocr_chars"], 7); // «captura» de `do_answer`
+        assert_eq!(v["ocr_chars"], 7);
         assert!(v["origin"].as_str().unwrap().starts_with("http://127.0.0.1:"), "{v}");
         assert!(!v["origin"].as_str().unwrap().contains("/v1"), "{v}");
         for decoy in ["SECRETA", "Pregunta", "Respuesta", "captura", "diagnostico"] {
@@ -2680,9 +2500,6 @@ mod tests {
         counters.PrivateUsage / (1024 * 1024)
     }
 
-    /// Atribución de petición: PNG reducido, su base64, el cuerpo JSON y
-    /// una petición WinHTTP de ida y vuelta contra el servidor simulado.
-    /// Solo a mano con `-- --ignored`.
     #[test]
     #[ignore = "atribución de memoria: solo a mano con --ignored -- --nocapture"]
     fn atribucion_base64_json_y_winhttp() {

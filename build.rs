@@ -1,5 +1,3 @@
-//! Incrusta icono y manifiesto generando a mano un objeto COFF con la sección `.rsrc`.
-//! Así no hace falta `rc.exe` (SDK de Windows) ni `windres`.
 use std::{env, fs, path::Path};
 
 const MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -51,7 +49,6 @@ fn coff(res: &[(u32, u32, Vec<u8>)]) -> Vec<u8> {
             _ => types.push((r.0, vec![i])),
         }
     }
-    // Disposición: raíz | directorios de tipo | directorios de idioma | entradas de datos | datos
     let root = 16 + 8 * types.len();
     let type_dirs: usize = types.iter().map(|t| 16 + 8 * t.1.len()).sum();
     let lang_base = root + type_dirs;
@@ -117,7 +114,7 @@ fn coff(res: &[(u32, u32, Vec<u8>)]) -> Vec<u8> {
     for r in relocs {
         o.extend(r.to_le_bytes());
         o.extend(0u32.to_le_bytes());
-        o.extend(3u16.to_le_bytes()); // IMAGE_REL_AMD64_ADDR32NB
+        o.extend(3u16.to_le_bytes());
     }
     o.extend(b".rsrc\0\0\0");
     o.extend(0u32.to_le_bytes());

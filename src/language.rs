@@ -1,15 +1,6 @@
-//! Detección local del idioma de la captura, sin red ni dependencias.
-//!
-//! El idioma de la captura se decide por una heurística de palabras
-//! frecuentes y diacríticos: solo se afirma con una ventaja clara y
-//! texto suficiente; lo corto o dudoso devuelve `None` (sin botón
-//! «Traducir»). El idioma de la interfaz es `i18n::current`.
 const STOP: &[(&str, &[&str])] = &[
     ("en", &["the", "is", "and", "of", "to", "in", "you", "that", "it", "for", "on", "are", "as", "with", "at", "by", "they", "this", "have", "from", "or", "not", "but", "we", "he", "she"]),
     ("es", &["el", "la", "los", "las", "un", "una", "de", "del", "que", "es", "con", "por", "para", "en", "y", "lo", "su", "al", "este", "esto", "como", "más", "pero", "los", "del"]),
-    // Gallego: las palabras compartidas con el español puntúan igual
-    // en ambos, así que hace falta un distintivo (unha, non, xa…)
-    // para ganar por dos: en duda, `None` (sin botón «Traducir»).
     ("gl", &["unha", "non", "xa", "moi", "sen", "tamén", "agora", "outro", "outra", "iso", "isto", "de", "que", "en", "e", "con", "por", "para", "do", "da", "os", "as", "un", "este", "como", "máis", "pero", "se", "a", "o"]),
     ("fr", &["le", "la", "les", "des", "une", "de", "à", "et", "est", "que", "qui", "il", "elle", "au", "du", "dans", "par", "pour", "sur", "avec", "je", "nous"]),
     ("de", &["der", "die", "das", "und", "ist", "ein", "eine", "mit", "für", "auf", "zu", "im", "den", "ich", "wir", "von", "die", "nicht", "das"]),
@@ -17,7 +8,6 @@ const STOP: &[(&str, &[&str])] = &[
     ("pt", &["o", "a", "os", "as", "um", "uma", "de", "que", "é", "em", "do", "da", "para", "com", "não", "os", "as", "isto", "este"]),
 ];
 
-/// Idioma probable de `text`, o `None` si es corto o dudoso.
 pub fn detect_language(text: &str) -> Option<&'static str> {
     let words: Vec<String> = text
         .to_lowercase()
@@ -36,7 +26,6 @@ pub fn detect_language(text: &str) -> Option<&'static str> {
             }
         }
     }
-    // Diacríticos muy propios de un idioma dan un punto extra.
     if text.contains('ñ') {
         if let Some(s) = scores.iter_mut().find(|(l, _)| *l == "es") { s.1 += 1; }
     }
@@ -60,8 +49,6 @@ pub fn should_translate(text: &str, user_lang: &str) -> bool {
     detect_language(text).is_some_and(|lang| lang != user_lang)
 }
 
-/// Nombre del idioma de destino para la instrucción de traducción.
-/// Solo lo ejercita su test: la app usa `i18n::LanguageCode::own_name()`.
 #[cfg(test)]
 pub fn language_name(code: &str) -> &'static str {
     match code {
@@ -86,7 +73,6 @@ mod tests {
         assert_eq!(detect_language("Le prix n'est pas le même et vous devez payer pour cela"), Some("fr"));
         assert_eq!(detect_language("Der Preis ist nicht der gleiche und Sie müssen dafür zahlen"), Some("de"));
         assert_eq!(detect_language("O prezo non é o mesmo e non tes que pagar por iso xa"), Some("gl"));
-        // Español y gallego se parecen: sin distintivos claros, duda.
         assert_eq!(detect_language("O prezo é o mesmo e non hai que pagar"), None);
     }
 

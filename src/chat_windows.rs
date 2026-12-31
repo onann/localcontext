@@ -1,31 +1,15 @@
-//! Estado por ventana: colección indexada por `HWND`, identificadores
-//! únicos y no reutilizables, y fuentes compartidas por escala de
-//! pantalla. No conoce el contenido de `Chat`: el registro es genérico
-//! y `chat.rs` lo instancia con su estado.
-//!
-//! El identificador es el que distingue una ventana de otra aunque el
-//! sistema reutilice su `HWND`: un aviso asíncrono solo se aplica si
-//! `HWND` **e** identificador coinciden con la ventana registrada.
-
 use std::collections::HashMap;
 use windows::Win32::{
     Foundation::{HWND, RECT},
     Graphics::Gdi::{DeleteObject, HFONT, HGDIOBJ},
 };
 
-/// Máximo de ventanas de consulta abiertas a la vez. Las ocultas para
-/// capturar cuentan: siguen abiertas. La ventana cerrada en memoria
-/// (oculta reutilizable) no cuenta: está cerrada.
 pub const MAX_WINDOWS: usize = 20;
 
-/// ¿Cabe abrir otra ventana con `visible` ya visibles?
 pub fn can_open_new(visible: usize) -> bool {
     visible < MAX_WINDOWS
 }
 
-/// Estado explícito de una ventana de consulta: no se deduce de si su
-/// `HWND` está visible, porque una ventana puede estar oculta para
-/// capturar y seguir abierta.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum WindowState {
     Open,
@@ -34,19 +18,15 @@ pub enum WindowState {
 }
 
 impl WindowState {
-    /// Cuenta como abierta para el límite y para las consultas abiertas.
     pub fn counts_as_open(self) -> bool {
         self != WindowState::Closed
     }
 }
 
-/// Número de ventanas abiertas según su estado explícito.
 pub fn count_open(states: &[WindowState]) -> usize {
     states.iter().filter(|s| s.counts_as_open()).count()
 }
 
-/// Título distinguible para Alt+Tab: inicio de la conversación y hora.
-/// El llamante elige la base («Captura» si aún no hay mensajes).
 pub fn make_title(base: &str, time: &str) -> String {
     format!("{base} · {time}")
 }
@@ -59,18 +39,10 @@ fn clamp_into_work(r: RECT, work: RECT) -> RECT {
     RECT { left, top, right: left + w, bottom: top + h }
 }
 
-/// ¿La esquina superior izquierda de `r` queda a menos de un paso de
-/// la de alguna ventana de `existing`? A un paso exacto no hay choque.
 fn corner_too_close(r: RECT, existing: &[RECT], step: (i32, i32)) -> bool {
     existing.iter().any(|e| (r.left - e.left).abs() < step.0 && (r.top - e.top).abs() < step.1)
 }
 
-/// Posición en cascada: respeta la posición junto a la zona capturada y
-/// solo desplaza si la esquina superior izquierda queda a menos de un
-/// paso de la de otra ventana abierta. Avanza en diagonal (derecha y
-/// abajo a la vez) un paso; si el paso no cabe en un eje, ese eje vuelve
-/// al inicio del área útil y el otro sigue avanzando. Nunca dos ventanas
-/// en el mismo sitio y siempre dentro de `work`.
 pub fn cascade_position(candidate: RECT, work: RECT, existing: &[RECT], step: (i32, i32)) -> RECT {
     let (w, h) = {
         let start = clamp_into_work(candidate, work);
@@ -87,8 +59,6 @@ pub fn cascade_position(candidate: RECT, work: RECT, existing: &[RECT], step: (i
         if !corner_too_close(last, existing, step) {
             return last;
         }
-        // Paso diagonal: derecha y abajo a la vez. El eje que no cabe
-        // vuelve al inicio del área útil; el otro sigue avanzando.
         let mut nx = x + step.0;
         let mut ny = y + step.1;
         if nx + w > work.right {
@@ -98,8 +68,6 @@ pub fn cascade_position(candidate: RECT, work: RECT, existing: &[RECT], step: (i
             ny = work.top;
         }
         if nx == x && ny == y {
-            // Ambos ejes se han reiniciado al mismo sitio: avanza un
-            // eje para no repetir la esquina.
             nx = x + step.0;
             if nx + w > work.right {
                 nx = work.left;
@@ -112,19 +80,13 @@ pub fn cascade_position(candidate: RECT, work: RECT, existing: &[RECT], step: (i
     last
 }
 
-/// Borradores sin enviar guardados en memoria al cerrar: `(id, texto)`,
-/// de más antiguo a más reciente.
 pub const MAX_DRAFTS: usize = 20;
-/// Tope de caracteres de un borrador guardado.
 pub const MAX_DRAFT_CHARS: usize = 2000;
 
-/// Recorta un borrador a `MAX_DRAFT_CHARS` caracteres.
 pub fn truncate_draft(text: &str) -> String {
     text.chars().take(MAX_DRAFT_CHARS).collect()
 }
 
-/// Guarda el borrador de `id`, sustituyendo el anterior si lo había.
-/// Con más de `MAX_DRAFTS` se descarta el más antiguo.
 pub fn drafts_insert(drafts: &mut Vec<(String, String)>, id: &str, text: String) {
     drafts.retain(|(k, _)| k != id);
     drafts.push((id.to_string(), truncate_draft(&text)));
@@ -133,20 +95,15 @@ pub fn drafts_insert(drafts: &mut Vec<(String, String)>, id: &str, text: String)
     }
 }
 
-/// Recupera y quita el borrador de `id`, si lo había.
 pub fn drafts_take(drafts: &mut Vec<(String, String)>, id: &str) -> Option<String> {
     let pos = drafts.iter().position(|(k, _)| k == id)?;
     Some(drafts.remove(pos).1)
 }
 
-/// Identificador de ventana único en el proceso: empieza en 1 y nunca
-/// se reutiliza, ni tras cerrar y abrir otra ventana con el mismo
-/// `HWND`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct WindowId(pub u64);
 
 impl WindowId {
-    /// Valor inicial sin asignar (nunca válido como aviso).
     pub const UNASSIGNED: WindowId = WindowId(0);
 
     pub fn is_assigned(self) -> bool {
@@ -159,12 +116,9 @@ struct Entry<T> {
     value: T,
 }
 
-/// Colección de estados por `HWND`, en orden de inserción para poder
-/// recuperar «la» ventana cuando solo hay una.
 pub struct WindowRegistry<T> {
     entries: HashMap<usize, Entry<T>>,
     order: Vec<usize>,
-    /// Las mismas claves en orden de uso: el primero es la más reciente.
     mru: Vec<usize>,
     next_id: u64,
 }
@@ -174,18 +128,12 @@ impl<T> WindowRegistry<T> {
         Self { entries: HashMap::new(), order: Vec::new(), mru: Vec::new(), next_id: 1 }
     }
 
-    /// Reserva el siguiente identificador; `next_id` nunca vuelve a
-    /// atrás, así que dos ventanas distintas nunca comparten id.
     pub fn allocate_id(&mut self) -> WindowId {
         let id = WindowId(self.next_id);
         self.next_id = self.next_id.saturating_add(1).max(1);
         id
     }
 
-    /// Registra `value` en `hwnd` con el id dado. Si ya había una
-    /// ventana en ese `HWND` (reutilizado tras cerrarla), se sustituye
-    /// y el llamante debe asignar un id nuevo: el de la anterior queda
-    /// obsoleto para siempre.
     pub fn insert(&mut self, hwnd: HWND, id: WindowId, value: T) -> WindowId {
         debug_assert!(id.is_assigned());
         let key = hwnd.0 as usize;
@@ -197,8 +145,6 @@ impl<T> WindowRegistry<T> {
         id
     }
 
-    /// Saca el estado de `hwnd` y devuelve su id y su valor, o `None`
-    /// si no estaba registrado (ventana ya cerrada).
     pub fn remove(&mut self, hwnd: HWND) -> Option<(WindowId, T)> {
         let entry = self.entries.remove(&(hwnd.0 as usize))?;
         let key = hwnd.0 as usize;
@@ -212,19 +158,16 @@ impl<T> WindowRegistry<T> {
         self.mru.insert(0, key);
     }
 
-    /// Marca `hwnd` como la ventana usada más recientemente.
     pub fn touch(&mut self, hwnd: HWND) {
         if self.entries.contains_key(&(hwnd.0 as usize)) {
             self.touch_key(hwnd.0 as usize);
         }
     }
 
-    /// HWNDs en orden de inserción.
     pub fn hwnds(&self) -> Vec<HWND> {
         self.order.iter().map(|&k| HWND(k as *mut std::ffi::c_void)).collect()
     }
 
-    /// HWNDs de más reciente a menos reciente.
     pub fn hwnds_mru(&self) -> Vec<HWND> {
         self.mru.iter().map(|&k| HWND(k as *mut std::ffi::c_void)).collect()
     }
@@ -233,14 +176,10 @@ impl<T> WindowRegistry<T> {
         self.entries.get_mut(&(hwnd.0 as usize)).map(|e| &mut e.value)
     }
 
-    /// Identificador de la ventana registrada en `hwnd`, si existe.
     pub fn id_of(&self, hwnd: HWND) -> Option<WindowId> {
         self.entries.get(&(hwnd.0 as usize)).map(|e| e.id)
     }
 
-    /// ¿Sigue viva la ventana con este id en este `HWND`? Es la
-    /// comprobación de un aviso atrasado: si el `HWND` se reutilizó
-    /// para otra ventana, el id no coincide y el aviso se descarta.
     pub fn matches(&self, hwnd: HWND, id: WindowId) -> bool {
         self.id_of(hwnd) == Some(id)
     }
@@ -252,17 +191,12 @@ impl<T> Default for WindowRegistry<T> {
     }
 }
 
-/// Par de fuentes de una escala: principal (14) y pequeña (12).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FontPair {
     pub main: HFONT,
     pub small: HFONT,
 }
 
-/// Fuentes compartidas por DPI: un par por escala, con recuento de
-/// ventanas que lo usan. Se liberan cuando la última ventana de esa
-/// escala se va, así dos ventanas a la misma escala no duplican
-/// fuentes ni se liberan las de la otra.
 pub struct SharedFonts {
     entries: HashMap<u32, (FontPair, u32)>,
 }
@@ -272,9 +206,6 @@ impl SharedFonts {
         Self { entries: HashMap::new() }
     }
 
-    /// Par de la escala `dpi`, creándolo si no existe y subiendo su
-    /// recuento. El llamante debe emparejar cada `acquire` con un
-    /// `release` del mismo DPI.
     pub fn acquire(&mut self, dpi: u32) -> FontPair {
         if let Some((pair, refs)) = self.entries.get_mut(&dpi) {
             *refs += 1;
@@ -288,8 +219,6 @@ impl SharedFonts {
         pair
     }
 
-    /// Baja el recuento de `dpi` y, al llegar a cero, libera las
-    /// fuentes. Liberar una escala sin adquirir es un no-op.
     pub fn release(&mut self, dpi: u32) {
         let exhausted = {
             let Some((pair, refs)) = self.entries.get_mut(&dpi) else { return };
@@ -309,8 +238,6 @@ impl SharedFonts {
         }
     }
 
-    /// Par ya creado para `dpi`, sin subir el recuento (para pintar
-    /// con las fuentes que ya aplica la ventana).
     pub fn pair(&self, dpi: u32) -> Option<FontPair> {
         self.entries.get(&dpi).map(|(p, _)| *p)
     }
@@ -356,7 +283,6 @@ mod tests {
         let viejo = reg.insert(hwnd(7), first, 1);
         let (id, _) = reg.remove(hwnd(7)).expect("la primera ventana existía");
         assert_eq!(id, viejo);
-        // El sistema reutiliza el HWND para otra ventana, con id nuevo.
         let second = reg.allocate_id();
         let nuevo = reg.insert(hwnd(7), second, 2);
         assert_ne!(viejo, nuevo);
@@ -450,8 +376,6 @@ mod tests {
     fn cascada_desplaza_si_taparia_exactamente_otra() {
         let work = rect(0, 0, 1920, 1040);
         let cand = rect(100, 100, 580, 780);
-        // Misma esquina: un paso diagonal (derecha y abajo) basta para
-        // quedar a un paso de distancia en ambos ejes.
         let got = cascade_position(cand, work, &[rect(100, 100, 120, 120)], (28, 28));
         assert_eq!(got, rect(128, 128, 608, 808));
     }
@@ -486,7 +410,6 @@ mod tests {
     fn cascada_no_desplaza_si_la_esquina_esta_a_un_paso_o_mas() {
         let work = rect(0, 0, 1920, 1040);
         let cand = rect(100, 100, 580, 780);
-        // Esquina vecina a un paso exacto: no hay que moverse.
         assert_eq!(cascade_position(cand, work, &[rect(128, 128, 608, 808)], (28, 28)), cand);
     }
 
@@ -494,8 +417,6 @@ mod tests {
     fn cascada_desplaza_varias_veces_si_sigue_solapando() {
         let work = rect(0, 0, 1920, 1040);
         let cand = rect(100, 100, 580, 780);
-        // Con la misma esquina ocupada, un paso diagonal deja la
-        // esquina a un paso de distancia: ya no hay choque de esquina.
         let got = cascade_position(cand, work, &[cand], (28, 28));
         assert_eq!(got, rect(128, 128, 608, 808));
         assert!(got.right <= 1920 && got.bottom <= 1040);
@@ -544,7 +465,6 @@ mod tests {
         assert_eq!(fonts.pair(96), None, "al cerrar la última se liberan");
         fonts.release(144);
         assert_eq!(fonts.pair(144), None);
-        // Liberar sin adquirir no hace nada.
         fonts.release(96);
         assert_eq!(fonts.pair(96), None);
     }

@@ -29,11 +29,7 @@ const ID_VISION_ON: usize = 22;
 const ID_WEB_ON: usize = 23;
 const ID_DIAG_ON: usize = 24;
 const ID_DIAG_OPEN: usize = 25;
-/// Base de los botones de proveedor: interruptor = base + 3*i, subir =
-/// base + 3*i + 1, bajar = base + 3*i + 2, con `i` el índice inicial.
-/// Los ids se quedan con su botón al reordenar las tarjetas.
 const ID_PROV_BASE: usize = 100;
-/// Geometría de las tarjetas de proveedor (lógicos): primera tarjeta y paso.
 const PROV_TOP: i32 = 172;
 const PROV_STEP: i32 = 122;
 const SECTION_MODELO: usize = 0;
@@ -75,42 +71,25 @@ struct Ui {
     diag_state: bool,
 }
 
-/// Rectángulo de diseño a 96 ppp: (x, y, ancho, alto) lógicos.
 type DesignEntry = (HWND, (i32, i32, i32, i32));
-/// Marco de diseño a 96 ppp de un campo.
 type DesignFrameEntry = (HWND, RECT);
 
 thread_local! {
     static UI: RefCell<Option<Ui>> = const { RefCell::new(None) };
-    /// Controles de cada sección, para mostrar solo una a la vez.
     static SECTIONS: RefCell<[Vec<HWND>; 3]> = const { RefCell::new([Vec::new(), Vec::new(), Vec::new()]) };
     static CURRENT: Cell<usize> = const { Cell::new(SECTION_MODELO) };
     static CHECKING: Cell<bool> = const { Cell::new(false) };
-    /// Generación de la comprobación en curso: al abrir una ventana nueva
-    /// sube, y los resultados de una ventana anterior se descartan.
     static CHECK_GEN: Cell<u32> = const { Cell::new(0) };
-    /// Marcos de los EDIT (los dibuja el padre, no el EDIT).
     static FRAMES: RefCell<Vec<(HWND, RECT)>> = const { RefCell::new(Vec::new()) };
-    /// Ayudas: se pintan en MUTED en WM_CTLCOLORSTATIC.
     static HELP: RefCell<Vec<HWND>> = const { RefCell::new(Vec::new()) };
-    /// Hover de botones owner-draw (ODS_HOTLIGHT no llega a BS_OWNERDRAW).
     static HOVER: RefCell<HashMap<isize, bool>> = RefCell::new(HashMap::new());
-    /// La nota inferior es un error (rojo suave) o información (gris).
     static NOTE_ERROR: Cell<bool> = const { Cell::new(false) };
-    /// Rectángulos de diseño a 96 ppp de cada hijo creado: al cambiar de
-    /// escala se vuelve a escalar desde aquí, sin acumular redondeos.
     static DESIGN: RefCell<Vec<DesignEntry>> = const { RefCell::new(Vec::new()) };
-    /// Marcos de diseño a 96 ppp de cada campo (EDIT o desplegable).
     static DESIGN_FRAMES: RefCell<Vec<DesignFrameEntry>> = const { RefCell::new(Vec::new()) };
-    /// Tarjetas de proveedor de la sección de búsqueda, en el orden del
-    /// borrador: nada se guarda hasta pulsar «Guardar».
     static PROVIDERS: RefCell<Vec<ProviderUi>> = const { RefCell::new(Vec::new()) };
-    /// Color del texto de estado de cada tarjeta (WM_CTLCOLORSTATIC).
     static PROVIDER_STATUS_COLOR: RefCell<HashMap<isize, COLORREF>> = RefCell::new(HashMap::new());
 }
 
-/// Una tarjeta de proveedor: cabecera, interruptor, subir/bajar y sus
-/// campos. Los `HWND` quedan fijos; al mover, se recolocan.
 struct ProviderUi {
     id: String,
     name: &'static str,
@@ -158,12 +137,7 @@ pub fn window() -> HWND {
     ui().map(|u| u.hwnd).unwrap_or_default()
 }
 
-/// Configuración con los valores actuales de los controles de proveedor
-/// (claves y direcciones tecleadas, orden y activación del borrador),
-/// para consultar estados sin guardar nada.
 fn draft_provider_config() -> Config {
-    // Fuera del préstamo: `window_text` envía `WM_GETTEXT`. Se extraen
-    // primero los `HWND` y solo después se lee el texto de los campos.
     let providers: Vec<(String, bool, Vec<HWND>)> = PROVIDERS.with_borrow(|v| {
         v.iter().map(|p| (p.id.clone(), p.enabled, p.fields.clone())).collect()
     });
@@ -190,15 +164,8 @@ fn draft_provider_config() -> Config {
     c
 }
 
-/// Refresca número, estado y colores de las tarjetas desde los valores
-/// actuales de los controles: se actualizan al escribir, sin esperar a
-/// «Guardar». También deja subir/bajar según la posición.
 fn refresh_provider_statuses() {
     let cfg = draft_provider_config();
-    // Se captura todo lo necesario y se suelta el préstamo antes de las
-    // llamadas Win32: `set_text`/`InvalidateRect` pueden reentrar en
-    // `wndproc` (p. ej. por `EN_CHANGE`) y el `RefCell` no admite dos
-    // préstamos a la vez.
     struct Snapshot {
         id: String,
         name: &'static str,
@@ -241,9 +208,6 @@ fn refresh_provider_statuses() {
     }
 }
 
-/// Recoloca las tarjetas en el orden actual del borrador y reordena el
-/// tabulado: el primer control de la primera tarjeta queda el primero
-/// (se traen a `HWND_TOP` en orden inverso, que es como Win32 tabula).
 fn layout_providers() {
     let Some(u) = ui() else { return };
     let dpi = u.dpi;
@@ -252,9 +216,6 @@ fn layout_providers() {
     let move_hwnd = |h: HWND, x: i32, y: i32, w: i32, hgt: i32| unsafe {
         let _ = SetWindowPos(h, HWND_TOP, s(x), s(y), s(w), s(hgt), SWP_NOACTIVATE);
     };
-    // Copia de los controles antes de moverlos: `SetWindowPos` puede
-    // reentrar en `wndproc` y no debe hacerse bajo un préstamo de
-    // `PROVIDERS`.
     struct Layout {
         fields: Vec<HWND>,
         labels: Vec<HWND>,
@@ -271,13 +232,10 @@ fn layout_providers() {
             .map(|p| Layout { fields: p.fields.clone(), labels: p.labels.clone(), help: p.help, toggle: p.toggle, up: p.up, down: p.down, status: p.status, header: p.header })
             .collect()
     });
-    // Repintar la zona anterior y la nueva de cada marco al mover: el
-    // padre dibuja FRAMES, que no se mueve solo con el EDIT.
     let mut repainted: Vec<(RECT, RECT)> = Vec::new();
     for (idx, p) in snapshot.iter().enumerate().rev() {
         let top = PROV_TOP + idx as i32 * PROV_STEP;
         let two = p.fields.len() > 1;
-        // Campos: el último primero, para que el primero quede el último en Z.
         for (fi, h) in p.fields.iter().enumerate().rev() {
             let (x, w) = if !two { (200, 500) } else if fi == 0 { (200, 240) } else { (452, 248) };
             let new_frame = RECT { left: s(x), top: s(top + 66), right: s(x + w), bottom: s(top + 98) };
@@ -314,12 +272,6 @@ fn layout_providers() {
     refresh_provider_statuses();
 }
 
-/// Rectángulo exterior para que el cliente mida 720×600 a 96 ppp escalados
-/// a `dpi`. Los bordes no escalan en proporción al cliente, así que usar
-/// el tamaño exterior sugerido (o `AdjustWindowRect`, que usa el dpi del
-/// sistema) dejaba el cliente 2–14 px más pequeño y Guardar/Cancelar
-/// tocando el borde inferior. Función pura: no depende del dpi real de la
-/// ventana ni de ningún estado.
 fn window_rect_for_dpi(dpi: u32) -> RECT {
     let mut r = RECT { left: 0, top: 0, right: scale(720, dpi), bottom: scale(600, dpi) };
     let style = WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
@@ -327,12 +279,6 @@ fn window_rect_for_dpi(dpi: u32) -> RECT {
     r
 }
 
-/// Reescala la ventana y todos sus hijos de `old_dpi` a `new_dpi`,
-/// siguiendo el rectángulo sugerido `rect`. Se usa desde `WM_DPICHANGED`
-/// (con el rectángulo y el dpi reales) y desde las pruebas (simulados):
-/// nunca lee `GetDpiForWindow`, así que el cambio es reproducible fuera
-/// de pantalla. No envía mensajes a la ventana dentro de un préstamo de
-/// ningún `RefCell`: se copia todo lo necesario primero.
 fn rescale_to_dpi(hwnd: HWND, new_dpi: u32, rect: RECT) {
     let Some(old_u) = ui() else { return };
     if new_dpi == old_u.dpi || new_dpi == 0 {
@@ -354,10 +300,6 @@ fn rescale_to_dpi(hwnd: HWND, new_dpi: u32, rect: RECT) {
         }
         (fields, owned)
     });
-    // (1) Ventana: `left`/`top` del rectángulo sugerido, pero ancho y
-    //     alto recalculados desde el cliente de diseño (720×600) con el
-    //     dpi nuevo: el tamaño exterior sugerido no conserva el cliente.
-    //     `Ui` pasa a las fuentes nuevas, sin borrar las antiguas todavía.
     let outer = window_rect_for_dpi(new_dpi);
     let _ = unsafe { SetWindowPos(hwnd, None, rect.left, rect.top, outer.right - outer.left, outer.bottom - outer.top, SWP_NOZORDER | SWP_NOACTIVATE) };
     UI.with_borrow_mut(|state| {
@@ -375,8 +317,6 @@ fn rescale_to_dpi(hwnd: HWND, new_dpi: u32, rect: RECT) {
     let move_hwnd = |h: HWND, x: i32, y: i32, w: i32, hgt: i32| unsafe {
         let _ = SetWindowPos(h, None, scale(x, new_dpi), scale(y, new_dpi), scale(w, new_dpi), scale(hgt, new_dpi), SWP_NOZORDER | SWP_NOACTIVATE);
     };
-    // (2) EDITs ajenos a proveedores, desde su marco de diseño y con la
-    //     altura de la fuente nueva; su marco se vuelve a escalar igual.
     let mut skip: Vec<HWND> = vec![old_u.model, old_u.reload_b, old_u.check];
     for (h, fr) in &design_frames {
         if provider_fields.contains(h) || *h == old_u.model {
@@ -384,8 +324,6 @@ fn rescale_to_dpi(hwnd: HWND, new_dpi: u32, rect: RECT) {
             continue;
         }
         if *h == old_u.language {
-            // Combo de idioma: como el desplegable de modelo, altura de
-            // fuente + 6 dentro de su marco de 32 px.
             skip.push(*h);
             move_hwnd(*h, fr.left, fr.top + (32 - (edit_h + 6)) / 2, fr.right - fr.left, edit_h + 6);
             let _ = send(*h, CB_SETITEMHEIGHT, (-1i32) as usize, scale(edit_h, new_dpi) as isize);
@@ -406,8 +344,6 @@ fn rescale_to_dpi(hwnd: HWND, new_dpi: u32, rect: RECT) {
             }
         });
     }
-    // (3) Fila del desplegable: anchos medidos con la fuente nueva y
-    //     «Comprobar» dentro de la tarjeta, como al crearla.
     let (reload_w_logical, check_w_logical) = {
         let dc = unsafe { CreateCompatibleDC(None) };
         let widths = (measured_button_width(dc, new_fonts.0, crate::i18n::t_current(crate::i18n::Key::RefreshList), new_dpi, 132), measured_button_width(dc, new_fonts.0, crate::i18n::t_current(crate::i18n::Key::Check), new_dpi, 84));
@@ -433,19 +369,13 @@ fn rescale_to_dpi(hwnd: HWND, new_dpi: u32, rect: RECT) {
     );
     let to_logical = |v: i32| v * 96 / new_dpi as i32;
     move_hwnd(old_u.check, to_logical(card_lay.check.left), to_logical(card_lay.check.top), to_logical(card_lay.check.right - card_lay.check.left), to_logical(card_lay.check.bottom - card_lay.check.top));
-    // (4) Resto de hijos, desde su rectángulo de diseño a 96 ppp.
     for (h, (x, y, w, hgt)) in &designs {
         if skip.contains(h) || provider_owned.contains(h) {
             continue;
         }
         move_hwnd(*h, *x, *y, *w, *hgt);
     }
-    // (5) Proveedores por el orden actual del borrador: `layout_providers`
-    //     recoloca campos, etiquetas y botones y rehace sus marcos.
     layout_providers();
-    // (6) Fuente nueva equivalente para cada hijo (tabla de 6 pares), con
-    //     la del EDIT interior del desplegable incluida; sin mostrar
-    //     ninguno de los ocultos: `WM_SETFONT` no cambia la visibilidad.
     let mut targets = all_children(hwnd);
     let inner = unsafe { FindWindowExW(old_u.model, HWND::default(), w!("EDIT"), None).unwrap_or_default() };
     if !inner.0.is_null() {
@@ -457,12 +387,8 @@ fn rescale_to_dpi(hwnd: HWND, new_dpi: u32, rect: RECT) {
             set_font(h, new_fonts_arr[pos]);
         }
     }
-    // El paso (6) puede hacer crecer el combo de idioma (el cambio de
-    // fuente lo recalcula): se reaplica su altura de ítem, como al
-    // crearlo tras fijar la fuente.
     let _ = send(old_u.language, CB_SETITEMHEIGHT, (-1i32) as usize, scale(edit_h, new_dpi) as isize);
     move_hwnd(old_u.language, 200, 358 + (32 - (edit_h + 6)) / 2, 500, edit_h + 6);
-    // (7) Solo ahora se liberan las fuentes antiguas y se repinta.
     for f in old_fonts {
         let _ = unsafe { DeleteObject(f) };
     }
@@ -476,8 +402,6 @@ fn set_font(h: HWND, f: HFONT) {
     send(h, WM_SETFONT, f.0 as usize, 1);
 }
 
-/// Las seis fuentes de la ventana, en el orden de `Ui`:
-/// base, pequeña, negrita, título, origen y sección.
 fn make_fonts(dpi: u32) -> (HFONT, HFONT, HFONT, HFONT, HFONT, HFONT) {
     (
         make_font(13, dpi, false),
@@ -489,8 +413,6 @@ fn make_fonts(dpi: u32) -> (HFONT, HFONT, HFONT, HFONT, HFONT, HFONT) {
     )
 }
 
-/// Altura lógica de un EDIT de una línea y su desplazamiento dentro del
-/// marco de 32 px, según la fuente base: mismo cálculo que al crear.
 fn edit_metrics(font: HFONT, dpi: u32) -> (i32, i32) {
     let dc = unsafe { CreateCompatibleDC(None) };
     let old = unsafe { SelectObject(dc, font) };
@@ -501,7 +423,6 @@ fn edit_metrics(font: HFONT, dpi: u32) -> (i32, i32) {
     (h, (32 - h) / 2)
 }
 
-/// Guarda el rectángulo de diseño (lógicos a 96 ppp) de un hijo.
 fn record_design(h: HWND, x: i32, y: i32, w: i32, hgt: i32) {
     DESIGN.with_borrow_mut(|d| {
         if let Some(entry) = d.iter_mut().find(|(hw, _)| *hw == h) {
@@ -512,7 +433,6 @@ fn record_design(h: HWND, x: i32, y: i32, w: i32, hgt: i32) {
     });
 }
 
-/// Todos los hijos directos de `hwnd`, visibles o no.
 fn all_children(hwnd: HWND) -> Vec<HWND> {
     let mut out = Vec::new();
     unsafe {
@@ -534,7 +454,7 @@ fn apply_dark(hwnd: HWND) {
             &v as *const _ as *const _,
             size_of::<i32>() as u32,
         );
-        let corner: i32 = 2; // DWMWCP_ROUND
+        let corner: i32 = 2;
         let _ = windows::Win32::Graphics::Dwm::DwmSetWindowAttribute(
             hwnd,
             windows::Win32::Graphics::Dwm::DWMWA_WINDOW_CORNER_PREFERENCE,
@@ -575,9 +495,6 @@ fn register_card() {
     }
 }
 
-/// Texto de aviso recortado con elipsis si no cabe en una línea: red de
-/// seguridad para los mensajes con texto variable (errores del servidor,
-/// número de modelos…), para que nunca salgan cortados a media frase.
 fn fit_note(u: &Ui, text: &str) -> String {
     if text.is_empty() {
         return String::new();
@@ -621,24 +538,14 @@ fn clear_note(u: &Ui) {
     }
 }
 
-/// Ancho del texto con su fuente seleccionada en el DC (se restaura).
 fn measure_text(dc: HDC, font: HFONT, s: &str) -> i32 {
     unsafe { theme::measure_text(dc, font, s) }
 }
 
-/// Ancho lógico de un botón según su texto (medido en píxeles físicos y
-/// convertido), con 48 px de margen: nunca se corta el texto.
 fn measured_button_width(dc: HDC, font: HFONT, text: &str, dpi: u32, min: i32) -> i32 {
     (measure_text(dc, font, text) * 96 / dpi as i32 + 48).max(min)
 }
 
-/// Subclase del desplegable: tras el pintado original tapa el anillo
-/// exterior con el color FIELD y dibuja la flecha, para que solo se
-/// vea el marco del padre (PrintWindow ignora SetWindowRgn). El combo
-/// sin EDIT interior (idioma) no tiene quien pinte su fondo: se
-/// rellena todo con FIELD y se dibuja el texto seleccionado y la
-/// flecha, como un campo. El foco lo indica el borde de acento del
-/// padre, como en los EDIT.
 extern "system" fn combo_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, u_id: usize, _: usize) -> LRESULT {
     unsafe {
         if msg == WM_NCDESTROY {
@@ -646,10 +553,6 @@ extern "system" fn combo_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, u_id: u
             return DefSubclassProc(h, msg, wp, lp);
         }
         let r = DefSubclassProc(h, msg, wp, lp);
-        // PrintWindow pinta con WM_PRINT, no con WM_PAINT: hay que tapar
-        // el anillo en ambos. En WM_PRINT el DC viene en `lp`.
-        // WM_PRINT real es 133 (0x85); la constante de `windows` 0.58
-        // vale 791, así que se compara con el literal.
         let from_print = msg == 133;
         if msg != WM_PAINT && !from_print {
             return r;
@@ -669,11 +572,6 @@ extern "system" fn combo_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, u_id: u
         let hgt = rc.bottom;
         let strip = s(17).max(t + 1);
         if FindWindowExW(h, HWND::default(), w!("EDIT"), None).unwrap_or_default().0.is_null() {
-            // Sin EDIT: Windows pinta el gris nativo de la parte de
-            // selección. Se repinta todo con FIELD, el texto elegido
-            // con la fuente del control (margen de 10 px de diseño
-            // más el relleno interno del EDIT, medido: 13 lógicos)
-            // y la flecha.
             theme::fill_rect_color(dc, &RECT { left: 0, top: 0, right: w, bottom: hgt }, theme::FIELD);
             let font = HFONT(send(h, WM_GETFONT, 0, 0) as *mut _);
             if !font.0.is_null() {
@@ -684,9 +582,6 @@ extern "system" fn combo_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, u_id: u
                 );
             }
         } else {
-            // Con EDIT interior (modelo): anillo exterior de 2 px
-            // lógicos en FIELD y banda de la flecha en FIELD para
-            // que no se vea el botón nativo.
             theme::fill_rect_color(dc, &RECT { left: 0, top: 0, right: w, bottom: t }, theme::FIELD);
             theme::fill_rect_color(dc, &RECT { left: 0, top: hgt - t, right: w, bottom: hgt }, theme::FIELD);
             theme::fill_rect_color(dc, &RECT { left: 0, top: t, right: t, bottom: hgt - t }, theme::FIELD);
@@ -704,9 +599,6 @@ extern "system" fn combo_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, u_id: u
     }
 }
 
-/// Subclase del EDIT interior del desplegable: pinta por encima del
-/// padre, así que tapa con FIELD su borde superior e izquierdo (los
-/// que coinciden con el anillo del desplegable).
 extern "system" fn edit_frame_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, u_id: usize, _: usize) -> LRESULT {
     unsafe {
         if msg == WM_NCDESTROY {
@@ -728,8 +620,6 @@ extern "system" fn edit_frame_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, u_
         if dc.0.is_null() {
             return r;
         }
-        // El borde del EDIT está fuera de su área cliente: se pinta con
-        // coordenadas negativas para cubrir también el marco.
         theme::fill_rect_color(dc, &RECT { left: -4, top: -4, right: rc.right + 4, bottom: t }, theme::FIELD);
         theme::fill_rect_color(dc, &RECT { left: -4, top: -4, right: t, bottom: rc.bottom + 4 }, theme::FIELD);
         theme::fill_rect_color(dc, &RECT { left: -4, top: rc.bottom, right: rc.right + 4, bottom: rc.bottom + 4 }, theme::FIELD);
@@ -753,9 +643,6 @@ fn show_section(idx: usize) {
                 }
                 unsafe {
                     let _ = ShowWindow(*h, if show { SW_SHOW } else { SW_HIDE });
-                    // Solo ocultar: los ocultos no reciben Tab y no se
-                    // reactiva nada (p. ej. «Comprobar» en mitad de una
-                    // comprobación).
                 }
                 if !show && focus.0 == h.0 {
                     focus_hidden = true;
@@ -766,8 +653,6 @@ fn show_section(idx: usize) {
     if let Some(u) = ui() {
         unsafe {
             if focus_hidden {
-                // El foco estaba en un control que se oculta: moverlo al
-                // primer control visible de la sección nueva.
                 let mut moved = false;
                 if let Some(first) = SECTIONS.with_borrow(|secs| secs[idx].iter().copied().find(|h| IsWindowVisible(*h).as_bool() && IsWindowEnabled(*h).as_bool())) {
                     let _ = SetFocus(first);
@@ -803,14 +688,7 @@ fn open_impl(owner: HWND, force_dpi: Option<u32>, offscreen: bool) {
         CHECK_GEN.set(CHECK_GEN.get().wrapping_add(1));
         let dpi = force_dpi.unwrap_or_else(system_dpi);
         let s = |v| scale(v, dpi);
-        // WS_CLIPCHILDREN: el padre pinta barra y marcos sin dibujar
-        // encima de los hijos (evita fotogramas a medio pintar).
         let style = WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
-        // 600 lógicos: las tres tarjetas de proveedor caben en Búsqueda
-        // web (172 + 3×122) y en 1080p al 150 % hay margen tras la barra
-        // de título y la de tareas (1080·1,5 = 1620 > 600·1,5 + título).
-        // Exterior desde el cliente de diseño con este dpi, no con el del
-        // sistema: en pruebas se crea a 96/144 con cualquier dpi real.
         let r = window_rect_for_dpi(dpi);
         let (w, h) = (r.right - r.left, r.bottom - r.top);
         let (x, y) = if offscreen {
@@ -835,7 +713,6 @@ fn open_impl(owner: HWND, force_dpi: Option<u32>, offscreen: bool) {
             record_design(c, x, y, w, h);
             c
         };
-        // Título de sección (20 semibold) y ayuda (12, MUTED).
         let section_title = |m: &mut Vec<HWND>, text: &str, y: i32| {
             let h = child(w!("STATIC"), text, 0, 0, 0, 200, y, 400, 28);
             set_font(h, section_font);
@@ -854,11 +731,7 @@ fn open_impl(owner: HWND, force_dpi: Option<u32>, offscreen: bool) {
             m.push(h);
             h
         };
-        // Un EDIT de una línea no centra el texto: altura exacta de la
-        // fuente (tmHeight) y centrado dentro del marco de 32 px.
         let (edit_h, edit_y_off) = edit_metrics(font, dpi);
-        // EDIT sin borde dentro de un marco de 32 px (10 px de margen
-        // interior, centrado en vertical): el padre dibuja el marco.
         let field = |m: &mut Vec<HWND>, text: &str, style: u32, ex: u32, x: i32, y: i32, w: i32| {
             let h = child(w!("EDIT"), text, style, ex, 0, x + 10, y + edit_y_off, w - 20, edit_h);
             FRAMES.with_borrow_mut(|v| v.push((h, RECT { left: s(x), top: s(y), right: s(x + w), bottom: s(y + 32) })));
@@ -869,14 +742,12 @@ fn open_impl(owner: HWND, force_dpi: Option<u32>, offscreen: bool) {
         let cfg = Config::load();
         crate::i18n::set_from_config_value(&cfg.ui_language);
         let tab = WS_TABSTOP.0;
-        // Navegación lateral.
         let nav = [
             child(w!("BUTTON"), crate::i18n::t_current(crate::i18n::Key::NavModel), tab | BS_OWNERDRAW as u32, 0, ID_NAV_MODELO, 12, 16, 156, 40),
             child(w!("BUTTON"), crate::i18n::t_current(crate::i18n::Key::NavCapture), tab | BS_OWNERDRAW as u32, 0, ID_NAV_CAPTURA, 12, 64, 156, 40),
             child(w!("BUTTON"), crate::i18n::t_current(crate::i18n::Key::NavSearch), tab | BS_OWNERDRAW as u32, 0, ID_NAV_BUSQUEDA, 12, 112, 156, 40),
         ];
         let mut secs: [Vec<HWND>; 3] = [Vec::new(), Vec::new(), Vec::new()];
-        // Sección Modelo.
         let m = &mut secs[SECTION_MODELO];
         section_title(m, crate::i18n::t_current(crate::i18n::Key::NavModel), 16);
         help(m, crate::i18n::t_current(crate::i18n::Key::ModelHelp), 46, 500);
@@ -885,8 +756,6 @@ fn open_impl(owner: HWND, force_dpi: Option<u32>, offscreen: bool) {
         label(m, crate::i18n::t_current(crate::i18n::Key::ApiKeyLabel), 142, 500);
         let key = field(m, &cfg.api_key(), tab | ES_AUTOHSCROLL as u32 | ES_PASSWORD as u32, 0, 200, 164, 500);
         label(m, crate::i18n::t_current(crate::i18n::Key::NavModel), 208, 500);
-        // «Actualizar lista» y «Comprobar»: ancho según su texto; el
-        // desplegable ocupa el resto de la línea, a 32 px de alto.
         let (reload_w_logical, check_w_logical) = {
             let dc = CreateCompatibleDC(None);
             let widths = (measured_button_width(dc, font, crate::i18n::t_current(crate::i18n::Key::RefreshList), dpi, 132), measured_button_width(dc, font, crate::i18n::t_current(crate::i18n::Key::Check), dpi, 84));
@@ -894,9 +763,6 @@ fn open_impl(owner: HWND, force_dpi: Option<u32>, offscreen: bool) {
             widths
         };
         let combo_w = 500 - 12 - reload_w_logical;
-        // Como los demás campos: el padre dibuja el marco de 32 px y el
-        // COMBOBOX va dentro, con altura de la fuente (texto centrado); la
-        // subclase `combo_proc` tapa su borde nativo tras cada pintado.
         let combo_h = edit_h + 6;
         let combo_y = 230 + (32 - combo_h) / 2;
         let model = child(w!("COMBOBOX"), "", tab | WS_VSCROLL.0 | (CBS_DROPDOWN | CBS_AUTOHSCROLL) as u32, 0, 0, 200, combo_y, combo_w, combo_h);
@@ -906,12 +772,9 @@ fn open_impl(owner: HWND, force_dpi: Option<u32>, offscreen: bool) {
         if SetWindowTheme(model, w!("DarkMode_CFD"), None).is_err() {
             let _ = SetWindowTheme(model, w!("DarkMode_Explorer"), None);
         }
-        // Índice -1: la parte de edición y los ítems miden tmHeight.
         let _ = send(model, CB_SETITEMHEIGHT, (-1i32) as usize, s(edit_h) as isize);
         let _ = SetWindowPos(model, None, s(200), s(combo_y), s(combo_w), s(combo_h), SWP_NOZORDER | SWP_NOACTIVATE);
         let _ = SetWindowSubclass(model, Some(combo_proc), 2, 0);
-        // El EDIT interior pinta después que el desplegable: también se
-        // subclasa para que su borde no vuelva a asomar en el anillo.
         let edit_child = FindWindowExW(model, HWND::default(), w!("EDIT"), None).unwrap_or_default();
         if !edit_child.0.is_null() {
             let _ = SetWindowSubclass(edit_child, Some(edit_frame_proc), 3, 0);
@@ -919,24 +782,15 @@ fn open_impl(owner: HWND, force_dpi: Option<u32>, offscreen: bool) {
         set_text(model, &cfg.model);
         let reload_b = child(w!("BUTTON"), crate::i18n::t_current(crate::i18n::Key::RefreshList), tab | BS_OWNERDRAW as u32, 0, ID_RELOAD, 200 + combo_w + 12, 230, reload_w_logical, 32);
         m.push(reload_b);
-        // Tarjeta de visión (500×84) con «Comprobar» dentro, a la derecha.
-        // La tarjeta y el botón son hermanos solapados: WS_CLIPSIBLINGS
-        // evita que uno pinte sobre el otro; la tarjeta se manda al fondo
-        // tras crear el botón (ver abajo) para que quede encima.
         let t = wide("");
         let card = CreateWindowExW(WINDOW_EX_STYLE(0), CARD_CLASS, PCWSTR(t.as_ptr()), WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS, s(200), s(286), s(500), s(84), hwnd, None, instance(), None).unwrap_or_default();
         m.push(card);
         record_design(card, 200, 286, 500, 84);
-        // card_layout devuelve píxeles físicos: se pasan a lógicos con el
-        // factor dpi/96 (sin restar nada) y `child` los vuelve a escalar.
         let card_lay = card_layout(&RECT { left: s(200), top: s(286), right: s(700), bottom: s(286) + s(84) }, dpi, s(check_w_logical));
         let to_logical = |v: i32| v * 96 / dpi as i32;
         let check = child(w!("BUTTON"), crate::i18n::t_current(crate::i18n::Key::Check), tab | BS_OWNERDRAW as u32 | WS_CLIPSIBLINGS.0, 0, ID_CHECK, to_logical(card_lay.check.left), to_logical(card_lay.check.top), to_logical(card_lay.check.right - card_lay.check.left), to_logical(card_lay.check.bottom - card_lay.check.top));
         m.push(check);
-        // Un hijo creado después queda DEBAJO en el orden Z: la tarjeta va
-        // al fondo para que «Comprobar» quede encima (sin tocar el tab).
         let _ = SetWindowPos(card, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-        // Sección Captura y chat.
         let c = &mut secs[SECTION_CAPTURA];
         section_title(c, crate::i18n::t_current(crate::i18n::Key::NavCapture), 16);
         help(c, crate::i18n::t_current(crate::i18n::Key::HotkeyHelp), 46, 500);
@@ -949,8 +803,6 @@ fn open_impl(owner: HWND, force_dpi: Option<u32>, offscreen: bool) {
         label(c, crate::i18n::t_current(crate::i18n::Key::BrowserSearchLabel), 248, 500);
         let browser_search = field(c, &cfg.browser_search_url, tab | ES_AUTOHSCROLL as u32, 0, 200, 270, 500);
         help(c, crate::i18n::t_current(crate::i18n::Key::BrowserSearchHelp), 304, 500);
-        // Idioma de la interfaz: etiqueta bilingüe para que se entienda
-        // en cualquier idioma; el combo a y=358, como los demás campos.
         label(c, crate::i18n::t_current(crate::i18n::Key::LanguageLabel), 336, 500);
         let lang_combo_h = edit_h + 6;
         let lang_combo_y = 358 + (32 - lang_combo_h) / 2;
@@ -962,9 +814,6 @@ fn open_impl(owner: HWND, force_dpi: Option<u32>, offscreen: bool) {
             let _ = SetWindowTheme(language, w!("DarkMode_Explorer"), None);
         }
         let _ = send(language, CB_SETITEMHEIGHT, (-1i32) as usize, s(edit_h) as isize);
-        // Como el desplegable de modelo: al fijar la altura de ítem
-        // Windows puede recalcularla; se reposiciona a su rectángulo
-        // de diseño para que no quede banda gris ni texto pegado.
         let _ = SetWindowPos(language, None, s(200), s(lang_combo_y), s(500), s(lang_combo_h), SWP_NOZORDER | SWP_NOACTIVATE);
         let _ = SetWindowSubclass(language, Some(combo_proc), 2, 0);
         for text in [
@@ -977,16 +826,11 @@ fn open_impl(owner: HWND, force_dpi: Option<u32>, offscreen: bool) {
             let _ = send(language, CB_ADDSTRING, 0, t.as_ptr() as isize);
         }
         let _ = send(language, CB_SETCURSEL, language_index(&cfg.ui_language), 0);
-        // Registro de diagnóstico: apagado por defecto, en esta sección
-        // porque también registra el método de captura.
         let diag_on = child(w!("BUTTON"), crate::i18n::t_current(crate::i18n::Key::DiagLogOn), tab | BS_OWNERDRAW as u32, 0, ID_DIAG_ON, 200, 410, 500, 32);
         c.push(diag_on);
         help(c, crate::i18n::t_current(crate::i18n::Key::DiagLogHelp), 450, 500);
         let diag_open = child(w!("BUTTON"), crate::i18n::t_current(crate::i18n::Key::DiagOpenLog), tab | BS_OWNERDRAW as u32, 0, ID_DIAG_OPEN, 200, 480, 160, 32);
         c.push(diag_open);
-        // Sección Búsqueda web: una tarjeta por proveedor, en el orden de
-        // `cfg.search_providers`. El borrador vive en `PROVIDERS` hasta
-        // «Guardar».
         let b = &mut secs[SECTION_BUSQUEDA];
         section_title(b, crate::i18n::t_current(crate::i18n::Key::NavSearch), 16);
         help(b, crate::i18n::t_current(crate::i18n::Key::WebHelp), 46, 500);
@@ -994,7 +838,6 @@ fn open_impl(owner: HWND, force_dpi: Option<u32>, offscreen: bool) {
         let web_on = child(w!("BUTTON"), crate::i18n::t_current(crate::i18n::Key::WebOn), tab | BS_OWNERDRAW as u32, 0, ID_WEB_ON, 200, 96, 500, 32);
         b.push(web_on);
         help(b, crate::i18n::t_current(crate::i18n::Key::OrderHelp), 140, 500);
-        // Segundo campo de una fila de dos: a x=452, como el resto.
         let field_second = |m: &mut Vec<HWND>, text: &str, style: u32, ex: u32, y: i32| {
             let h = child(w!("EDIT"), text, style, ex, 0, 452 + 10, y + edit_y_off, 248 - 20, edit_h);
             FRAMES.with_borrow_mut(|v| v.push((h, RECT { left: s(452), top: s(y), right: s(452 + 248), bottom: s(y + 32) })));
@@ -1011,16 +854,9 @@ fn open_impl(owner: HWND, force_dpi: Option<u32>, offscreen: bool) {
         let mut providers_ui: Vec<ProviderUi> = Vec::new();
         for (i, p) in crate::config::normalize_search_providers(&cfg.search_providers).into_iter().enumerate() {
             let top = PROV_TOP + i as i32 * PROV_STEP;
-            // 512 = SS_CENTERIMAGE: el nombre se centra en vertical en la
-            // misma fila que el interruptor.
             let header = child(w!("STATIC"), &format!("{}. {}", i + 1, provider_name(&p.id)), 512, 0, 0, 200, top, 170, 32);
             set_font(header, bold);
             b.push(header);
-            // Alineados a la derecha con el borde de los campos (x=700):
-            // estado justo a la izquierda del interruptor, todos a 32 px
-            // de alto y centrados en vertical en la misma fila.
-            // 1|512 = SS_RIGHT | SS_CENTERIMAGE: estado a la derecha y
-            // centrado en vertical con el interruptor.
             let status = child(w!("STATIC"), "", 1 | 512, 0, 0, 462, top, 130, 32);
             set_font(status, small);
             b.push(status);
@@ -1049,8 +885,6 @@ fn open_impl(owner: HWND, force_dpi: Option<u32>, offscreen: bool) {
                     labels.push(label_second(b, crate::i18n::t_current(crate::i18n::Key::AccessKeyOptional), top + 44));
                     fields.push(field(b, &cfg.camofox_url, tab | ES_AUTOHSCROLL as u32, 0, 200, top + 66, 240));
                     fields.push(field_second(b, &cfg.camofox_key(), tab | ES_AUTOHSCROLL as u32 | ES_PASSWORD as u32, 0, top + 66));
-                    // El ejemplo va dentro del campo (cue banner), no como
-                    // ayuda pegada a la tarjeta siguiente.
                     let cue = wide(crate::i18n::t_current(crate::i18n::Key::CamofoxExample));
                     let _ = send(fields[0], EM_SETCUEBANNER, 1, cue.as_ptr() as isize);
                 }
@@ -1098,15 +932,12 @@ fn open_impl(owner: HWND, force_dpi: Option<u32>, offscreen: bool) {
     }
 }
 
-/// Subclase de botones owner-draw: el hover llega con WM_MOUSEMOVE
-/// (ODS_HOTLIGHT no se entrega a BS_OWNERDRAW).
 extern "system" fn button_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, u_id: usize, _: usize) -> LRESULT {
     unsafe {
         match msg {
             WM_MOUSEMOVE => {
                 let mut tm = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, ..Default::default() };
                 let _ = TrackMouseEvent(&mut tm);
-                // Solo repintar al entrar en el botón, no en cada movimiento.
                 let was = HOVER.with_borrow(|m| m.get(&(h.0 as isize)).copied().unwrap_or(false));
                 if !was {
                     HOVER.with_borrow_mut(|m| m.insert(h.0 as isize, true));
@@ -1131,7 +962,6 @@ extern "system" fn button_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, u_id: 
     }
 }
 
-/// Índice del combo de idioma para un valor de `Config.ui_language`.
 fn language_index(value: &str) -> usize {
     match crate::i18n::UiLanguage::from_config(value) {
         crate::i18n::UiLanguage::System => 0,
@@ -1141,7 +971,6 @@ fn language_index(value: &str) -> usize {
     }
 }
 
-/// Valor de `Config.ui_language` para un índice del combo de idioma.
 fn language_value(idx: isize) -> &'static str {
     match idx {
         1 => crate::i18n::LanguageCode::En.as_config_str(),
@@ -1158,10 +987,7 @@ fn is_hot(h: HWND) -> bool {
 struct ProviderDraft {
     id: String,
     enabled: bool,
-    /// Primer campo de la tarjeta: clave de Tavily, dirección de
-    /// Firecrawl o de Camofox.
     first: String,
-    /// Clave cifrada cuando el campo es una clave; vacío si es una URL.
     first_protected: String,
     second_protected: String,
 }
@@ -1179,19 +1005,11 @@ struct SettingsDraft {
     providers: Vec<ProviderDraft>,
 }
 
-/// Lee los controles y cifra las claves, sin releer el disco. El
-/// guardado aplica este borrador con `Config::update`, que relee el
-/// disco dentro del cerrojo: un guardado parcial intercalado (la
-/// sonda de visión o el chat fijando `save_dir`) no se pierde, porque
-/// el borrador no lleva esos campos.
 fn collect(u: &Ui) -> Result<SettingsDraft, (&'static str, usize, HWND)> {
     let mut scratch = Config::default();
     if !scratch.set_api_key(window_text(u.key).trim()) {
         return Err((crate::i18n::t_current(crate::i18n::Key::EncryptApiKeyFailed), SECTION_MODELO, u.key));
     }
-    // Claves y direcciones de las tarjetas, en el borrador actual.
-    // Fuera del préstamo: `window_text` envía `WM_GETTEXT`. Se extraen
-    // primero los `HWND` y solo después se lee el texto de los campos.
     let provider_handles: Vec<(String, bool, Vec<HWND>)> = PROVIDERS.with_borrow(|v| {
         v.iter().map(|p| (p.id.clone(), p.enabled, p.fields.clone())).collect()
     });
@@ -1203,7 +1021,6 @@ fn collect(u: &Ui) -> Result<SettingsDraft, (&'static str, usize, HWND)> {
     for (id, enabled, texts) in &snapshot {
         let first = texts.first().map(String::as_str).unwrap_or("");
         let second = texts.get(1).map(String::as_str).unwrap_or("");
-        // Solo las claves se cifran; las direcciones se guardan en claro.
         let (first_protected, second_protected) = match id.as_str() {
             "tavily" => {
                 if !scratch.set_tavily_key(first) {
@@ -1247,8 +1064,6 @@ fn collect(u: &Ui) -> Result<SettingsDraft, (&'static str, usize, HWND)> {
     })
 }
 
-/// Aplica solo los campos de los controles; los demás quedan como los
-/// haya releído `Config::update` dentro del cerrojo.
 fn apply_draft(c: &mut Config, draft: &SettingsDraft) {
     c.endpoint = draft.endpoint.clone();
     c.model = draft.model.clone();
@@ -1273,8 +1088,6 @@ fn apply_draft(c: &mut Config, draft: &SettingsDraft) {
             _ => {}
         }
     }
-    // Orden y activación del borrador, con la API de `config`: sube
-    // cada proveedor hasta su posición y fija su interruptor.
     for (pos, p) in draft.providers.iter().enumerate() {
         while c.search_providers.get(pos).map(|q| q.id.as_str()) != Some(p.id.as_str()) {
             if !c.move_search_provider(&p.id, true) { break; }
@@ -1283,8 +1096,6 @@ fn apply_draft(c: &mut Config, draft: &SettingsDraft) {
     }
 }
 
-/// Guarda el borrador releiendo el disco dentro del cerrojo, sin
-/// mensajes a ventanas: solo escribe `config.json`.
 fn persist_draft(draft: &SettingsDraft) -> std::io::Result<()> {
     Config::update(|c| apply_draft(c, draft))
 }
@@ -1308,8 +1119,6 @@ fn save(u: Ui) {
             return;
         }
     };
-    // Validación sobre una copia aplicada solo con el borrador: no
-    // depende del disco, así que puede hacerse antes del cerrojo.
     let mut cfg = Config::default();
     apply_draft(&mut cfg, &draft);
     if cfg.web_search && !cfg.any_search_provider() {
@@ -1343,8 +1152,6 @@ fn save(u: Ui) {
         }
         return;
     }
-    // Sin mensajes a ventanas dentro del cerrojo: `persist_draft`
-    // solo relee, aplica los campos de los controles y escribe.
     if let Err(e) = persist_draft(&draft) {
         set_note(&u, &crate::i18n::t_current(crate::i18n::Key::SaveFailedGeneric).replace("{}", &e.to_string()), true);
         unsafe {
@@ -1352,8 +1159,6 @@ fn save(u: Ui) {
         }
         return;
     }
-    // El idioma nuevo aplica de inmediato: el chat lo relee por
-    // `config_changed` y el menú/tray en la próxima apertura.
     crate::i18n::set_from_config_value(&draft.ui_language);
     unsafe {
         let _ = PostMessageW(u.owner, WM_APP_CONFIG, WPARAM(0), LPARAM(0));
@@ -1416,7 +1221,6 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 let Some(u) = ui() else { return LRESULT(0) };
                 CHECKING.set(false);
                 let _ = EnableWindow(u.check, true);
-                // Resultado de una ventana anterior: se descarta.
                 if probe.gen != CHECK_GEN.get() {
                     return LRESULT(0);
                 }
@@ -1464,7 +1268,6 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 }
                 let is_help = HELP.with_borrow(|v| v.iter().any(|h| h.0 == lp.0 as *mut _));
                 let is_note = ui().map(|u| u.note.0 == lp.0 as *mut _).unwrap_or(false);
-                // Error: rojo suave; información: gris; ayuda: MUTED.
                 let color = if is_note && NOTE_ERROR.get() {
                     theme::SOFT_RED
                 } else if is_help || is_note {
@@ -1499,7 +1302,6 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 let _ = GetClientRect(hwnd, &mut r);
                 let dpi = if let Some(u) = ui() { u.dpi } else { GetDpiForWindow(hwnd) };
                 let s = |v| scale(v, dpi);
-                // Barra lateral: fondo PANEL y marcos de los EDIT visibles.
                 let sidebar = RECT { left: 0, top: 0, right: s(180), bottom: r.bottom };
                 theme::fill_rect_color(dc, &sidebar, theme::PANEL);
                 let focus = GetFocus();
@@ -1529,8 +1331,6 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             WM_COMMAND => {
                 let Some(u) = ui() else { return LRESULT(0) };
                 let (notify, id) = ((wp.0 >> 16) as u32, wp.0 & 0xffff);
-                // Foco en un EDIT o en un desplegable: repintar los
-                // marcos (borde de acento, el indicador de foco).
                 if notify == EN_SETFOCUS || notify == EN_KILLFOCUS || notify == CBN_SETFOCUS || notify == CBN_KILLFOCUS {
                     let _ = InvalidateRect(hwnd, None, false);
                     return LRESULT(0);
@@ -1572,8 +1372,6 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                             let _ = InvalidateRect(u.diag_on, None, true);
                         }
                         x if x == ID_DIAG_OPEN => {
-                            // Abre el registro si existe; si está apagado
-                            // o aún no hay turnos, no hay nada que abrir.
                             let path = crate::diag::path();
                             if path.exists() {
                                 let w = crate::util::wide(&path.to_string_lossy());
@@ -1596,7 +1394,6 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                                     PROVIDERS.with_borrow_mut(|v| v.swap(pos, other));
                                     layout_providers();
                                     if !IsWindowEnabled(clicked).as_bool() {
-                                        // Llegó al extremo: el foco pasa al contrario.
                                         let opposite = PROVIDERS.with_borrow(|v| {
                                             if up { v[other].down } else { v[other].up }
                                         });
@@ -1610,7 +1407,6 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                         _ => {}
                     }
                 } else if notify == CBN_SELCHANGE && lp.0 == u.model.0 as isize {
-                    // El modelo seleccionado manda, no el texto anterior.
                     let model = selected_model_text(u.model);
                     let endpoint = window_text(u.endpoint);
                     update_vision_for(&u, &endpoint, &model);
@@ -1628,9 +1424,6 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 return LRESULT(0);
             }
             WM_DPICHANGED => {
-                // El rectángulo sugerido y el dpi ya actualizados: el
-                // reescalado completo (fuentes, hijos y marcos) vive en
-                // `rescale_to_dpi`.
                 let r = *(lp.0 as *const RECT);
                 rescale_to_dpi(hwnd, GetDpiForWindow(hwnd), r);
                 return LRESULT(0);
@@ -1671,14 +1464,8 @@ mod tests {
     use super::*;
     use std::sync::Mutex;
 
-    /// Cerrojo común: los tests que fijan `LOCALCOMPANION_DATA` no corren a la
-    /// vez entre sí. Todas las rutas son temporales (nunca la carpeta real).
     static DATA_LOCK: Mutex<()> = Mutex::new(());
 
-    /// Guard que además toma un mutex nombrado global: con varias
-    /// ejecuciones de la suite en paralelo, las ventanas de prueba
-    /// quedarían una sobre otra en la misma posición fuera de pantalla
-    /// y `WindowFromPoint` resolvería a la de otro proceso.
     struct TestGuard {
         _inner: std::sync::MutexGuard<'static, ()>,
         _data: std::sync::MutexGuard<'static, ()>,
@@ -1726,10 +1513,6 @@ mod tests {
         let mut cfg = Config {
             endpoint: "http://127.0.0.1:9931/v1".into(),
             model: "modelo-ficticio".into(),
-            // Fijado a un idioma explícito: con "system" el idioma
-            // dependería del locale de la máquina y las aserciones de
-            // texto serían inestables; además `open_impl` lo publica en
-            // el atómico.
             ui_language: ui_language.into(),
             hotkey: "Ctrl+Shift+Space".into(),
             use_vision: true,
@@ -1750,7 +1533,6 @@ mod tests {
         UI.set(None);
     }
 
-    /// Vacía la cola de mensajes (pintados y notificaciones pendientes).
     fn drain_queue() {
         unsafe {
             let mut m = MSG::default();
@@ -1761,10 +1543,7 @@ mod tests {
         }
     }
 
-    /// Cada control visible con contenido debe tener algún píxel distinto
-    /// del fondo: detecta capturas a medio pintar sin mirar la imagen.
     fn assert_children_painted(hwnd: HWND, bits: &[u8], w: i32) {
-        // BG (0x201c1b) en orden BGR de la captura.
         let bg = [0x20u8, 0x1c, 0x1b];
         for (h, _class, r) in visible_children(hwnd) {
             if window_text(h).is_empty() {
@@ -1787,9 +1566,6 @@ mod tests {
         }
     }
 
-    /// Captura el área cliente en píxeles BGRA top-down, repitiendo hasta
-    /// dos capturas idénticas. DIB de 32 bpp: se lee directamente, sin
-    /// GetDIBits (que devolvía solo negro/blanco en estas capturas).
     fn capture_bits(hwnd: HWND) -> (Vec<u8>, i32, i32) {
         unsafe {
             let mut r = RECT::default();
@@ -1800,10 +1576,6 @@ mod tests {
             let bmp = CreateDIBSection(HDC::default(), &info, DIB_RGB_COLORS, &mut bits_ptr, HANDLE::default(), 0).expect("sección DIB de Ajustes");
             let dc = CreateCompatibleDC(HDC::default());
             let old = SelectObject(dc, bmp);
-            // PrintWindow pinta ventana e hijos en el DC destino (incluye
-            // controles owner-draw). Repintado forzado, cola vacía y
-            // repetición hasta dos capturas idénticas: sin esto se
-            // fotografiaba un fotograma anterior o a medio pintar.
             let mut bits = Vec::new();
             let mut previous: Option<Vec<u8>> = None;
             for _ in 0..5 {
@@ -1814,8 +1586,6 @@ mod tests {
                     RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
                 );
                 drain_queue();
-                // PW_CLIENTONLY solo: PW_RENDERFULLCONTENT depende de la
-                // composición y la ventana está fuera de pantalla.
                 let ok = windows::Win32::Storage::Xps::PrintWindow(
                     hwnd,
                     dc,
@@ -1853,7 +1623,6 @@ mod tests {
         wr.write_image_data(&bits).expect("datos PNG");
     }
 
-    /// Rectángulo de un hijo en coordenadas de cliente de `parent`.
     fn client_rect(parent: HWND, child: HWND) -> RECT {
         let mut r = RECT::default();
         unsafe {
@@ -1864,13 +1633,9 @@ mod tests {
         }
     }
 
-    /// (Altura de la fuente de `h` y si `GetObjectW` la acepta: una fuente
-    /// ya borrada devuelve 0.)
     fn font_info(h: HWND) -> (i32, bool) {
         let f = HFONT(send(h, WM_GETFONT, 0, 0) as *mut _);
         if f.0.is_null() {
-            // Sin fuente asignada (la tarjeta de visión): no es una fuente
-            // borrada.
             return (0, true);
         }
         let mut lf = LOGFONTW::default();
@@ -1878,9 +1643,6 @@ mod tests {
         (if n > 0 { lf.lfHeight } else { 0 }, n > 0)
     }
 
-    /// Todos los hijos directos en un orden determinista: navegación,
-    /// secciones en el orden de creación y nota/guardar/cancelar.
-    /// `layout_providers` cambia el orden Z, no este orden.
     fn ordered_handles() -> Vec<HWND> {
         let u = ui().unwrap();
         let mut v: Vec<HWND> = vec![u.nav[0], u.nav[1], u.nav[2]];
@@ -1908,9 +1670,6 @@ mod tests {
         visible: bool,
     }
 
-    /// Rectángulo de cliente, altura de fuente y visibilidad de cada hijo
-    /// (también los ocultos) más el EDIT interior del desplegable, cuyo
-    /// rectángulo es relativo al desplegable.
     fn snapshot(hwnd: HWND) -> Vec<Snap> {
         let mut out: Vec<Snap> = ordered_handles()
             .iter()
@@ -1944,10 +1703,6 @@ mod tests {
         assert!((a - b).abs() <= 2, "{what}: {a} frente a {b} (tolerancia 2 px)");
     }
 
-    /// Margen inferior de Guardar contra el cliente real tras el
-    /// reescalado: en simulación el marco es el del sistema (no cambia
-    /// con `new_dpi`), así que se exige el margen de diseño (8 px
-    /// lógicos) frente al cliente que de verdad hay, no un alto exacto.
     fn assert_guardar_margen(hwnd: HWND, dpi: u32) {
         let mut c = RECT::default();
         unsafe { assert!(GetClientRect(hwnd, &mut c).is_ok()) };
@@ -1993,9 +1748,6 @@ mod tests {
         }
     }
 
-    /// El rectángulo exterior calculado a mano para cada dpi debe
-    /// devolver, al restar los bordes (medidos con cliente 0), el
-    /// cliente de diseño escalado: sin depender del dpi del sistema.
     #[test]
     fn rectangulo_exterior_devuelve_el_cliente_de_diseno() {
         for dpi in [96u32, 120, 144, 192] {
@@ -2072,8 +1824,6 @@ mod tests {
             show_section(SECTION_BUSQUEDA);
             unsafe { let _ = UpdateWindow(hwnd); };
             capture_png(hwnd, &dir.join(format!("ajustes-busqueda-{name}dpi.png")));
-            // Otro orden, un proveedor desactivado y otro sin configurar:
-            // Camofox primero, Firecrawl desactivado, Tavily sin clave.
             let tavily_field = PROVIDERS.with_borrow(|v| v.iter().find(|p| p.id == "tavily").and_then(|p| p.fields.first().copied()));
             PROVIDERS.with_borrow_mut(|v| {
                 v.swap(0, 2);
@@ -2081,16 +1831,12 @@ mod tests {
                     if p.id == "firecrawl" { p.enabled = false; }
                 }
             });
-            // Fuera del préstamo: `set_text` en un EDIT envía `EN_CHANGE`
-            // a `wndproc`, que vuelve a leer `PROVIDERS`.
             if let Some(h) = tavily_field { set_text(h, ""); }
             layout_providers();
             show_section(SECTION_BUSQUEDA);
             unsafe { let _ = UpdateWindow(hwnd); };
             capture_png(hwnd, &dir.join(format!("ajustes-busqueda-orden-{name}dpi.png")));
             unsafe { let _ = DestroyWindow(hwnd); };
-            // Aviso inferior con el mensaje más largo de «ningún proveedor»:
-            // sin clave ni dirección en ningún proveedor activado.
             wc(None);
             open_impl(HWND::default(), Some(dpi), true);
             let hwnd = window();
@@ -2110,16 +1856,12 @@ mod tests {
         let _guard = test_guard();
         write_fictional_config(None);
         let ep = "http://127.0.0.1:9931/v1";
-        // Sembrar disco (releyendo y guardando la config ficticia),
-        // sesión y declarado: un modelo distinto por fila, porque las
-        // cachés de sesión son globales.
         let seed_disk = |model: &str, v: bool| {
             let key = llm::key(ep, model);
             let _ = Config::update(|cfg| {
                 cfg.vision_checked.insert(key, v);
             });
         };
-        // (modelo, disco, sesión, declarado, use_vision) -> tarjeta.
         type Row<'a> = (&'a str, Option<bool>, Option<bool>, Option<bool>, bool, VisionUi);
         let rows: &[Row] = &[
             ("vis", None, None, Some(true), true, VisionUi::Yes),
@@ -2151,7 +1893,6 @@ mod tests {
                 "{model}: disco={disk:?} sesión={session:?} declarado={declared:?} use_vision={use_vision}"
             );
         }
-        // Declarado solo texto sin comprobar: no es «Sin visión».
         assert_eq!(
             vision_state_for(ep, "decl", true),
             (
@@ -2179,7 +1920,6 @@ mod tests {
             assert_eq!(lay.origin.top, rc.top + s(58), "origen en y=58");
             assert!(lay.check.left >= rc.left && lay.check.right <= rc.right, "Comprobar dentro de la tarjeta");
             assert_eq!(lay.check.right - lay.check.left, check_w, "Comprobar con su ancho medido");
-            // El texto medido de «Comprobar» cabe en su rectángulo.
             let dc2 = unsafe { CreateCompatibleDC(None) };
             let f2 = make_font(13, dpi, false);
             let w_check = measure_text(dc2, f2, "Comprobar");
@@ -2240,7 +1980,6 @@ mod tests {
             let _ = unsafe { DeleteDC(dc) };
             assert_eq!(check_r.right - check_r.left, expected_w, "dpi {dpi}: Comprobar con su ancho medido");
             assert_eq!(check_r.bottom - check_r.top, s(32), "dpi {dpi}: Comprobar de 32");
-            // El punto central de Comprobar debe resolver al botón, no a la tarjeta.
             let center = POINT { x: (check_r.left + check_r.right) / 2, y: (check_r.top + check_r.bottom) / 2 };
             unsafe {
                 assert_eq!(WindowFromPoint(center), u.check, "dpi {dpi}: el centro de Comprobar cae en otro control");
@@ -2251,7 +1990,6 @@ mod tests {
 
     type ChildInfo = (HWND, String, RECT);
 
-    /// Hijos visibles en coordenadas de cliente de la ventana.
     fn visible_children(hwnd: HWND) -> Vec<ChildInfo> {
         let mut out = Vec::new();
         unsafe {
@@ -2269,7 +2007,6 @@ mod tests {
                 let mut buf = vec![0u16; 256];
                 let n = GetClassNameW(child, &mut buf) as usize;
                 let class = String::from_utf16_lossy(&buf[..n]);
-                // De coordenadas de pantalla a coordenadas de cliente.
                 let mut pts = [POINT { x: r.left, y: r.top }, POINT { x: r.right, y: r.bottom }];
                 let _ = MapWindowPoints(HWND::default(), hwnd, &mut pts);
                 out.push((child, class, RECT { left: pts[0].x, top: pts[0].y, right: pts[1].x, bottom: pts[1].y }));
@@ -2290,7 +2027,6 @@ mod tests {
             for idx in [SECTION_MODELO, SECTION_CAPTURA, SECTION_BUSQUEDA] {
                 show_section(idx);
                 drain_queue();
-                // El cambio de sección oculta los controles ajenos.
                 match idx {
                     SECTION_MODELO => {
                         assert!(unsafe { IsWindowVisible(u.endpoint).as_bool() });
@@ -2301,7 +2037,6 @@ mod tests {
                         unsafe {
                             assert!(GetWindowRect(u.model, &mut mr).is_ok());
                         }
-                        // Altura de la fuente + 6 de borde, dentro del marco de 32.
                         let expected = {
                             let dc = unsafe { CreateCompatibleDC(None) };
                             let old = unsafe { SelectObject(dc, u.font) };
@@ -2334,7 +2069,6 @@ mod tests {
                         "dpi {dpi}: el control {h:?} {r:?} sale del área cliente {client:?}"
                     );
                 }
-                // Sin solapes entre visibles, salvo Comprobar dentro de la tarjeta.
                 for i in 0..kids.len() {
                     for j in (i + 1)..kids.len() {
                         let (a, b) = (kids[i].2, kids[j].2);
@@ -2349,8 +2083,6 @@ mod tests {
                         }
                     }
                 }
-                // Los marcos (los dibuja el padre) tampoco se solapan con
-                // ningún hijo visible salvo su propio control.
                 FRAMES.with_borrow(|frames| {
                     for (fh, frame) in frames {
                         if !unsafe { IsWindowVisible(*fh).as_bool() } {
@@ -2369,7 +2101,6 @@ mod tests {
                         }
                     }
                 });
-                // Todo texto STATIC cabe en el ancho de su control.
                 let dc = unsafe { CreateCompatibleDC(None) };
                 for (h, class, r) in &kids {
                     if class != "STATIC" {
@@ -2491,8 +2222,6 @@ mod tests {
             show_section(SECTION_MODELO);
             let (bits, _w, _h) = capture_bits(hwnd);
             let model = ui().unwrap().model;
-            // Área cliente del desplegable en coordenadas de la ventana:
-            // el anillo se tapa dentro de ella, no en el borde exterior.
             let mut crc = RECT::default();
             unsafe {
                 assert!(GetClientRect(model, &mut crc).is_ok());
@@ -2555,7 +2284,6 @@ mod tests {
                         continue;
                     }
                     let w = measure_text(dc, font, &text);
-                    // Con icono, el texto arranca a +36 y acaba a -8.
                     let avail = if ["Modelo", "Captura y chat", "Búsqueda web", "Actualizar lista", "Comprobar"].contains(&text.as_str()) {
                         r.right - r.left - s(44)
                     } else {
@@ -2572,8 +2300,6 @@ mod tests {
     #[test]
     fn avisos_fijos_caben_enteros_en_su_rectangulo() {
         let _guard = test_guard();
-        // Todos los avisos fijos de Ajustes: deben caber enteros en una
-        // línea del rectángulo de la nota (sin elipsis) a cualquier dpi.
         const FIXOS: &[&str] = &[
             "Falta la clave o la dirección de los buscadores activados.",
             "Activa al menos un buscador.",
@@ -2681,20 +2407,17 @@ mod tests {
             let _ = PostMessageW(hwnd, WM_COMMAND, WPARAM(id), LPARAM(h.0 as isize));
             drain_queue();
         };
-        // Camofox sube una vez: queda en medio, el foco se queda en «Subir».
         let (hwnd, up, up_id) = { let u = ui().unwrap(); let (up, up_id) = PROVIDERS.with_borrow(|v| (v[2].up, v[2].up_id)); (u.hwnd, up, up_id) };
         unsafe { let _ = SetFocus(up); }
         click(hwnd, up_id, up);
         assert_eq!(ids(), ["tavily", "camofox", "firecrawl"], "tras subir una vez");
         assert_eq!(unsafe { GetFocus() }, up, "el foco se queda en el botón pulsado");
-        // Sube otra vez: llega arriba, «Subir» se deshabilita y el foco pasa a «Bajar».
         unsafe { let _ = SetFocus(up); }
         click(hwnd, up_id, up);
         assert_eq!(ids(), ["camofox", "tavily", "firecrawl"]);
         assert!(!unsafe { IsWindowEnabled(up).as_bool() });
         let down = PROVIDERS.with_borrow(|v| v[0].down);
         assert_eq!(unsafe { GetFocus() }, down, "al llegar arriba, el foco pasa al contrario");
-        // Desactivar Firecrawl y guardar: el borrador llega al fichero.
         let (toggle, toggle_id) = PROVIDERS.with_borrow(|v| { let p = v.iter().find(|p| p.id == "firecrawl").unwrap(); (p.toggle, p.toggle_id) });
         click(hwnd, toggle_id, toggle);
         assert!(!PROVIDERS.with_borrow(|v| v.iter().find(|p| p.id == "firecrawl").unwrap().enabled));
@@ -2714,7 +2437,6 @@ mod tests {
         cfg.save_dir = "C:\\Guardados\\inicial".into();
         cfg.save().unwrap();
         open_impl(HWND::default(), Some(96), true);
-        // Mientras Ajustes está abierto, el chat fija otra carpeta.
         let mut cfg = Config::load();
         cfg.save_dir = "C:\\Guardados\\desde-el-chat".into();
         cfg.save().unwrap();
@@ -2730,8 +2452,6 @@ mod tests {
         open_impl(HWND::default(), Some(96), true);
         let u = ui().unwrap();
         set_text(u.model, "modelo-nuevo");
-        // El borrador de controles se recolecta antes de los
-        // guardados parciales: no lleva `vision_checked` ni `save_dir`.
         let draft = collect(&u).unwrap();
         Config::update(|c| {
             c.vision_checked.insert("http://127.0.0.1:9931/v1|modelo-nuevo".into(), true);
@@ -2754,7 +2474,7 @@ mod tests {
         write_fictional_config(None);
         open_impl(HWND::default(), Some(96), true);
         let u = ui().unwrap();
-        set_text(u.browser_search, "https://example.com/search"); // sin {q}
+        set_text(u.browser_search, "https://example.com/search");
         save(u);
         assert!(ui().is_some(), "con {{q}} ausente, no se guarda ni se cierra");
         assert!(window_text(u.note).contains("{q}"));
@@ -2764,8 +2484,6 @@ mod tests {
         assert_eq!(Config::load().browser_search_url, "https://duckduckgo.com/?q={q}");
     }
 
-    /// Bomba de mensajes igual que la de `main.rs`: `IsDialogMessageW`
-    /// decide si el mensaje es de diálogo.
     fn pump_dialog(hwnd: HWND) {
         unsafe {
             let mut m = MSG::default();
@@ -2781,7 +2499,6 @@ mod tests {
     #[test]
     fn dialog_intro_guarda_y_esc_cancela_por_isdialogmessage() {
         let _guard = test_guard();
-        // Intro con el foco en un EDIT: guarda y destruye.
         write_fictional_config(None);
         open_impl(HWND::default(), Some(96), true);
         let hwnd = window();
@@ -2793,7 +2510,6 @@ mod tests {
         }
         pump_dialog(hwnd);
         assert!(!unsafe { IsWindow(hwnd) }.as_bool(), "Intro debe guardar y cerrar Ajustes");
-        // Esc con el foco en un EDIT: cancela y destruye.
         write_fictional_config(None);
         open_impl(HWND::default(), Some(96), true);
         let hwnd = window();
@@ -2843,10 +2559,8 @@ mod tests {
         open_impl(HWND::default(), Some(96), true);
         let u = ui().expect("Ajustes abierto");
         unsafe {
-            // Teclado: tabulación en el orden de tabulación.
             let style = GetWindowLongW(u.language, GWL_STYLE);
             assert!(style & (WS_TABSTOP.0 as i32) != 0, "el combo de idioma debe ser alcanzable con Tab");
-            // Cuatro entradas y altura igual a la del desplegable de modelo.
             assert_eq!(send(u.language, CB_GETCOUNT, 0, 0), 4);
             let mut lang_r = RECT::default();
             let mut model_r = RECT::default();
@@ -2855,7 +2569,6 @@ mod tests {
             assert_eq!(lang_r.bottom - lang_r.top, model_r.bottom - model_r.top, "altura del combo de idioma y de modelo");
             assert_eq!(lang_r.right - lang_r.left, scale(500, 96), "ancho del combo de idioma");
         }
-        // Cambia con flecha al tener el foco (navegación con teclado).
         unsafe {
             let _ = SetFocus(u.language);
             let _ = send(u.language, WM_KEYDOWN, VK_DOWN.0 as usize, 0);
@@ -2864,14 +2577,9 @@ mod tests {
         unsafe { let _ = DestroyWindow(u.hwnd); }
     }
 
-    /// El combo de idioma (sin EDIT interior) debe pintarse como un
-    /// campo: interior en `theme::FIELD` fuera de texto y flecha, y
-    /// texto con el mismo margen izquierdo que el EDIT del atajo.
-    /// Mide píxeles de la captura real, en los 3 idiomas y a 96/144.
     #[test]
     fn combo_idioma_pinta_como_un_campo() {
         let _guard = test_guard();
-        // Fondo FIELD (0x2a2524) en orden BGRA de `capture_bits`.
         const FIELD_PX: [u8; 3] = [0x2a, 0x25, 0x24];
         let first_text_col = |bits: &[u8], w: i32, r: RECT, dpi: u32, with_arrow: bool| -> Option<i32> {
             let t = scale(2, dpi).max(1);
@@ -2898,7 +2606,6 @@ mod tests {
                 let hot_r = client_rect(u.hwnd, u.hotkey);
                 let lang_first = first_text_col(&bits, w, lang_r, dpi, true);
                 let hot_first = first_text_col(&bits, w, hot_r, dpi, false);
-                // Ancho del texto seleccionado, con la fuente del combo.
                 let text_w = unsafe {
                     let dc = GetDC(None);
                     let font = HFONT(send(u.language, WM_GETFONT, 0, 0) as *mut _);
@@ -2916,9 +2623,6 @@ mod tests {
                 };
                 let t = scale(2, dpi).max(1);
                 let strip = scale(17, dpi).max(t + 1);
-                // El EDIT deja su propio relleno dentro de su ventana:
-                // el texto del combo debe caer en la misma columna
-                // absoluta que el del atajo.
                 let text_left = lang_r.left + scale(10, dpi) + (hf - hot_r.left);
                 let mut bad = 0usize;
                 let mut first_bad: Option<(i32, i32, [u8; 3])> = None;

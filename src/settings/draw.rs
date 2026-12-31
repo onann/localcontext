@@ -1,5 +1,3 @@
-//! Dibujo owner-drawn de interruptores y botones de Ajustes.
-
 use super::*;
 
 fn draw_toggle(d: &DRAWITEMSTRUCT, on: bool) {
@@ -35,7 +33,6 @@ pub(super) fn draw_button(d: &DRAWITEMSTRUCT) {
                 draw_toggle(d, on);
                 return;
             }
-            // Subir/bajar: glifo de chevrón centrado.
             let up = (id - ID_PROV_BASE) % 3 == 1;
             let disabled = theme::item_disabled(d);
             theme::fill_rect_color(d.hDC, &d.rcItem, theme::BG);
@@ -72,15 +69,12 @@ pub(super) fn draw_button(d: &DRAWITEMSTRUCT) {
                 theme::ACCENT,
             )
         } else if (ID_NAV_MODELO..=ID_NAV_BUSQUEDA).contains(&id) {
-            // Fondo fundido con el panel; activo u hover, SELECTED.
             (if CURRENT.get() == id - ID_NAV_MODELO || active { theme::SELECTED } else { theme::PANEL }, theme::PANEL)
         } else if active {
             (theme::SELECTED, theme::BORDER)
         } else {
             (theme::PANEL, theme::BORDER)
         };
-        // Relleno previo con el fondo que hay detrás: sin él, las esquinas
-        // fuera del redondeo quedan con marcas oscuras.
         let behind = if (ID_NAV_MODELO..=ID_NAV_BUSQUEDA).contains(&id) { theme::PANEL } else { theme::BG };
         theme::fill_rect_color(d.hDC, &d.rcItem, behind);
         theme::round_rect_bordered(d.hDC, &d.rcItem, back, border, s(6));

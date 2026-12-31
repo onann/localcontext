@@ -50,13 +50,10 @@ const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 
 thread_local! {
     static TASKBAR_CREATED: Cell<u32> = const { Cell::new(0) };
-    /// Icono de la bandeja, cargado una sola vez y reutilizado en cada TaskbarCreated.
     static TRAY_ICON: Cell<HICON> = const { Cell::new(HICON(std::ptr::null_mut())) };
 }
 
 fn main() {
-    // Proceso auxiliar y punto de prueba: antes de instancia única,
-    // bandeja, atajo y configuración, para no cargar nada extra.
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(pos) = args.iter().position(|a| a == hdr_helper::ARG) {
         std::process::exit(hdr_helper::run_helper(&args[pos + 1..]));
@@ -66,12 +63,10 @@ fn main() {
         std::process::exit(hdr_helper::run_probe(&args[pos + 1..]));
     }
     unsafe {
-        // Con datos aparte (pruebas) puede convivir con la instancia normal.
         let test = std::env::var_os("LOCALCOMPANION_DATA").is_some();
         let title = if test { w!("LocalCompanion-test") } else { w!("LocalCompanion") };
         let _mutex = CreateMutexW(None, false, title);
         if GetLastError() == ERROR_ALREADY_EXISTS {
-            // Abrir la app otra vez equivale a pedir una captura.
             if let Ok(h) = FindWindowW(CLASS, title) {
                 let mut pid = 0;
                 GetWindowThreadProcessId(h, Some(&mut pid));
@@ -178,21 +173,14 @@ unsafe fn register_hotkey(hwnd: HWND) {
 }
 
 unsafe fn capture(hwnd: HWND) {
-    // Menú abierto: se cierra con `EndMenu` y la captura queda
-    // pendiente hasta que `TrackPopupMenu` termine; el selector nunca
-    // debe abrirse encima del menú ni capturarlo.
     if menu::is_open() {
         let _ = menu::end_for_capture();
         return;
     }
-    // Límite antes de abrir el selector: no se pierde una captura
-    // ocultando ventanas que luego no se podrán reabrir.
     if !chat::can_open_new() {
         notify(hwnd, crate::i18n::t_current(crate::i18n::Key::MaxWindows));
         return;
     }
-    // Oculta chats y Ajustes con foto para restaurarlos siempre;
-    // si el selector ya está abierto, `hide_for_capture` no duplica.
     chat::hide_for_capture();
     overlay::open(hwnd);
 }
@@ -210,7 +198,6 @@ unsafe fn toggle_autostart() {
     }
 }
 
-/// "28/12 19:40" en hora local.
 fn local_time(unix: u64) -> String {
     let t = (unix + 11_644_473_600) * 10_000_000;
     let ft = FILETIME { dwLowDateTime: t as u32, dwHighDateTime: (t >> 32) as u32 };
@@ -234,13 +221,10 @@ unsafe fn menu(hwnd: HWND) {
     let cfg = Config::load();
     let id = menu::show(hwnd, &convs, &open_convs, autostart_enabled(), &cfg.hotkey);
     if menu::take_pending_capture() {
-        // Atajo durante el menú: el menú ya terminó, se captura con el
-        // mismo retardo que «Seleccionar zona» para no salir en la foto.
         SetTimer(hwnd, TIMER_CAPTURE, 200, None);
         return;
     }
     match id {
-        // Da tiempo a que el menú termine de desvanecerse y no salga en la captura.
         menu::ID_CAPTURE => {
             SetTimer(hwnd, TIMER_CAPTURE, 200, None);
         }
@@ -279,14 +263,6 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             WM_APP_TRAY => {
                 match lp.0 as u32 {
                     WM_LBUTTONUP => {
-                        // Clic izquierdo = captura nueva siempre, haya o no
-                        // consultas abiertas. Con el selector ya abierto no
-                        // se roba el foco ni se vuelve a ocultar nada: la
-                        // foto ya está guardada y `overlay::open` no
-                        // duplicaría. `SetForegroundWindow` + temporizador,
-                        // como «Seleccionar zona»: el panel de iconos
-                        // ocultos no sale en la foto. Un doble clic solo
-                        // vuelve a fijar el mismo temporizador.
                         if overlay::is_open() {
                             return LRESULT(0);
                         }
@@ -306,17 +282,13 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 if lp.0 != 0 {
                     let (img, rect, capture) = take_box::<(image::Image, RECT, image::CaptureInfo)>(lp);
                     if chat::start(hwnd, img, rect, capture) {
-                        // Correcta: vuelven detrás de la nueva, sin foco.
                         chat::restore_after_capture(true);
                         return LRESULT(0);
                     }
-                    // No se abrió (límite): se restauran con el foco previo.
                     if !chat::restore_after_capture(false) {
                         trim_working_set();
                     }
                 } else if !chat::restore_after_capture(false) {
-                    // Cancelada y sin ventana que restaurar: aquí sí se
-                    // devuelve el working set, una sola vez.
                     trim_working_set();
                 }
                 return LRESULT(0);
@@ -339,7 +311,6 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 return LRESULT(0);
             }
             WM_MEASUREITEM => {
-                // El ppp lo fija el menú al abrir (monitor del cursor).
                 menu::measure_item(&mut *(lp.0 as *mut MEASUREITEMSTRUCT));
                 return LRESULT(0);
             }

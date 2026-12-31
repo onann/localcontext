@@ -1,4 +1,3 @@
-//! Congela la pantalla y deja elegir un rectángulo.
 use crate::{image::Image, util::*};
 use std::{cell::RefCell, ffi::c_void, time::{Duration, Instant}};
 use windows::{
@@ -12,7 +11,6 @@ use windows::{
 
 pub const CLASS: PCWSTR = w!("LocalCompanionOverlay");
 
-/// Mapa de bits de 32 bpp con su propio DC.
 struct Dib {
     dc: HDC,
     bmp: HBITMAP,
@@ -46,42 +44,25 @@ impl Drop for Dib {
     }
 }
 
-/// Altura de banda del búfer trasero: ancho de pantalla virtual por 128
-/// filas (~2,6 MB a 5120 px), reutilizado en cada repintado.
 const BAND_H: i32 = 128;
 const TIMER_HDR: usize = 1;
 
-/// Resultado de sondear el auxiliar HDR en un tick del temporizador.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HdrPoll {
-    /// No hay auxiliar: el temporizador no debería existir.
     NoHelper,
-    /// Llegaron fotogramas y ya se fusionaron en `bright`.
     Frames,
-    /// El auxiliar falló y se descarta.
     Failed,
-    /// Aún sin fotogramas.
     Pending,
 }
 
-/// Qué hace el `WM_TIMER` de HDR tras sondear el auxiliar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HdrTimerAction {
-    /// Capturar ya con lo que hay (se soltó y llegó, falló o venció
-    /// el plazo) y cerrar.
     CropNow,
-    /// Repintar la ventana entera con los píxeles nuevos, sin tocar
-    /// la selección en curso, y parar el temporizador.
     RepaintAndStop,
-    /// Solo parar el temporizador, sin repintar ni capturar.
     Stop,
-    /// Seguir esperando al siguiente tick.
     KeepWaiting,
 }
 
-/// Decisión pura del tick HDR. Con fotogramas y sin soltar, el
-/// repintado va antes que parar: parar primero (como antes, por
-/// `!helper_present`) dejaba los píxeles HDR sin dibujar.
 fn hdr_timer_action(poll: HdrPoll, waiting_release: bool, deadline_expired: bool) -> HdrTimerAction {
     match poll {
         HdrPoll::Frames => {
@@ -109,29 +90,19 @@ fn hdr_timer_action(poll: HdrPoll, waiting_release: bool, deadline_expired: bool
     }
 }
 
-/// Tras soltar, mientras se espera al HDR, la selección ya hecha
-/// queda bloqueada: un clic o arrastre no la altera. Esc y clic
-/// derecho no pasan por aquí y siguen cancelando.
 fn input_locked(release_deadline: Option<Instant>) -> bool {
     release_deadline.is_some()
 }
 
 struct State {
     bright: Dib,
-    /// Búfer trasero reutilizable de ancho de pantalla y `BAND_H` filas.
     back: Option<Dib>,
     font: HFONT,
     origin: POINT,
     start: Option<POINT>,
     sel: RECT,
-    /// Auxiliar HDR en marcha, si alguna pantalla tiene HDR y se pudo
-    /// lanzar. Se deshecha al llegar, fallar o cancelar.
     helper: Option<crate::hdr_helper::HdrHelper>,
-    /// Plazo tras soltar el botón: si el auxiliar no llega en 600 ms,
-    /// se usa el `BitBlt` ya hecho.
     release_deadline: Option<Instant>,
-    /// Método de captura de esta selección (HDR si el auxiliar fusionó,
-    /// normal en otro caso, con el motivo).
     capture: crate::image::CaptureInfo,
 }
 
@@ -150,7 +121,6 @@ thread_local! {
     static OWNER: RefCell<HWND> = const { RefCell::new(HWND(std::ptr::null_mut())) };
 }
 
-/// Abre el selector. Al terminar manda `WM_APP_SHOT` a `owner` (LPARAM nulo si se cancela).
 pub fn open(owner: HWND) {
     unsafe {
         if STATE.with_borrow(|s| s.is_some()) {
@@ -172,13 +142,6 @@ pub fn open(owner: HWND) {
             let _ = PostMessageW(owner, WM_APP_SHOT, WPARAM(0), LPARAM(0));
             return;
         }
-        // El `BitBlt` ya deja el selector utilizable en ~61 ms. Solo
-        // si alguna pantalla tiene HDR se lanza el auxiliar en
-        // paralelo; con ventanas SDR el `BitBlt` coincide y no hay
-        // nada que mejorar, y con contenido scRGB el auxiliar
-        // sobrescribe esas zonas con la conversión HDR. Si una
-        // pantalla falla o agota su presupuesto queda el `BitBlt`
-        // solo en esa pantalla.
         let want_hdr = crate::hdr::monitor_infos().iter().any(|m| m.hdr);
         let font = make_font(15, system_dpi(), true);
         OWNER.set(owner);
@@ -186,10 +149,6 @@ pub fn open(owner: HWND) {
         let title_w = crate::util::wide(crate::i18n::t_current(crate::i18n::Key::SelectArea));
         match CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, CLASS, PCWSTR(title_w.as_ptr()), WS_POPUP, x, y, w, h, None, None, instance(), None) {
             Ok(hwnd) => {
-                // Excluir el selector de las capturas antes de
-                // mostrarlo: así Desktop Duplication ve el escritorio
-                // que está debajo. Si la afinidad falla no se lanza
-                // el auxiliar y se queda el `BitBlt`.
                 let affinity_ok = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE).is_ok();
                 if want_hdr && !affinity_ok {
                     STATE.with_borrow_mut(|s| {
@@ -216,8 +175,6 @@ pub fn open(owner: HWND) {
                 let _ = ShowWindow(hwnd, SW_SHOW);
                 let _ = SetForegroundWindow(hwnd);
                 let _ = SetFocus(hwnd);
-                // Sin pantallas HDR o si el auxiliar no arrancó no
-                // hay nada que esperar: no queda temporizador.
                 if STATE.with_borrow(|s| s.as_ref().and_then(|s| s.helper.as_ref()).is_some()) {
                     let _ = SetTimer(hwnd, TIMER_HDR, 25, None);
                 }
@@ -238,16 +195,12 @@ fn finish(result: Option<Box<(Image, RECT, crate::image::CaptureInfo)>>) {
             let _ = PostMessageW(owner, WM_APP_SHOT, WPARAM(0), LPARAM(0));
         },
     }
-    // Sin trim aquí: justo después suele abrirse el chat. Solo `main`
-    // lo pide si la captura se cancela sin restaurar el chat.
 }
 
 fn rect_empty(r: RECT) -> bool {
     r.right <= r.left || r.bottom <= r.top
 }
 
-/// Categoría de un píxel según la selección: 2 = borde, 1 = interior
-/// (brillante), 0 = exterior (oscurecido).
 fn category(r: RECT, gx: i32, gy: i32) -> u8 {
     if !rect_empty(r)
         && (1..=2).any(|i| (gx == r.left - i || gx == r.right + i - 1 || gy == r.top - i || gy == r.bottom + i - 1) && gx >= r.left - i && gx < r.right + i && gy >= r.top - i && gy < r.bottom + i)
@@ -261,12 +214,6 @@ fn category(r: RECT, gx: i32, gy: i32) -> u8 {
     }
 }
 
-/// Franjas que cambian entre la selección anterior y la nueva. Se
-/// particiona por todas las coordenadas de borde de ambas (interior y
-/// borde a 1 y 2 px) y se invalida cada celda cuya categoría cambie,
-/// uniendo celdas horizontales y luego franjas verticales iguales. Así
-/// el borde que entra dentro de la otra selección —o el borde
-/// horizontal que se alarga dentro de su margen— también se invalida.
 fn dirty_strips(old: RECT, new: RECT) -> Vec<RECT> {
     if rect_empty(old) && rect_empty(new) {
         return Vec::new();
@@ -309,10 +256,6 @@ fn dirty_strips(old: RECT, new: RECT) -> Vec<RECT> {
     out
 }
 
-/// Copia la banda desde `bright` y oscurece por tramos de fila (izquierda,
-/// selección intacta, derecha) fuera de la selección. `band_left`/`band_top`
-/// son las coordenadas de la banda en la ventana; `sel` es la selección sin
-/// inflar, o `None` si aún no hay arrastre.
 #[allow(clippy::too_many_arguments)]
 fn dim_band(src: &[u8], src_w: i32, dst: &mut [u8], band_left: i32, band_top: i32, band_w: i32, band_h: i32, dst_w: i32, sel: Option<RECT>) {
     for y in 0..band_h {
@@ -341,8 +284,6 @@ fn dim_band(src: &[u8], src_w: i32, dst: &mut [u8], band_left: i32, band_top: i3
     }
 }
 
-/// Restaura la selección sin oscurecer y dibuja el borde (dos perímetros
-/// a 1 y 2 px de la selección), solo en la banda.
 #[allow(clippy::too_many_arguments)]
 fn paint_selection_band(src: &[u8], src_w: i32, dst: &mut [u8], band_left: i32, band_top: i32, band_w: i32, band_h: i32, dst_w: i32, sel: RECT) {
     if rect_empty(sel) {
@@ -391,15 +332,9 @@ pub fn is_open() -> bool {
     STATE.with_borrow(|s| s.is_some())
 }
 
-/// Texto de ayuda del selector en español, solo para las capturas de
-/// demostración: la app usa `i18n::Key::DragToSelect`.
 #[cfg(test)]
 pub const HINT_ES: &str = "Arrastra para seleccionar   ·   Esc para cancelar";
 
-/// Pinta el rectángulo sucio en el DC de destino por bandas de `BAND_H`
-/// filas: oscurece, texto de ayuda, selección y borde, y copia la banda
-/// desde `back` (de ancho `bright.w`) con `BitBlt`. Lo usan `WM_PAINT`
-/// y las pruebas, con exactamente el mismo código.
 #[allow(clippy::too_many_arguments)]
 unsafe fn paint_bands(dc: HDC, dirty: RECT, bright: &mut Dib, back: &mut Dib, font: HFONT, origin: POINT, sel: Option<RECT>, hint: &str) {
     let (w, h) = (dirty.right - dirty.left, dirty.bottom - dirty.top);
@@ -416,7 +351,6 @@ unsafe fn paint_bands(dc: HDC, dirty: RECT, bright: &mut Dib, back: &mut Dib, fo
         let band_top = dirty.top + y0;
         let band_rect = RECT { left: dirty.left, top: band_top, right: dirty.right, bottom: band_top + band_h };
         if RectVisible(dc, &band_rect).as_bool() {
-            // Orden: oscurecer, texto, selección sin oscurecer y borde.
             dim_band(bright.bytes(), bw, back.bytes(), dirty.left, band_top, w, band_h, dst_w, sel);
             let mut rc = RECT { left: text.left - dirty.left, top: text.top - band_top, right: text.right - dirty.left, bottom: text.bottom - band_top };
             if rc.right > 0 && rc.bottom > 0 && rc.left < w && rc.top < band_h {
@@ -539,9 +473,6 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     let Some(start) = s.start.take() else { return (None, false, false) };
                     s.sel = normalized(start, point(lp));
                     if s.helper.is_some() {
-                        // Se soltó antes de llegar el HDR: se mantiene
-                        // la selección y se espera como mucho 600 ms
-                        // más desde la liberación.
                         s.release_deadline = Some(Instant::now() + Duration::from_millis(600));
                         (None, true, false)
                     } else {
@@ -585,9 +516,6 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                         }
                         None => {
                             if expired {
-                                // Plazo agotado: el `Drop` del
-                                // auxiliar lo termina; se usa el
-                                // `BitBlt` ya hecho.
                                 s.helper = None;
                                 s.capture = crate::image::CaptureInfo::normal(Some("timeout"));
                             }
@@ -603,8 +531,6 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                         finish(shot);
                     }
                     HdrTimerAction::RepaintAndStop => {
-                        // Repintar antes de parar: la selección en
-                        // curso no se toca, solo cambia `bright`.
                         let _ = InvalidateRect(hwnd, None, false);
                         let _ = KillTimer(hwnd, TIMER_HDR);
                     }
@@ -624,8 +550,6 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 return LRESULT(0);
             }
             WM_CLOSE => {
-                // Cancelar termina el auxiliar: el `Drop` de `State`
-                // lo hace al retirar `STATE`.
                 let _ = KillTimer(hwnd, TIMER_HDR);
                 let _ = DestroyWindow(hwnd);
                 finish(None);
@@ -644,10 +568,6 @@ mod tests {
     fn r(l: i32, t: i32, rr: i32, b: i32) -> RECT {
         RECT { left: l, top: t, right: rr, bottom: b }
     }
-    /// Todos los casos del tick HDR: con fotogramas y sin soltar
-    /// hay que repintar y parar; soltado, se captura; fallido o
-    /// vencido, se captura si se soltó o se para; pendiente sin
-    /// vencer, se sigue esperando; sin auxiliar, se para.
     #[test]
     fn hdr_timer_action_todos_los_casos() {
         use HdrPoll::*;
@@ -663,8 +583,6 @@ mod tests {
         assert_eq!(hdr_timer_action(NoHelper, true, false), Stop);
     }
 
-    /// Tras soltar la selección queda bloqueada hasta que el tick
-    /// la cierre, incluso vencido el plazo; sin soltar, no lo está.
     #[test]
     fn input_locked_tras_soltar() {
         assert!(!input_locked(None));
@@ -678,8 +596,6 @@ mod tests {
     }
     #[test]
     fn dirty_strips_shift_right_covers_borders_inside_other() {
-        // El borde viejo x=100..102 y el nuevo x=28..29 caen dentro de la
-        // intersección inflada: hay que invalidarlos igualmente.
         let v = dirty_strips(r(10, 10, 100, 100), r(30, 10, 120, 100));
         assert!(v.iter().any(|u| u.left <= 100 && u.right >= 103 && u.top <= 10 && u.bottom >= 100));
         assert!(v.iter().any(|u| u.left <= 28 && u.right >= 30 && u.top <= 10 && u.bottom >= 100));
@@ -693,23 +609,17 @@ mod tests {
     fn dirty_strips_contained_covers_frame_and_interior() {
         let v = dirty_strips(r(10, 10, 100, 100), r(30, 30, 80, 80));
         let covers = |x: i32, y: i32| v.iter().any(|u| x >= u.left && x < u.right && y >= u.top && y < u.bottom);
-        // Borde viejo y nuevo, y el interior que pasa a oscurecido.
         for (x, y) in [(8, 8), (50, 8), (101, 8), (50, 101), (8, 50), (101, 50), (50, 15), (15, 50), (85, 50), (28, 28), (81, 81)] {
             assert!(covers(x, y), "({x},{y}) no invalidado en {v:?}");
         }
-        // El interior común sigue brillante: no hace falta invalidarlo.
         assert!(!covers(50, 50));
     }
     #[test]
     fn dirty_strips_edge_of_screen() {
         let v = dirty_strips(r(0, 0, 50, 50), r(0, 0, 80, 50));
-        // El interior nuevo (sin inflar) y el borde nuevo (inflado) son
-        // franjas distintas cuya unión cubre x=50..83.
         assert!(v.iter().any(|u| u.left <= 50 && u.right >= 82 && u.top <= 0 && u.bottom >= 50));
         assert!(v.iter().all(|u| u.left >= -2 && u.right <= 82 && u.top >= -2 && u.bottom <= 52));
     }
-
-    // --- Composición de bandas con Dib fuera de pantalla ---
 
     fn pattern(w: i32, h: i32) -> Vec<u8> {
         let mut px = vec![0u8; (w * h * 4) as usize];
@@ -722,7 +632,6 @@ mod tests {
         px
     }
 
-    /// Referencia sencilla píxel a píxel de la fórmula antigua.
     fn reference(bright: &[u8], bw: i32, rect: RECT, sel: Option<RECT>) -> Vec<u8> {
         let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
         let mut out = vec![0u8; (w * h * 4) as usize];
@@ -747,8 +656,6 @@ mod tests {
         out
     }
 
-    /// Destino compacto (ancho = `band_w`): valida `dim_band` y
-    /// `paint_selection_band` contra `reference`, sin texto ni `BitBlt`.
     fn compose_rect_via_dib(bright: &[u8], bw: i32, rect: RECT, sel: Option<RECT>) -> Vec<u8> {
         let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
         unsafe {
@@ -784,21 +691,15 @@ mod tests {
                 }
                 assert_eq!(a.len(), b.len());
             }
-            // Rectángulo parcial también.
             let rect = r(13, 7, 121, 88);
             assert_eq!(compose_rect_via_dib(&bright_px, w, rect, Some(r(10, 10, 100, 60))), reference(&bright_px, w, rect, Some(r(10, 10, 100, 60))));
         }
     }
 
-    // Colores de la terminal ficticia (COLORREF 0x00BBGGRR). Su contraste
-    // sobre el fondo #1a1a1a se comprueba en `demo_desktop_frames`.
     const FG_TERM: COLORREF = COLORREF(0x00ece8e8);
     const ERROR_TERM: COLORREF = COLORREF(0x00808aff);
     const GREEN_TERM: COLORREF = COLORREF(0x006ec86e);
     const MUTED_TERM: COLORREF = COLORREF(0x009a9ba5);
-    /// Rectángulo final de la selección de demo: abarca las cuatro líneas
-    /// del error (y=190..326, x desde 100). `chat::tests` dibuja la
-    /// miniatura como exactamente este recorte.
     const DEMO_SEL: RECT = RECT { left: 88, top: 178, right: 800, bottom: 338 };
 
 
@@ -809,9 +710,6 @@ mod tests {
         }
     }
 
-    /// Escritorio ficticio 1000x680 con una terminal: fondo oscuro y la
-    /// terminal con el error E0599. Solo alimenta `demo.gif`. Los
-    /// nombres del código cambian de idioma (`guardar`, `save`).
     fn desktop_image(w: i32, h: i32, lang: &str) -> Image {
         unsafe {
             let info = bitmap_info(w, h);
@@ -820,7 +718,6 @@ mod tests {
                 .expect("sección DIB del escritorio");
             let dc = CreateCompatibleDC(HDC::default());
             let old_bmp = SelectObject(dc, bmp);
-            // Degradado vertical sobrio: de #2b3440 arriba a #1c222b abajo.
             for y in 0..h {
                 let t = y as f32 / (h - 1).max(1) as f32;
                 let (r, g, b) = (43.0 + (28.0 - 43.0) * t, 52.0 + (34.0 - 52.0) * t, 64.0 + (43.0 - 64.0) * t);
@@ -828,15 +725,11 @@ mod tests {
                 let _ = FillRect(dc, &RECT { left: 0, top: y, right: w, bottom: y + 1 }, brush);
                 let _ = DeleteObject(brush);
             }
-            // Terminal: rectángulo oscuro con borde y barra de título.
             let term = RECT { left: 70, top: 70, right: 930, bottom: 440 };
             let fill = CreateSolidBrush(COLORREF(0x1a1a1a));
             let _ = FillRect(dc, &term, fill);
             let pen = CreatePen(PS_SOLID, 1, COLORREF(0x3a3a3a));
             let old_pen = SelectObject(dc, pen);
-            // `FillRect` no selecciona el pincel en el DC y `Rectangle`
-            // rellena con el pincel actual (el blanco de reserva): hay
-            // que seleccionarlo antes de dibujar el rectángulo.
             let old_brush = SelectObject(dc, fill);
             let _ = Rectangle(dc, term.left, term.top, term.right, term.bottom);
             SelectObject(dc, old_brush);
@@ -891,16 +784,9 @@ mod tests {
             }
             SelectObject(dc, old_font);
             let _ = DeleteObject(font);
-            // Barra de tareas genérica (sin logotipos), gris azulada
-            // acorde con el fondo: RGB 56,66,76 (COLORREF 0x004c4238).
-            // botón simple a la izquierda e icono real de la app en la
-            // bandeja, a la derecha.
             let taskbar = CreateSolidBrush(COLORREF(0x004c4238));
             let _ = FillRect(dc, &RECT { left: 0, top: h - 40, right: w, bottom: h }, taskbar);
             let _ = DeleteObject(taskbar);
-            // Botón simple a la izquierda, gris azulado acorde con la
-            // barra: RGB 76,86,96 (COLORREF 0x0060564c, más azul que
-            // rojo), no marrón.
             let btn = CreateSolidBrush(COLORREF(0x0060564c));
             let _ = FillRect(dc, &RECT { left: 10, top: h - 32, right: 46, bottom: h - 8 }, btn);
             let _ = DeleteObject(btn);
@@ -913,10 +799,6 @@ mod tests {
         }
     }
 
-    /// Pinta un estado del selector con el código real (`paint_bands`)
-    /// y devuelve el fotograma. Sin `dim`, copia el escritorio tal cual
-    /// (primer fotograma y tras soltar, sin velo). `cursor` dibuja una
-    /// cruz en el punto dado.
     fn render_demo_stage(bright_px: &[u8], sel: Option<RECT>, cursor: Option<POINT>, hint: &str, dim: bool) -> Image {
         unsafe {
             let (w, h) = (1000i32, 680i32);
@@ -950,7 +832,6 @@ mod tests {
         img.px[p..p + 4].try_into().expect("píxel")
     }
 
-    /// Contraste WCAG entre un COLORREF y el fondo #1a1a1a.
     fn contrast_vs_terminal(c: COLORREF) -> f64 {
         let lum = |v: u8| {
             let v = v as f32 / 255.0;
@@ -962,7 +843,6 @@ mod tests {
         ((l1.max(l2) + 0.05) / (l1.min(l2) + 0.05)) as f64
     }
 
-    /// Ancho medido de una línea de la terminal (Consolas 26 px).
     fn term_line_width(text: &str) -> i32 {
         unsafe {
             let font = CreateFontW(-26, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, w!("Consolas"));
@@ -978,14 +858,9 @@ mod tests {
         }
     }
 
-    /// Fotogramas de escritorio para `demo.gif`: escritorio, oscurecido y
-    /// arrastre creciente del rectángulo. Sin ventanas visibles.
     #[ignore = "genera los fotogramas de escritorio de demo.gif en target/ui/demo"]
     #[test]
     fn demo_desktop_frames() {
-        // Idioma de la demostración: `LC_DEMO_LANG=es|en` (por defecto es).
-        // La tabla solo alimenta a las capturas; la app usa
-        // `i18n::Key::DragToSelect`.
         let (dir, hint, lang) = match std::env::var("LC_DEMO_LANG").as_deref().unwrap_or("es") {
             "en" => ("target/ui/demo-en", "Drag to select   ·   Esc to cancel", "en"),
             other => {
@@ -996,29 +871,19 @@ mod tests {
         let dir = std::path::Path::new(dir);
         let _ = std::fs::create_dir_all(dir);
         let bright = desktop_image(1000, 680, lang);
-        // Fondo de terminal oscuro y contraste de los cuatro colores.
-        // El canal alfa de un DIB de 32 bpp no se usa: se comprueba el RGB.
         assert_eq!(&pixel(&bright, 880, 120)[..3], [0x1a, 0x1a, 0x1a]);
-        // Barra de tareas gris azulada (BGRA 0x4c,0x42,0x38): más azul
-        // que rojo, no marrón.
         let taskbar_px = pixel(&bright, 500, 660);
         assert_eq!(&taskbar_px[..3], [0x4c, 0x42, 0x38]);
         assert!(taskbar_px[0] > taskbar_px[2], "la barra de tareas no es azulada: {taskbar_px:?}");
-        // Botón izquierdo de la barra, gris azulado (BGRA 0x60,0x56,
-        // 0x4c): más azul que rojo, no marrón.
         let btn_px = pixel(&bright, 28, 660);
         assert_eq!(&btn_px[..3], [0x60, 0x56, 0x4c]);
         assert!(btn_px[0] > btn_px[2], "el botón de la barra no es azulado: {btn_px:?}");
-        // Icono de la bandeja (952,646)-(980,674), compuesto con alfa
-        // sobre la barra: cada esquina debe ser la barra, no negro.
         for (x, y) in [(952i32, 646i32), (979, 646), (952, 673), (979, 673)] {
             assert_eq!(&pixel(&bright, x, y)[..3], [0x4c, 0x42, 0x38], "esquina ({x},{y}) del icono de la bandeja no es la barra");
         }
         for c in [FG_TERM, ERROR_TERM, GREEN_TERM, MUTED_TERM] {
             assert!(contrast_vs_terminal(c) >= 4.5, "contraste de {c:?} sobre #1a1a1a");
         }
-        // La selección final no corta ninguna de las cuatro líneas del
-        // error (x desde 100, y 190..326, separadas 34 px).
         let lines: [&str; 4] = if lang == "en" {
             [
                 "error[E0599]: no method named `save`",
@@ -1041,12 +906,12 @@ mod tests {
             assert!(DEMO_SEL.left <= 88 && DEMO_SEL.top <= 190 - 12 && DEMO_SEL.bottom >= 292 + 34 + 12);
         }
         let stages: [(Option<RECT>, Option<POINT>, bool); 6] = [
-            (None, None, false), // escritorio normal, sin velo
-            (None, Some(POINT { x: 300, y: 150 }), true), // oscurecido, cursor en cruz
+            (None, None, false),
+            (None, Some(POINT { x: 300, y: 150 }), true),
             (Some(RECT { left: DEMO_SEL.left, top: DEMO_SEL.top, right: 320, bottom: 260 }), Some(POINT { x: 320, y: 260 }), true),
             (Some(RECT { left: DEMO_SEL.left, top: DEMO_SEL.top, right: 540, bottom: DEMO_SEL.bottom }), Some(POINT { x: 540, y: DEMO_SEL.bottom }), true),
             (Some(DEMO_SEL), Some(POINT { x: DEMO_SEL.right, y: DEMO_SEL.bottom }), true),
-            (None, None, false), // al soltar: sin velo ni selección
+            (None, None, false),
         ];
         let mut frames = Vec::new();
         for (i, (sel, cursor, dim)) in stages.into_iter().enumerate() {
@@ -1054,8 +919,6 @@ mod tests {
             std::fs::write(dir.join(format!("desk-{i}.png")), frame.to_png()).expect("fotograma del demo");
             frames.push(frame);
         }
-        // Sin velo en el primer fotograma ni tras soltar: idénticos al
-        // escritorio original, píxel a píxel. El oscurecido sí atenúa.
         assert_eq!(frames[0].px, bright.px);
         assert_eq!(frames[5].px, bright.px);
         let orig = pixel(&bright, 10, 10);
@@ -1066,7 +929,6 @@ mod tests {
         println!("demo_desktop_frames: fondo terminal 0x1a1a1a, contraste ok, selección {}x{}", DEMO_SEL.right - DEMO_SEL.left, DEMO_SEL.bottom - DEMO_SEL.top);
     }
 
-    /// Medición de un repintado completo de 5120x1440. Solo con `-- --ignored`.
     #[test]
     #[ignore = "medición larga de 5120x1440"]
     fn bench_full_5120x1440_repaint() {
@@ -1088,10 +950,6 @@ mod tests {
         }
     }
 
-    /// Repintado parcial con `Dib` reales como destino: el búfer trasero
-    /// mide toda la pantalla de ancho mientras las franjas sucias son más
-    /// estrechas y no empiezan en x=0. Debe coincidir píxel a píxel
-    /// (ignorando alfa) con un repintado completo en otro `Dib`.
     #[test]
     fn partial_dirty_strips_with_real_dib_match_full_repaint() {
         unsafe {
@@ -1152,15 +1010,15 @@ mod tests {
             let mut screen = reference(&bright_px, w, full, None);
             let mut prev = r(0, 0, 0, 0);
             let seq = [
-                r(10, 10, 60, 50),      // ampliar desde un punto
-                r(10, 10, 90, 70),      // ampliar
-                r(20, 20, 70, 55),      // reducir
-                r(150, 10, 190, 60),    // desplazar, cruzar el punto inicial
-                r(150, 10, 190, 60),    // sin cambio
-                r(0, 0, 200, 120),      // toda la pantalla
-                r(185, 105, 200, 120),  // esquina inferior derecha
-                r(0, 0, 5, 5),          // esquina superior izquierda
-                r(90, 40, 110, 60),     // separada
+                r(10, 10, 60, 50),
+                r(10, 10, 90, 70),
+                r(20, 20, 70, 55),
+                r(150, 10, 190, 60),
+                r(150, 10, 190, 60),
+                r(0, 0, 200, 120),
+                r(185, 105, 200, 120),
+                r(0, 0, 5, 5),
+                r(90, 40, 110, 60),
             ];
             for next in seq {
                 for strip in dirty_strips(prev, next) {

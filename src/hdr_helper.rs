@@ -1,17 +1,3 @@
-//! Proceso auxiliar de captura HDR.
-//!
-//! La aplicación residente nunca carga D3D11 ni DXGI: el mismo
-//! ejecutable con `--hdr-helper` hace la captura y devuelve los
-//! fotogramas por memoria compartida sin nombre, con el handle
-//! heredado solo a través de la lista explícita de handles de
-//! `STARTUPINFOEX`. Nada pasa por disco. El padre valida magia,
-//! versión, generación, estado, dimensiones y rangos antes de usar
-//! cualquier píxel; ante cualquier duda se queda el `BitBlt`.
-//!
-//! El hijo escribe primero los píxeles y las entradas y solo al
-//! final pone el estado `READY` en la cabecera, para que el padre
-//! nunca lea una entrada a medias.
-
 use std::{
     ffi::c_void,
     path::{Path, PathBuf},
@@ -40,8 +26,6 @@ use windows::Win32::{
     UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN},
 };
 
-// Solo con la característica `hdr-probe` (desactivada por defecto):
-// el punto de prueba no entra en el ejecutable normal.
 #[cfg(feature = "hdr-probe")]
 use windows::Win32::{
     Foundation::HMODULE,
@@ -66,19 +50,12 @@ const HEADER_SIZE: usize = 24;
 const ENTRY_SIZE: usize = 32;
 const PIXEL_START: usize = HEADER_SIZE + MAX_FRAMES * ENTRY_SIZE;
 
-/// Fotograma HDR de una pantalla: rectángulo en coordenadas del
-/// escritorio virtual, píxeles BGRA y dimensiones.
 pub type HdrFrame = (windows::Win32::Foundation::RECT, Vec<u8>, u32, u32);
 
 static NEXT_GENERATION: AtomicU32 = AtomicU32::new(1);
 
-/// Código de error de la última llamada fallida del lanzamiento, para
-/// diagnóstico del probe; 0 si el último lanzamiento funcionó.
 pub static LAST_LAUNCH_ERROR: AtomicU32 = AtomicU32::new(0);
 
-/// Etapa del lanzamiento que falló: 1 mapeo, 2 vista, 3 tamaño de la
-/// lista, 4 inicializar la lista, 5 actualizar el atributo, 6 crear
-/// el proceso, 7 info del job, 8 asignar al job.
 pub static LAST_LAUNCH_STAGE: AtomicU32 = AtomicU32::new(0);
 
 fn fail<T>() -> Option<T> {
@@ -119,9 +96,6 @@ fn status_of(view: &[u8]) -> u32 {
     read_u32(view, 8).unwrap_or(STATUS_PENDING)
 }
 
-/// Valida la vista completa y devuelve los fotogramas listos para
-/// fusionar, o `None` si algo no encaja (magia, versión, estado,
-/// generación, recuento, dimensiones, rectángulos o rangos).
 pub fn validate_frames(
     view: &[u8],
     generation: u32,
@@ -175,9 +149,6 @@ pub fn validate_frames(
     Some(out)
 }
 
-/// Fusiona fotogramas HDR (rectángulos en coordenadas del escritorio
-/// virtual) sobre `dst`, que ya contiene el `BitBlt`. Las zonas sin
-/// fotograma HDR quedan intactas.
 pub fn merge_frames(
     frames: &[HdrFrame],
     dst: &mut [u8],
@@ -207,7 +178,6 @@ pub fn merge_frames(
     }
 }
 
-/// Auxiliar en marcha en el lado del padre.
 pub struct HdrHelper {
     process: HANDLE,
     thread: HANDLE,
@@ -220,7 +190,6 @@ pub struct HdrHelper {
     virtual_h: i32,
     origin_x: i32,
     origin_y: i32,
-    /// Proceso ya terminado y reenviado: el `Drop` solo cierra handles.
     done: bool,
 }
 
@@ -287,7 +256,6 @@ impl HdrHelper {
         let mut cmd: Vec<u16> = command.encode_utf16().collect();
         cmd.push(0);
 
-        // Lista explícita de handles heredados: solo el mapeo.
         let mut attr_size: usize = 0;
         // La primera llamada, con lista nula, devuelve
         // ERROR_INSUFFICIENT_BUFFER y el tamaño necesario: es el
@@ -347,7 +315,6 @@ impl HdrHelper {
             let _ = CloseHandle(mapping);
             return fail();
         }
-        // Job con cierre al cerrar el padre, antes de reanudar.
         let job = CreateJobObjectW(None, windows::core::PCWSTR::null()).unwrap_or_default();
         let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
         info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
@@ -402,14 +369,10 @@ impl HdrHelper {
         unsafe { std::slice::from_raw_parts(self.view_addr as *const u8, self.view_len) }
     }
 
-    /// Fotogramas listos sin esperar al proceso.
     pub fn is_ready(&self) -> bool {
         status_of(self.view_slice()) == STATUS_READY
     }
 
-    /// Revisa el resultado sin bloquear: `Some(Some(frames))` si ya
-    /// está validado, `Some(None)` si el proceso terminó sin éxito y
-    /// `None` si sigue pendiente.
     pub fn poll(&mut self) -> Option<Option<Vec<HdrFrame>>> {
         if self.is_ready() {
             return Some(validate_frames(self.view_slice(), self.generation, self.virtual_w, self.virtual_h, self.origin_x, self.origin_y));
@@ -423,10 +386,6 @@ impl HdrHelper {
         None
     }
 
-    /// Espera como máximo `timeout` y devuelve los fotogramas si el
-    /// proceso terminó y la vista valida; en caso contrario `None`
-    /// (incluye cuelgues: el `Drop` terminará el proceso). Solo lo
-    /// usa el punto de prueba `hdr-probe`.
     #[cfg(feature = "hdr-probe")]
     pub fn wait_collect(&mut self, timeout: Duration) -> Option<Vec<HdrFrame>> {
         unsafe {
@@ -440,7 +399,6 @@ impl HdrHelper {
         validate_frames(self.view_slice(), self.generation, self.virtual_w, self.virtual_h, self.origin_x, self.origin_y)
     }
 
-    /// Termina el auxiliar sin esperar a que lo haga solo.
     pub fn terminate(&mut self) {
         if !self.done {
             unsafe {
@@ -467,8 +425,6 @@ impl Drop for HdrHelper {
     }
 }
 
-/// Entrada del auxiliar: `args` son los argumentos tras `--hdr-helper`.
-/// Devuelve el código de salida del proceso.
 pub fn run_helper(args: &[String]) -> i32 {
     let Some(handle_value) = args.first().and_then(|v| v.parse::<u64>().ok()) else {
         return 2;
@@ -485,9 +441,6 @@ pub fn run_helper(args: &[String]) -> i32 {
         }
     }
     let handle = HANDLE(handle_value as usize as *mut c_void);
-    // La longitud del mapeo no viaja en la cabecera: el padre la
-    // fijó como la cota superior del escritorio virtual, así que el
-    // hijo vuelve a mapear con ese mismo tamaño.
     let virtual_w = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) };
     let virtual_h = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) };
     let total = PIXEL_START + (virtual_w.max(0) as usize) * (virtual_h.max(0) as usize) * 4;
@@ -498,7 +451,6 @@ pub fn run_helper(args: &[String]) -> i32 {
     }
     let slice = unsafe { std::slice::from_raw_parts_mut(view, total) };
     if mode == "badsize" {
-        // Fotograma falso: un tamaño que no cuadra con `pixel_bytes`.
         let w = virtual_w.max(1) as u32;
         let h = virtual_h.max(1) as u32;
         write_i32(slice, HEADER_SIZE, 0);
@@ -546,7 +498,6 @@ pub fn run_helper(args: &[String]) -> i32 {
         write_u32(slice, e + 28, buf.len() as u32);
         offset += buf.len();
     }
-    // Cabecera al final, estado READY en último lugar.
     write_u32(slice, 0, MAGIC);
     write_u32(slice, 4, VERSION);
     write_u32(slice, 12, generation);
@@ -587,10 +538,6 @@ fn has_d3d11() -> Option<String> {
     }
 }
 
-/// Punto de prueba: lanza el auxiliar (modo `normal`, `hang`,
-/// `badsize` o `nostart`), espera y reporta por consola sin tocar
-/// la app real. Devuelve 0 si se pudo comprobar el resultado, 1
-/// si no.
 #[cfg(feature = "hdr-probe")]
 pub fn run_probe(args: &[String]) -> i32 {
     unsafe {
@@ -653,7 +600,6 @@ mod tests {
         write_u32(&mut v, 8, status);
         write_u32(&mut v, 12, generation);
         write_u32(&mut v, 16, 1);
-        // Un fotograma 2x2 en (0,0).
         write_i32(&mut v, HEADER_SIZE, 0);
         write_i32(&mut v, HEADER_SIZE + 4, 0);
         write_i32(&mut v, HEADER_SIZE + 8, 2);

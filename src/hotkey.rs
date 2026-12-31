@@ -1,6 +1,5 @@
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 
-/// Interpreta "Ctrl+Shift+Space". Exige al menos un modificador.
 pub fn parse(s: &str) -> Option<(HOT_KEY_MODIFIERS, u32)> {
     let (mut mods, mut key) = (MOD_NOREPEAT, None);
     for p in s.split('+') {

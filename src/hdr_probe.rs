@@ -1,13 +1,3 @@
-//! Sondas HDR de desarrollo, solo con la característica `hdr-probe` y
-//! solo en tests: miden y comprueban la captura HDR contra pantallas
-//! reales. Se ejecutan a mano con
-//! `cargo test --features hdr-probe -- --ignored --nocapture`.
-//!
-//! Las cuatro conservadas protegen un comportamiento (tono contra
-//! BitBlt, ventana SDR, afinidad que excluye la ventana, colores
-//! conocidos en pantallas HDR); las de tiempos y memoria de la fase 1c,
-//! que solo imprimían, se han retirado.
-
 #[cfg(test)]
 mod tests {
     use std::time::{Duration, Instant};
@@ -23,8 +13,6 @@ mod tests {
         },
     };
     use crate::hdr::*;
-
-    // --- Diagnóstico 1c: helpers solo para tests #[ignore] ---
 
     fn mem_ex() -> Option<(usize, usize, usize)> {
         use windows::Win32::System::{ProcessStatus::*, Threading::GetCurrentProcess};
@@ -106,9 +94,6 @@ mod tests {
         rotation: Rotation,
     }
 
-    /// Duplica una salida y devuelve los valores `f16` crudos mapeados,
-    /// sin la conversión de la tabla actual. Espejo de `capture_output`
-    /// para que la columna con mapeo de tonos parta de lo mismo.
     unsafe fn capture_raw_once(
         output: Dxgi::IDXGIOutput,
         device: &ID3D11Device,
@@ -256,8 +241,6 @@ mod tests {
                 continue;
             }
             let white_scrgb = monitor.white_nits / 80.0;
-            // Celdas: filas por matiz, columnas por escalón, más una
-            // fuera de sRGB (-0,25; 0,5; 1,0) en la primera fila.
             let mut cells: Vec<(String, i32, i32, f32, f32, f32)> = Vec::new();
             for (row, (hue, make)) in hues.iter().enumerate() {
                 for (col, &step) in steps.iter().enumerate() {
@@ -305,7 +288,6 @@ mod tests {
                 let _ = unsafe { DestroyWindow(hwnd) };
                 continue;
             };
-            // Swapchain HDR scRGB; sin activar la ventana.
             let desc = Dxgi::DXGI_SWAP_CHAIN_DESC1 {
                 Width: ww as u32,
                 Height: wh as u32,
@@ -369,7 +351,6 @@ mod tests {
                 let mut pt = POINT { x: 0, y: 0 };
                 let _ = ClientToScreen(hwnd, &mut pt);
                 let (sx, sy) = (pt.x, pt.y);
-                // BitBlt de referencia.
                 let t0 = Instant::now();
                 let bi = crate::util::bitmap_info(ww, wh);
                 let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
@@ -396,12 +377,10 @@ mod tests {
                 let _ = SelectObject(dc, old);
                 let _ = DeleteDC(dc);
                 let _ = DeleteObject(dib);
-                // Captura actual sobre el escritorio virtual completo.
                 let mut hdr_buf = vec![0u8; (vw * vh * 4) as usize];
                 let t1 = Instant::now();
                 let hdr_ok = capture_hdr(&mut hdr_buf, vw, vh, vx, vy);
                 let hdr_ms = t1.elapsed().as_secs_f64() * 1000.0;
-                // Captura cruda para el mapeo de tonos.
                 let raw = capture_raw_once(diag.output.clone(), device, context);
                 eprintln!(
                     "pantalla {} blanco={} nits (scRGB {}): BitBlt ventana {} ms; capture_hdr {} ms (ok={hdr_ok}); cruda={}",
@@ -419,8 +398,6 @@ mod tests {
                 for (label, cx, cy, r, g, b) in &cells {
                     let (px_x, px_y) = (cx * cell + cell / 2, cy * cell + cell / 2);
                     let bb_idx = ((px_y * ww + px_x) * 4) as usize;
-                    // La cruda y capture_hdr son de pantalla completa:
-                    // la celda se localiza con el origen de la ventana.
                     let hdr_idx = (((sy - vy + px_y) * vw + (sx - vx + px_x)) * 4) as usize;
                     let bitblt = if bb_idx + 2 < bb.len() { rgb_from_bgra(&bb, bb_idx) } else { (0, 0, 0) };
                     let hdr = if hdr_idx + 2 < hdr_buf.len() { rgb_from_bgra(&hdr_buf, hdr_idx) } else { (0, 0, 0) };
@@ -504,7 +481,6 @@ mod tests {
             };
             let _ = RegisterClassW(&wc);
         }
-        // Colores SDR: (nombre, RGB esperado, COLORREF 0x00BBGGRR).
         let colorref = |r: u8, g: u8, b: u8| COLORREF(((b as u32) << 16) | ((g as u32) << 8) | r as u32);
         let colors: [(&str, (u8, u8, u8), COLORREF); 12] = [
             ("negro", (0, 0, 0), colorref(0, 0, 0)),
@@ -564,8 +540,6 @@ mod tests {
             let mut final_ok = 0usize;
             let mut frames_seen = 0usize;
             for (label, expected, ref_color) in &colors {
-                // Rellena toda la ventana con el color SDR y deja que
-                // el escritorio publique el nuevo fotograma.
                 unsafe {
                     let hdc = GetDC(hwnd);
                     if !hdc.0.is_null() {
@@ -581,7 +555,6 @@ mod tests {
                     let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                 }
                 std::thread::sleep(Duration::from_millis(60));
-                // BitBlt de la ventana (referencia).
                 let bi = crate::util::bitmap_info(ww, wh);
                 let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
                 let Some(dib) = (unsafe {
@@ -604,9 +577,6 @@ mod tests {
                 let _ = unsafe { DeleteObject(dib) };
                 let center = ((wh / 2 * ww + ww / 2) * 4) as usize;
                 let bitblt = rgb_from_bgra(&bb, center);
-                // Fotograma final del auxiliar: `capture_hdr_frames`
-                // devuelve cada pantalla HDR con su rectángulo en
-                // coordenadas del escritorio virtual.
                 let t1 = Instant::now();
                 let frames = capture_hdr_frames();
                 let final_ms = t1.elapsed().as_secs_f64() * 1000.0;
@@ -689,7 +659,6 @@ mod tests {
             let _ = RegisterClassW(&wc);
         }
         let (ww, wh) = (256i32, 256i32);
-        // Magenta (255, 0, 255) en COLORREF 0x00BBGGRR.
         let magenta = COLORREF(0x00FF_00FF);
         let expected = (255u8, 0u8, 255u8);
         for diag in &outputs {
@@ -806,8 +775,6 @@ mod tests {
                 m.name, m.hdr, m.white_nits
             );
         }
-        // Salidas DXGI con sus coordenadas del escritorio virtual:
-        // el emparejamiento con `monitor_infos` es por nombre.
         let mut outputs: Vec<(String, RECT)> = Vec::new();
         unsafe {
             if let Some(factory) = create_dxgi_factory1::<Dxgi::IDXGIFactory1>() {
@@ -864,8 +831,6 @@ mod tests {
             };
             let _ = RegisterClassW(&wc);
         }
-        // Seis franjas verticales de 100 px: (nombre, RGB, COLORREF
-        // 0x00BBGGRR).
         let bands: [(&str, (u8, u8, u8), COLORREF); 6] = [
             ("blanco", (255, 255, 255), COLORREF(0x00FF_FFFF)),
             ("gris 128", (128, 128, 128), COLORREF(0x0080_8080)),
@@ -930,13 +895,11 @@ mod tests {
                     }
                     let _ = ReleaseDC(hwnd, hdc);
                 }
-                // Sin activar: un instante visible y se captura.
                 let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                 std::thread::sleep(std::time::Duration::from_millis(250));
                 let mut pt = POINT { x: 0, y: 0 };
                 let _ = ClientToScreen(hwnd, &mut pt);
                 let (sx, sy) = (pt.x, pt.y);
-                // BitBlt de referencia, una vez por pantalla.
                 let t0 = Instant::now();
                 let bi = crate::util::bitmap_info(ww, wh);
                 let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
@@ -963,7 +926,6 @@ mod tests {
                 let _ = SelectObject(dc, old);
                 let _ = DeleteDC(dc);
                 let _ = DeleteObject(dib);
-                // 20 capturas HDR seguidas con la pantalla quieta.
                 let mut times: Vec<f64> = Vec::new();
                 let mut hits = 0usize;
                 let mut first_hdr: Vec<u8> = Vec::new();
@@ -994,7 +956,6 @@ mod tests {
                         hits += 1;
                     }
                 }
-                // Tabla de colores de la primera captura.
                 for (bi, (label, expected, _)) in bands.iter().enumerate() {
                     let px = bi as i32 * 100 + 50;
                     let bb_idx = ((100 * ww + px) * 4) as usize;

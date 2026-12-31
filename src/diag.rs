@@ -1,19 +1,3 @@
-//! Registro de diagnóstico opcional (opción `diagnostics_log`, apagada por
-//! defecto), aparte de las trazas del arnés (`harness_trace`).
-//!
-//! Una línea JSON por suceso en `diagnostico.log`, dentro de la carpeta
-//! de datos: hora, versión, modelo, `use_vision`, visión comprobada y
-//! declarada, si se envió la imagen y su tamaño en píxeles, si se amplió,
-//! método de captura y motivo de recurrir al normal, número de caracteres
-//! del OCR (solo el número), código HTTP, tiempos hasta el primer texto y
-//! total, motivo de fin y categoría propia de error.
-//! Nunca capturas, texto reconocido, preguntas, respuestas, consultas
-//! web, títulos de ventanas, claves ni cabeceras. Del servidor solo
-//! esquema, host y puerto. Las líneas con más de 7 días (por su `ts`) se
-//! descartan solo al arrancar y al purgar (en [`purge`]), nunca al
-//! escribir, y el fichero gira a `diagnostico.log.1` al superar 1 MB.
-//! Mejor esfuerzo: un fallo al escribir no interrumpe la respuesta.
-
 use crate::history::{fresh_lines, now};
 use serde::Serialize;
 use std::{
@@ -25,7 +9,6 @@ use std::{
 
 pub const MAX_BYTES: u64 = 1_048_576;
 
-/// Un suceso de diagnóstico, en el orden en que se escribe en el fichero.
 #[derive(Serialize)]
 pub struct Record<'a> {
     pub ts: u64,
@@ -60,13 +43,6 @@ fn previous_path() -> PathBuf {
     crate::config::data_dir().join("diagnostico.log.1")
 }
 
-/// Escribe `record` como una línea JSON al final del fichero si
-/// `diagnostics_log` está activo, con `OpenOptions::append`. Apagado:
-/// ni crea el fichero ni hace nada. Si el fichero actual más la nueva
-/// línea supera 1 MB, gira a `diagnostico.log.1` (sobrescribiendo la
-/// copia anterior) antes de añadir la nueva. No relee ni reescribe el
-/// fichero ni descarta líneas caducadas: la caducidad es solo de
-/// [`purge`], al arrancar.
 pub fn record(cfg: &crate::config::Config, r: &Record<'_>) {
     if !cfg.diagnostics_log {
         return;
@@ -88,8 +64,6 @@ pub fn record(cfg: &crate::config::Config, r: &Record<'_>) {
     }
 }
 
-/// Descarta las líneas con más de 7 días según su `ts` en ambos ficheros;
-/// si uno no queda nada, lo borra. Lo llama `history::purge` al arrancar.
 pub fn purge() {
     let _guard = WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     for path in [path(), previous_path()] {
@@ -103,15 +77,12 @@ pub fn purge() {
     }
 }
 
-/// Borra ambos ficheros sin condición: «Borrar historial» en la bandeja.
 pub fn clear() {
     let _guard = WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _ = fs::remove_file(path());
     let _ = fs::remove_file(previous_path());
 }
 
-/// Solo esquema, host y puerto de una URL: sin usuario, contraseña, ruta
-/// ni parámetros. `"unknown"` si no se puede reconocer.
 pub fn origin_of(url: &str) -> String {
     let Some((scheme, rest)) = url.split_once("://") else { return "unknown".into() };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
@@ -239,12 +210,10 @@ mod tests {
         std::env::set_var("LOCALCOMPANION_DATA", &dir);
         let cfg = crate::config::Config { diagnostics_log: true, ..Default::default() };
         let _ = fs::create_dir_all(&dir);
-        // Línea caducada a mano: `record` debe añadir sin filtrarla.
         fs::write(path(), format!("{{\"ts\":{}}}\n", now() - RETENTION_SECS - 60)).unwrap();
         record(&cfg, &record_with(now()));
         let content = fs::read_to_string(path()).unwrap();
         assert_eq!(content.lines().count(), 2, "{content}");
-        // La caducidad llega solo con `purge`.
         purge();
         assert_eq!(fs::read_to_string(path()).unwrap().lines().count(), 1);
         let _ = fs::remove_dir_all(&dir);
@@ -258,8 +227,6 @@ mod tests {
         std::env::set_var("LOCALCOMPANION_DATA", &dir);
         let cfg = crate::config::Config { diagnostics_log: true, ..Default::default() };
         let _ = fs::create_dir_all(&dir);
-        // Una línea válida y reciente que ocupa casi el límite: la
-        // siguiente escritura debe girar el fichero y dejar solo la nueva.
         let big = format!("{{\"ts\":{},\"pad\":\"{}\"}}\n", now(), "x".repeat((MAX_BYTES - 64) as usize));
         fs::write(path(), &big).unwrap();
         record(&cfg, &record_with(now()));

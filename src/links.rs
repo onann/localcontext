@@ -1,17 +1,5 @@
-//! Cálculo de los destinos de los enlaces del chat (palabras clave, URL y
-//! texto seleccionado), sin abrir nada: abrir el navegador es otra función
-//! que solo se llama tras un clic o una orden expresa.
-//!
-//! Todo lo que sale a `ShellExecuteW` pasa por [`is_safe_http_url`]: solo
-//! direcciones `http://` o `https://` bien formadas. El resto (esquemas
-//! raros, rutas, `\\servidor`, caracteres de control o espacios) se trata
-//! como texto de búsqueda o se descarta.
-
-/// Plantilla por defecto del buscador: `{q}` es la consulta codificada.
 pub const DEFAULT_BROWSER_SEARCH_URL: &str = "https://www.google.com/search?q={q}";
 
-/// Plantilla a usar: la configurada si trae `{q}` y empieza por
-/// `http://` o `https://` sin caracteres de control; si no, la por defecto.
 pub fn effective_template(template: &str) -> &str {
     if template.contains("{q}")
         && (template.starts_with("http://") || template.starts_with("https://"))
@@ -23,24 +11,17 @@ pub fn effective_template(template: &str) -> &str {
     }
 }
 
-/// Solo `http://` o `https://` con host no vacío, sin espacios, caracteres
-/// de control, barras invertidas ni comillas: única puerta a
-/// `ShellExecuteW`. El texto viene de un modelo o de capturas, no es de
-/// confianza.
 pub fn is_safe_http_url(s: &str) -> bool {
     let rest = s.strip_prefix("http://").or_else(|| s.strip_prefix("https://"));
     let Some(rest) = rest else { return false };
     if rest.is_empty() || rest.starts_with(['/', '\\', '?', '#']) {
         return false;
     }
-    // El host va hasta la primera `/`, `?` o `#`.
     let host = rest.split(['/', '?', '#']).next().unwrap_or("");
     !host.is_empty()
         && !s.chars().any(|c| c.is_control() || c == ' ' || c == '\\' || c == '"' || c == '\'')
 }
 
-/// Codifica en porcentaje los bytes UTF-8, dejando intactos los
-/// no reservados (`A-Z a-z 0-9 - _ . ~`).
 pub fn percent_encode(s: &str) -> String {
     let mut out = String::new();
     for &b in s.as_bytes() {
@@ -52,9 +33,6 @@ pub fn percent_encode(s: &str) -> String {
     out
 }
 
-/// Consulta limpia para buscar: los saltos de línea y los espacios
-/// seguidos se unen en un solo espacio y se recorta a 300 caracteres sin
-/// partir un carácter.
 pub fn normalize_query(text: &str) -> String {
     let joined: String = text
         .split_whitespace()
@@ -63,15 +41,11 @@ pub fn normalize_query(text: &str) -> String {
     joined.chars().take(300).collect()
 }
 
-/// Destino de búsqueda de un término o de una selección: la plantilla
-/// efectiva con `{q}` sustituido por la consulta codificada.
 pub fn search_destination(template: &str, text: &str) -> String {
     effective_template(template)
         .replace("{q}", &percent_encode(&normalize_query(text)))
 }
 
-/// Destino de una selección del usuario: si es exactamente una URL
-/// http/https segura, esa URL; si no, una búsqueda de ese texto.
 pub fn selection_destination(template: &str, text: &str) -> String {
     let t = text.trim();
     if is_safe_http_url(t) {
@@ -81,23 +55,16 @@ pub fn selection_destination(template: &str, text: &str) -> String {
     }
 }
 
-/// Si el texto, recortado, es exactamente una URL http/https segura (sin
-/// espacios): la opción del menú es «Abrir enlace», no buscar.
 pub fn is_single_url(text: &str) -> bool {
     let t = text.trim();
     !t.contains(char::is_whitespace) && is_safe_http_url(t)
 }
 
-/// Si un término de negrita o de código en línea debe verse como enlace de
-/// búsqueda: no vacío, de como mucho 80 caracteres y sin terminar en `:`.
 pub fn is_keyword_linkable(term: &str) -> bool {
     let t = term.trim();
     !t.is_empty() && t.chars().count() <= 80 && !t.ends_with(':') && !t.chars().any(|c| c.is_control())
 }
 
-/// Para el campo `HYPERLINK` de un RTF: deja solo los caracteres que van
-/// bien en un grupo ANSI, codificando en porcentaje el resto (tildes,
-/// emoji, comillas, controles…).
 pub fn url_for_field(url: &str) -> String {
     let mut out = String::new();
     for &b in url.as_bytes() {
@@ -109,9 +76,6 @@ pub fn url_for_field(url: &str) -> String {
     out
 }
 
-/// Si un texto visible tiene aspecto de dominio o de URL (sin distinguir
-/// mayúsculas): `google.com`, `HTTPS://…`, `www.ejemplo.es/x`… Se usa para
-/// no suplantar el destino real de un enlace Markdown.
 pub fn looks_like_domain_or_url(s: &str) -> bool {
     let t = s.trim();
     if t.is_empty() || t.chars().any(|c| c.is_whitespace() || c.is_control()) {
@@ -170,7 +134,6 @@ mod tests {
             search_destination(DEFAULT_BROWSER_SEARCH_URL, "café & té + 100% 🚗"),
             "https://www.google.com/search?q=caf%C3%A9%20%26%20t%C3%A9%20%2B%20100%25%20%F0%9F%9A%97"
         );
-        // Los saltos de línea y los espacios seguidos se unen en uno.
         assert_eq!(
             search_destination("https://buscador.es/?q={q}", "uno\n\n dos\t\ttres "),
             "https://buscador.es/?q=uno%20dos%20tres"
@@ -182,7 +145,7 @@ mod tests {
         let q = "á".repeat(301);
         let d = search_destination(DEFAULT_BROWSER_SEARCH_URL, &q);
         let encoded = d.trim_start_matches("https://www.google.com/search?q=");
-        assert_eq!(encoded.chars().count(), 1800); // 300 × `%C3%A1` (6 caracteres)
+        assert_eq!(encoded.chars().count(), 1800);
         assert_eq!(normalize_query(&q).chars().count(), 300);
     }
 
@@ -198,7 +161,6 @@ mod tests {
     fn selection_is_url_or_search() {
         assert_eq!(selection_destination("https://b.es/?q={q}", " https://ejemplo.es/x "), "https://ejemplo.es/x");
         assert_eq!(selection_destination("https://b.es/?q={q}", "dos palabras"), "https://b.es/?q=dos%20palabras");
-        // Una URL peligrosa nunca se abre: se busca como texto.
         assert_eq!(selection_destination("https://b.es/?q={q}", "javascript:alert(1)"), "https://b.es/?q=javascript%3Aalert%281%29");
         assert!(is_single_url("https://ejemplo.es/x"));
         assert!(!is_single_url("https://ejemplo.es/x y https://otra.es"));
@@ -221,7 +183,6 @@ mod tests {
         assert_eq!(url_for_field("https://ejemplo.es/café"), "https://ejemplo.es/caf%C3%A9");
         assert_eq!(url_for_field("https://ejemplo.es/a\"b"), "https://ejemplo.es/a%22b");
         assert_eq!(url_for_field(r"https://ejemplo.es/a\b"), "https://ejemplo.es/a%5Cb");
-        // Los `%` ya codificados no se vuelven a codificar: `%20` queda `%20`.
         assert_eq!(url_for_field("https://b.es/?q=Visual%20Studio"), "https://b.es/?q=Visual%20Studio");
         assert_eq!(url_for_field("https://ejemplo.es/a%20b"), "https://ejemplo.es/a%20b");
     }

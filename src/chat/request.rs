@@ -9,15 +9,8 @@ pub(super) fn ask_mode(hwnd: HWND, text: String, auto: bool, forced: Option<crat
     ask_mode_inner(hwnd, text, auto, forced, false);
 }
 
-/// Con `replace`, la pregunta ya está en la vista y en el historial:
-/// solo se repite la petición (con la imagen) y la respuesta anterior,
-/// solo con texto, se aparta para no arrastrarla como contexto.
 pub(super) fn ask_mode_inner(hwnd: HWND, text: String, auto: bool, forced: Option<crate::harness::Mode>, replace: bool) {
-    // El modo se decide una sola vez aquí (forzado o `classify`): así
-    // `pending_direct` y la petición usan el mismo, también cuando el
-    // usuario escribe «tradúcelo» sin pulsar el botón.
     let mode = forced.unwrap_or_else(|| crate::harness::classify(&text, auto));
-    // Mientras se responde no se ofrece «Traducir»: `finish` lo reevalúa.
     hide_translate_button(hwnd);
     hide_enable_vision_button(hwnd);
     with(hwnd, |c| {
@@ -39,8 +32,6 @@ pub(super) fn ask_mode_inner(hwnd: HWND, text: String, auto: bool, forced: Optio
     let Some((conv, shot, gen, cancel)) = with(hwnd, |c| {
         let shot = c.shot.clone()?;
         if replace {
-            // La respuesta anterior solo con texto sale del contexto;
-            // `finish` la restaura si el reintento no da texto.
             if c.conv.messages.last().is_some_and(|m| m.role == "assistant") {
                 c.stashed_prev = c.conv.messages.pop();
             }
@@ -83,8 +74,6 @@ pub(super) fn on_event(hwnd: HWND, id: WindowId, gen: usize, e: Event) {
         Event::Status(s) => set_status(hwnd, &s),
         Event::Ocr(t) => {
             with(hwnd, |c| c.conv.ocr = Some(t.clone()));
-            // El OCR de la petición (modelo sin visión) es el único: el
-            // botón «Traducir» se decide a partir de él, sin otro OCR.
             refresh_translate_button(hwnd, &t);
         }
         Event::Sources(s) => {
@@ -95,7 +84,6 @@ pub(super) fn on_event(hwnd: HWND, id: WindowId, gen: usize, e: Event) {
                 c.partial += &t;
                 !std::mem::replace(&mut c.dirty, true)
             });
-            // Agrupa tokens: como mucho un repintado cada 40 ms.
             if first == Some(true) {
                 unsafe {
                     SetTimer(hwnd, TIMER_FLUSH, 40, None);
@@ -103,10 +91,6 @@ pub(super) fn on_event(hwnd: HWND, id: WindowId, gen: usize, e: Event) {
             }
         }
         Event::VisionOffNoText { model, sees } => {
-            // Antes de `finish`: si no hay respuesta, este mensaje se
-            // saca del historial y el botón lo vuelve a lanzar con la
-            // misma captura. Con la captura ya no disponible no se
-            // ofrece nada.
             let retry = with(hwnd, |c| c.shot.is_some()).filter(|s| *s).and_then(|_| {
                 with(hwnd, |c| c.conv.messages.last().filter(|m| m.role == "user").map(|m| VisionOffRetry { text: m.text.clone(), auto: m.auto, forced: c.last_forced, replace: false }))
             }).flatten();
@@ -124,10 +108,6 @@ pub(super) fn on_event(hwnd: HWND, id: WindowId, gen: usize, e: Event) {
             }
         }
         Event::VisionOffWithText { model, sees } => {
-            // No bloquea: la respuesta con el texto sigue su curso y
-            // `finish` añade la sugerencia y ofrece el botón. El
-            // reintento se guarda ya, con el modo forzado original,
-            // para sustituir esa respuesta al pulsar el botón.
             with(hwnd, |c| c.pending_vision_off_suggestion = Some((model, sees)));
             if with(hwnd, |c| c.shot.is_some()) == Some(true) {
                 let retry = with(hwnd, |c| {
@@ -153,7 +133,6 @@ pub(super) fn on_event(hwnd: HWND, id: WindowId, gen: usize, e: Event) {
             let retry = if partial { None } else { with(hwnd, |c| c.conv.messages.last().map(|m| m.text.clone())).flatten() };
             finish(hwnd, false);
             append(hwnd, view, &md::plain(&err, md::ERROR), true);
-            // La pregunta vuelve a la caja para reintentar con Intro.
             if let (Some(t), Some(input)) = (retry, with(hwnd, |c| c.input)) {
                 if window_text(input).is_empty() {
                     set_text(input, &t);

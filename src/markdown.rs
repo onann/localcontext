@@ -1,18 +1,9 @@
-//! Convierte el Markdown habitual de los modelos en RTF para el control RichEdit.
-//!
-//! Solo las respuestas del asistente llevan enlaces: la negrita y el código
-//! en línea son enlaces de búsqueda, las URL sueltas y los enlaces Markdown
-//! abren su destino. Todo va como campo `HYPERLINK` del propio RTF, para
-//! que el repintado durante el streaming no parpadee ni recalcule nada.
-
 use crate::{history::Source, links};
 
-/// Índices en la tabla de colores de `document`.
 pub const TEXT: u8 = 1;
 pub const ACCENT: u8 = 2;
 pub const CODE: u8 = 4;
 pub const ERROR: u8 = 5;
-/// Gris para «Sin verificar».
 pub const MUTED: u8 = 6;
 
 pub fn document(body: &str) -> String {
@@ -23,8 +14,6 @@ pub fn document(body: &str) -> String {
     )
 }
 
-/// Cita `[n]`, `[n, m]` o `[n,m]` en `c` a partir de `start` (un `'['`).
-/// Devuelve los números y la posición tras el `']'`; `None` si no es una cita.
 fn parse_citation(c: &[char], start: usize) -> Option<(Vec<usize>, usize)> {
     let mut i = start + 1;
     let mut nums = Vec::new();
@@ -55,8 +44,6 @@ fn is_unverified(c: &[char], start: usize) -> bool {
     c.get(start + 1) == Some(&'?') && c.get(start + 2) == Some(&']')
 }
 
-/// Sufijo que aún puede ser una cita cerrada: `[`, `[1`, `[1,`, `[?`…
-/// En streaming se retiene para no parpadear; en texto final se pinta tal cual.
 fn is_incomplete_citation(rest: &[char]) -> bool {
     !rest.is_empty()
         && rest[0] == '['
@@ -68,9 +55,6 @@ fn is_sources_header(line: &str) -> bool {
     lower.starts_with("fuentes:") || lower.starts_with("referencias:")
 }
 
-/// Línea aceptada tras un encabezado «Fuentes:»/«Referencias:» para que
-/// la cola sea una lista de fuentes y pueda eliminarse: vacía, elemento
-/// de lista, URL sola o cita sola.
 fn is_sources_tail_line(line: &str) -> bool {
     let t = line.trim();
     if t.is_empty() {
@@ -93,9 +77,6 @@ fn is_sources_tail_line(line: &str) -> bool {
     is_unverified(&c, 0) && c.len() == 3
 }
 
-/// Índice de la línea «Fuentes:»/«Referencias:» inicial de la cola de
-/// fuentes, solo si el turno tiene fuentes y todo lo que sigue son
-/// líneas de cola. La usan por igual render, strip y count.
 fn sources_tail_start(lines: &[&str], has_sources: bool) -> Option<usize> {
     if !has_sources {
         return None;
@@ -116,15 +97,11 @@ fn sources_tail_start(lines: &[&str], has_sources: bool) -> Option<usize> {
     None
 }
 
-/// Sin fuentes, una cita pegada a una palabra (`arr[1]`) o `[0]` es
-/// texto del original, no una referencia a eliminar.
 fn preserve_no_source(c: &[char], start: usize, nums: &[usize]) -> bool {
     nums.contains(&0)
         || start.checked_sub(1).and_then(|i| c.get(i)).is_some_and(|ch| ch.is_alphanumeric() || *ch == '_')
 }
 
-/// ¿Hay alguna cita `[n]` válida (fuente con URL segura) en `text`?
-/// Fuera de código y fences, sin contar la cola de fuentes.
 fn has_valid_citation(text: &str, sources: &[Source]) -> bool {
     let lines: Vec<&str> = text.lines().collect();
     let cutoff = sources_tail_start(&lines, !sources.is_empty());
@@ -164,12 +141,6 @@ fn has_valid_citation(text: &str, sources: &[Source]) -> bool {
     false
 }
 
-/// Quita las citas `[n]`, `[n, m]` y `[?]` (fuera de código) y la cola
-/// final de «Fuentes:»/«Referencias:» cuando es una lista de fuentes:
-/// así es como se reenvían las respuestas anteriores al modelo, que no
-/// debe ver números de fuente de un turno pasado ni URLs escritas a
-/// mano. En acción directa (`literal`) y sin fuentes con cita pegada
-/// a una palabra o `[0]`, el texto se reenvía tal cual.
 pub fn strip_citations(text: &str, sources: &[Source], literal: bool) -> String {
     let lines: Vec<&str> = text.lines().collect();
     let cutoff = sources_tail_start(&lines, !sources.is_empty());
@@ -224,12 +195,6 @@ pub fn strip_citations(text: &str, sources: &[Source], literal: bool) -> String 
     }
 }
 
-/// Cuenta las citas `[n]` válidas y las eliminadas al pintar, con las
-/// mismas reglas que `render_with`: fuera de código y fences, sin contar
-/// la cola de fuentes, con `in_code` conservado entre líneas. Un `[?]`
-/// solo se elimina si hay al menos una cita válida. En acción directa
-/// (`literal`) todo es texto del original: no se cuenta nada. Para las
-/// trazas del arnés.
 pub fn count_citations(text: &str, sources: &[Source], literal: bool) -> (usize, usize) {
     if literal {
         return (0, 0);
@@ -326,7 +291,6 @@ pub fn plain(text: &str, color: u8) -> String {
     o
 }
 
-/// Etiqueta de quién habla.
 pub fn label(text: &str) -> String {
     let mut o = format!("\\pard\\plain\\f0\\fs18\\b\\cf{ACCENT}\\sb120\\sa20 ");
     text.chars().for_each(|c| escape(&mut o, c));
@@ -334,9 +298,6 @@ pub fn label(text: &str) -> String {
     o
 }
 
-/// Campo `HYPERLINK` de RichEdit: el destino va codificado con
-/// [`links::url_for_field`], para que ni comillas ni llaves del texto
-/// puedan romper el campo ni inyectar otro.
 fn hyperlink(out: &mut String, dest: &str, result: &str) {
     out.push_str("{\\field{\\*\\fldinst{HYPERLINK \"");
     out.push_str(&links::url_for_field(dest));
@@ -347,17 +308,10 @@ fn hyperlink(out: &mut String, dest: &str, result: &str) {
 
 struct Ctx<'a> {
     template: &'a str,
-    /// Solo con el texto completo se enlaza una URL que llega hasta el
-    /// final de la línea: en streaming aún puede crecer.
     final_text: bool,
-    /// `false` en títulos: allí no hay enlaces de palabras clave.
     enabled: bool,
-    /// Fuentes del turno, numeradas por URL: solo un número pulsable.
     sources: &'a [Source],
-    /// Acción directa: el texto es literal, sin citas ni «Sin verificar».
     literal: bool,
-    /// Si el texto tiene alguna cita válida: «Sin verificar» solo se
-    /// muestra cuando no la hay.
     any_valid: bool,
 }
 
@@ -367,17 +321,11 @@ fn citation(out: &mut String, nums: &[usize], sources: &[Source]) {
         if !links::is_safe_http_url(&src.url) {
             continue;
         }
-        // Azul explícito (`\cf2`, el mismo color de los enlaces) y tamaño
-        // fijado: `\super` solo reduce el tamaño por defecto y RichEdit
-        // lo dejaba pequeño y gris. El grupo del campo restaura el
-        // formato tras el número, así que no altera la altura de línea.
         let result = format!("\\super\\fs18\\cf2 {n}\\super0");
         hyperlink(out, &src.url, &result);
     }
 }
 
-/// Texto limpio de un término con marcado anidado: quita `**`, `*` y
-/// backticks, y sustituye `[visible](destino)` por su texto visible.
 fn clean_term(s: &str) -> String {
     let c: Vec<char> = s.chars().collect();
     let mut out = String::new();
@@ -407,7 +355,6 @@ fn clean_term(s: &str) -> String {
                 }
             }
         } else if c[i] == '*' {
-            // Marcadores de negrita/cursiva: se descartan.
             i += 1;
         } else {
             out.push(c[i]);
@@ -423,11 +370,8 @@ fn inline(out: &mut String, s: &str, ctx: &Ctx) {
     let mut i = 0;
     while i < c.len() {
         if ctx.enabled && c[i..].starts_with(&['*', '*']) {
-            // Sin cierre (streaming) se deja literal, sin enlace a medias.
             match find(i + 2, &['*', '*']) {
                 Some(end) => {
-                    // `**un *término***`: la cursiva y la negrita se cierran
-                    // juntas con `***`; la primera `*` del cierre es de la cursiva.
                     let (inner_end, next) = if c.get(end + 2) == Some(&'*')
                         && c[i + 2..end].iter().filter(|&&ch| ch == '*').count() == 1
                     {
@@ -441,7 +385,6 @@ fn inline(out: &mut String, s: &str, ctx: &Ctx) {
                     let whole_link = trimmed.starts_with('[')
                         && markdown_link(&trimmed.chars().collect::<Vec<_>>(), 0).is_some_and(|(_, _, n)| n == trimmed.chars().count());
                     if whole_code || whole_link || links::is_safe_http_url(trimmed) {
-                        // Marcado único dentro: se rinde tal cual, sin símbolos.
                         inline(out, trimmed, ctx);
                     } else {
                         let clean = clean_term(&inner);
@@ -508,8 +451,6 @@ fn inline(out: &mut String, s: &str, ctx: &Ctx) {
                 if ctx.literal {
                     out.push_str(&escaped_chars(&c[i..i + 3]));
                 } else if !ctx.any_valid {
-                    // Pegado a una palabra («estoSin verificar») si el
-                    // carácter anterior no es un espacio: separarlo.
                     if i > 0 && !c[i - 1].is_whitespace() {
                         out.push(' ');
                     }
@@ -517,7 +458,6 @@ fn inline(out: &mut String, s: &str, ctx: &Ctx) {
                 }
                 i += 3;
             } else if !ctx.final_text && is_incomplete_citation(&c[i..]) {
-                // `[1` a medias: se retiene hasta que llegue el cierre.
                 break;
             } else if !ctx.enabled {
                 out.push('[');
@@ -526,9 +466,6 @@ fn inline(out: &mut String, s: &str, ctx: &Ctx) {
             match markdown_link(&c, i) {
                 Some((visible, dest, next)) => {
                     if links::is_safe_http_url(&dest) {
-                        // Texto con aspecto de URL o dominio distinto del
-                        // destino (p. ej. `google.com` o `HTTPS://…`): se
-                        // muestra el destino real entre paréntesis.
                         let shown = if visible != dest
                             && (links::is_safe_http_url(&visible) || links::looks_like_domain_or_url(&visible))
                         {
@@ -541,7 +478,6 @@ fn inline(out: &mut String, s: &str, ctx: &Ctx) {
                         result += if shown == dest { "\\u8203?\\ul0" } else { "\\ul0" };
                         hyperlink(out, &dest, &result);
                     } else {
-                        // Esquema no seguro: el texto visible, sin enlace.
                         out.push_str(&escaped(&visible));
                     }
                     i = next;
@@ -565,7 +501,6 @@ fn inline(out: &mut String, s: &str, ctx: &Ctx) {
                 end -= 1;
             }
             let url: String = c[i..end].iter().collect();
-            // Al final de un parcial sin `final_text` aún puede crecer.
             if links::is_safe_http_url(&url) && (ctx.final_text || j < c.len() || end < j) {
                 let mut result = format!("\\cf{ACCENT}\\ul ");
                 result += &escaped(&url);
@@ -576,7 +511,6 @@ fn inline(out: &mut String, s: &str, ctx: &Ctx) {
             }
             i = j;
         } else if c[i] == '*' && c.get(i + 1).is_some_and(|x| !x.is_whitespace() && *x != '*') {
-            // Cursiva solo si se cierra pegada a texto; si no, es un asterisco normal (2 * 3).
             match find(i + 1, &['*']).filter(|&e| !c[e - 1].is_whitespace() && c.get(e + 1) != Some(&'*')) {
                 Some(end) => {
                     out.push_str("{\\i ");
@@ -596,7 +530,6 @@ fn inline(out: &mut String, s: &str, ctx: &Ctx) {
     }
 }
 
-/// `[visible](destino)` completo, sin validar el esquema.
 fn markdown_link(c: &[char], start: usize) -> Option<(String, String, usize)> {
     let close = (start + 1..c.len()).find(|&i| c[i] == ']')?;
     if c.get(close + 1) != Some(&'(') {
@@ -615,8 +548,6 @@ pub fn render_with(md: &str, template: &str, final_text: bool, sources: &[Source
     render_inner(md, template, final_text, sources, false)
 }
 
-/// Como `render_with`, pero el texto es literal (acción directa): las
-/// citas del original se muestran tal cual, sin superíndices.
 pub fn render_with_literal(md: &str, template: &str, final_text: bool, sources: &[Source]) -> String {
     render_inner(md, template, final_text, sources, true)
 }
@@ -696,7 +627,6 @@ mod tests {
 
     #[test]
     fn bold_exceptions_stay_plain() {
-        // Título, etiqueta terminada en «:» y fragmento de más de 80.
         let long = "# Título **a**\n**Nota:** texto\n**".to_string() + &"a".repeat(81) + "**";
         let r = render_with(&long, T, true, &[]);
         assert!(!r.contains("HYPERLINK"), "{r}");
@@ -722,8 +652,6 @@ mod tests {
     fn bare_url_and_markdown_link_open_directly() {
         let r = render_with("Mira https://ejemplo.es/a?x=1&y=2. Y [el sitio](https://ejemplo.es/b)", T, true, &[]);
         assert!(r.contains(r#"HYPERLINK "https://ejemplo.es/a?x=1&y=2""#), "{r}");
-        // Resultado idéntico al destino: U+200B invisible para que el campo
-        // no se descarte al importarlo.
         assert!(r.contains("https://ejemplo.es/a?x=1&y=2\\u8203?"), "{r}");
         assert!(r.contains(r#"HYPERLINK "https://ejemplo.es/b""#), "{r}");
         assert!(r.contains("el sitio"), "{r}");
@@ -748,11 +676,9 @@ mod tests {
             let r = render_with(md, T, true, &[]);
             assert!(!r.contains("HYPERLINK"), "{md}: {r}");
         }
-        // Código con esquema peligroso: se busca como texto, nunca se abre.
         let r = render_with("`javascript:alert(1)`", T, true, &[]);
         assert!(r.contains("q=javascript%3Aalert%281%29"), "{r}");
         assert!(!r.contains(r#"HYPERLINK "javascript:""#), "{r}");
-        // El texto visible se conserva aunque el destino sea peligroso.
         let r = render_with("[visible](javascript:alert(1))", T, true, &[]);
         assert!(r.contains("visible"), "{r}");
     }
@@ -804,10 +730,8 @@ mod tests {
                 );
             }
         }
-        // Con el cierre ya llegado, enlaza aunque no sea el texto final.
         let r = render_with("**coche**", T, false, &[]);
         assert!(r.contains("HYPERLINK"), "{r}");
-        // carácter a carácter sobre un texto completo: nunca se rompe.
         let s = "**coche** y `Rust` https://ejemplo.es/x";
         for (i, _) in s.char_indices() {
             let r = render_with(&s[..i], T, false, &[]);
@@ -842,15 +766,11 @@ mod tests {
         assert!(r.contains(r#"HYPERLINK "https://uno.es""#), "{r}");
         assert!(r.contains(r#"HYPERLINK "https://dos.es""#), "{r}");
         assert!(r.contains("\\super"), "{r}");
-        // Azul explícito y tamaño fijado dentro del resultado del campo,
-        // con el destino conservado y solo el número pulsable.
         assert!(r.contains(r"{\fldrslt{\super\fs18\cf2 1\super0}}"), "{r}");
         assert!(r.contains(r#"HYPERLINK "https://uno.es""#), "{r}");
         assert!(!r.contains("[1]") && !r.contains("[2]"), "{r}");
-        // Varias en una cita y adyacentes: mismo tratamiento.
         let r = render_with("Dato[1, 2] y otro[1][2].", T, true, &fuentes());
         assert_eq!(r.matches("HYPERLINK").count(), 4, "{r}");
-        // Inexistente: se elimina, no se pinta.
         let r = render_with("Dato[9].", T, true, &fuentes());
         assert!(!r.contains("HYPERLINK") && !r.contains("[9]"), "{r}");
     }
@@ -862,12 +782,8 @@ mod tests {
         let r = render_with("Probablemente sí[?].", T, true, &[]);
         assert!(r.contains("Sin verificar"), "{r}");
         assert!(r.contains(&format!("\\cf{MUTED}")), "{r}");
-        // Con fuentes pero sin ninguna cita válida, «Sin verificar» sigue
-        // viéndose: solo se oculta cuando hay al menos una cita válida.
         let r = render_with("Probablemente sí[?].", T, true, &fuentes());
         assert!(r.contains("Sin verificar") && !r.contains("[?]"), "{r}");
-        // Pegado a una palabra se separa con un espacio; con espacio
-        // previo no se duplica. `strip` y `count` no cambian.
         let r = render_with("Probablemente es esto[?].", T, true, &[]);
         assert!(r.contains(r"esto {\fs16\cf6 Sin verificar}") && !r.contains(r"esto{\fs16"), "{r}");
         let r = render_with("Probablemente si [?].", T, true, &[]);
@@ -878,8 +794,6 @@ mod tests {
 
     #[test]
     fn citations_inside_code_are_untouched() {
-        // `a[1]` en código no es una cita: no hay superíndice ni salto
-        // a la fuente numerada (el enlace de búsqueda de código es otra cosa).
         let r = render_with("Arr `a[1]` y bloque\n```\na[1]\n```", T, true, &fuentes());
         assert!(!r.contains("\\super"), "{r}");
         assert!(!r.contains(r#"HYPERLINK "https://uno.es""#), "{r}");
@@ -913,8 +827,6 @@ mod tests {
         ];
         assert_eq!(count_citations("Texto[1] y[2, 3].", &srcs, false), (2, 1));
         assert_eq!(count_citations("Código `a[1]` y bloque\n```\na[9]\n```", &srcs, false), (0, 0));
-        // `[?]` solo cuenta como eliminada con una cita válida: con
-        // fuentes pero sin citar ninguna, se ve «Sin verificar».
         assert_eq!(count_citations("Dudoso[?].", &srcs, false), (0, 0));
         assert_eq!(count_citations("Dudoso[1]?[?].", &srcs, false), (1, 1));
         assert_eq!(count_citations("Dudoso[?].", &[], false), (0, 0));
@@ -932,18 +844,13 @@ mod tests {
 
     #[test]
     fn sources_header_only_dropped_when_tail_is_a_list_and_there_are_sources() {
-        // «Fuentes: Arial y Calibri» seguido de explicación: no es una
-        // lista de fuentes, se conserva.
         let r = render_with("Fuentes: Arial y Calibri\n\nY más explicación.", T, true, &fuentes());
         assert!(r.contains("Fuentes"), "{r}");
         assert!(r.contains("explicaci"), "{r}");
-        // Cola de lista con fuentes: se elimina desde el encabezado.
         let r = render_with("Texto[1].\n\nFuentes:\n- https://uno.es", T, true, &fuentes());
         assert!(!r.contains("Fuentes"), "{r}");
-        // Sin fuentes no se toca el encabezado aunque la cola sea lista.
         let r = render_with("Fuentes:\n- https://uno.es", T, true, &[]);
         assert!(r.contains("Fuentes"), "{r}");
-        // strip y count aplican la misma regla.
         assert_eq!(
             strip_citations("Fuentes: Arial y Calibri\n\nY más explicación.", &fuentes(), false),
             "Fuentes: Arial y Calibri\n\nY más explicación."
@@ -955,10 +862,8 @@ mod tests {
     fn unverified_hidden_only_with_a_valid_citation() {
         let _lock = crate::config::TEST_DATA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         crate::i18n::set_from_config_value("es");
-        // Hay fuentes pero la respuesta no cita ninguna: se ve.
         let r = render_with("Probablemente sí[?].", T, true, &fuentes());
         assert!(r.contains("Sin verificar"), "{r}");
-        // Con una cita válida, el `[?]` sobra.
         let r = render_with("París[1] probablemente sí[?].", T, true, &fuentes());
         assert!(!r.contains("Sin verificar") && !r.contains("[?]"), "{r}");
     }
@@ -976,8 +881,6 @@ mod tests {
 
     #[test]
     fn citation_at_line_start_without_sources_does_not_panic() {
-        // `start == 0`: no hay carácter anterior que mirar; la cita
-        // suelta se elimina (no es texto pegado a una palabra).
         let r = render_with("[1] texto", T, true, &[]);
         assert!(!r.contains("[1]") && !r.contains("HYPERLINK"), "{r}");
         assert_eq!(strip_citations("[1] texto", &[], false), " texto");
@@ -997,8 +900,6 @@ mod tests {
 
     #[test]
     fn in_code_persists_across_lines_in_count() {
-        // La comilla sin cerrar de una línea protege la cita de la
-        // siguiente, igual que en strip y en render.
         let srcs = fuentes();
         assert_eq!(count_citations("Texto `abierto\nsigue[1] y `cierra", &srcs, false), (0, 0));
     }

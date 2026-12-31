@@ -1,19 +1,6 @@
-//! Menú de la bandeja dibujado por nosotros (`MF_OWNERDRAW`).
-//!
-//! Sigue siendo un `HMENU` con `TrackPopupMenu`: teclado, submenú y
-//! accesibilidad intactos. La cabecera solo usa datos ya guardados o en
-//! caché: abrir el menú nunca hace red. Los datos de cada fila viven en
-//! `ROWS` mientras el menú está abierto y se liberan al cerrarlo.
-//!
-//! El ppp se fija una vez al abrir, desde el monitor del cursor
-//! (`MonitorFromPoint` + `GetDpiForMonitor`), y lo usan `WM_MEASUREITEM`
-//! y `WM_DRAWITEM` por igual. `di.hwndItem` en un menú es un `HMENU`,
-//! no una ventana: `GetDpiForWindow` sobre él devolvería 0.
-
 use crate::{config::Config, history::Conversation, theme, util::*};
 use std::cell::RefCell;
 
-/// Fuentes de una apertura: ppp y (regular, negrita, icono).
 type MenuFonts = (u32, (HFONT, HFONT, HFONT));
 use windows::Win32::{
     Foundation::*,
@@ -35,24 +22,15 @@ pub enum VisionState {
     Yes,
     No,
     Unknown,
-    /// Declarado solo texto sin comprobar: la primera captura lo
-    /// comprobará, así que no se afirma que no vea imágenes.
     DeclaredTextOnly,
-    /// Envío de la imagen desactivado en Ajustes: manda el interruptor
-    /// por encima de lo comprobado o declarado.
     Off,
 }
 
 impl VisionState {
-    /// Del conocimiento de `llm` (disco, sesión y declarado). Sin red:
-    /// solo `config.json` y las cachés ya guardadas en memoria.
     pub fn from_config(cfg: &Config) -> Self {
         Self::from_knowledge(cfg.use_vision, &crate::llm::knowledge(cfg))
     }
 
-    /// Interruptor + conocimiento -> cabecera. Declarado solo texto
-    /// sin comprobar no afirma que no vea: la primera captura lo
-    /// comprobará.
     pub fn from_knowledge(use_vision: bool, knowledge: &crate::llm::VisionKnowledge) -> Self {
         if !use_vision {
             return Self::Off;
@@ -74,7 +52,6 @@ impl VisionState {
         }
     }
 
-    /// Verde = sí, ámbar = no (no es un error), gris = sin confirmar.
     pub fn color(self) -> COLORREF {
         match self {
             Self::Yes => theme::SUCCESS,
@@ -105,36 +82,21 @@ pub enum Row {
 thread_local! {
     static ROWS: RefCell<Vec<Row>> = const { RefCell::new(Vec::new()) };
     static BACK: std::cell::Cell<HBRUSH> = const { std::cell::Cell::new(HBRUSH(std::ptr::null_mut())) };
-    /// Ppp fijado al abrir el menú (monitor del cursor); 0 si no hay menú abierto.
     static MENU_DPI: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-    /// Fuentes de una apertura (ppp y fuentes): se crean una vez y se
-    /// liberan al cerrar; solo valen para el ppp de la apertura.
     static FONTS: RefCell<Option<MenuFonts>> = const { RefCell::new(None) };
-    /// Submenú de historial y su primer índice dentro de `ROWS`.
     static SUB_MENU: std::cell::Cell<HMENU> = const { std::cell::Cell::new(HMENU(std::ptr::null_mut())) };
     static SUB_BASE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// Submenú de «Consultas abiertas» y su primer índice dentro de `ROWS`.
     static OPEN_MENU: std::cell::Cell<HMENU> = const { std::cell::Cell::new(HMENU(std::ptr::null_mut())) };
     static OPEN_BASE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// Menú abierto: `TrackPopupMenu` es síncrono, así que mientras
-    /// esté a true, `capture()` se aplaza (no se pierde lo anotado).
     static MENU_OPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// Menú raíz en curso (`TrackPopupMenu`), para cerrarlo con `EndMenu`.
     static CURRENT_MENU: std::cell::Cell<HMENU> = const { std::cell::Cell::new(HMENU(std::ptr::null_mut())) };
-    /// Captura pedida mientras el menú estaba abierto: se dispara tras
-    /// que `TrackPopupMenu` haya terminado, no durante.
     static PENDING_CAPTURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// ¿Está el menú de la bandeja abierto ahora mismo?
 pub fn is_open() -> bool {
     MENU_OPEN.with(|c| c.get())
 }
 
-/// Cierra el menú abierto para capturar: marca la captura como
-/// pendiente y llama a `EndMenu`, de modo que `TrackPopupMenu`
-/// termine y la captura se dispare después, no encima del menú.
-/// Devuelve si había menú abierto.
 pub fn end_for_capture() -> bool {
     if !is_open() {
         return false;
@@ -142,7 +104,6 @@ pub fn end_for_capture() -> bool {
     PENDING_CAPTURE.with(|c| c.set(true));
     let m = CURRENT_MENU.with(|c| c.get());
     if !m.0.is_null() {
-        // `EndMenu` sin argumentos cierra el menú superior en curso.
         unsafe {
             let _ = EndMenu();
         }
@@ -150,7 +111,6 @@ pub fn end_for_capture() -> bool {
     true
 }
 
-/// Toma la captura pendiente dejada por `end_for_capture` (solo una vez).
 pub fn take_pending_capture() -> bool {
     PENDING_CAPTURE.with(|c| {
         let pending = c.get();
@@ -172,7 +132,6 @@ fn menu_dpi() -> u32 {
     }
 }
 
-/// Ppp del monitor del cursor (el del menú al abrirse).
 fn cursor_dpi() -> u32 {
     unsafe {
         let mut p = POINT::default();
@@ -191,7 +150,6 @@ fn cursor_dpi() -> u32 {
     }
 }
 
-/// Fuentes (13 semibold, 12 regular, iconos) de la apertura actual.
 fn fonts(dpi: u32) -> (HFONT, HFONT, HFONT) {
     if let Some((d, f)) = FONTS.with_borrow(|f| *f) {
         if d == dpi {
@@ -220,7 +178,6 @@ fn clear_fonts() {
     }
 }
 
-/// Fila para la captura de pantalla de pruebas, con datos ficticios.
 #[cfg(test)]
 pub fn test_rows() -> Vec<Row> {
     vec![
@@ -236,7 +193,6 @@ pub fn test_rows() -> Vec<Row> {
     ]
 }
 
-/// Submenú de historial para la captura de pruebas.
 #[cfg(test)]
 pub fn test_history_rows() -> Vec<Row> {
     vec![
@@ -247,7 +203,6 @@ pub fn test_history_rows() -> Vec<Row> {
     ]
 }
 
-/// Submenú de «Consultas abiertas» para la captura de pruebas.
 #[cfg(test)]
 pub fn test_open_rows() -> Vec<Row> {
     vec![
@@ -261,7 +216,7 @@ pub fn test_open_rows() -> Vec<Row> {
 fn row_id(row: &Row) -> usize {
     match row {
         Row::Capture { .. } => ID_CAPTURE,
-        Row::History { .. } => 0, // se asigna por posición en `build`
+        Row::History { .. } => 0,
         Row::Settings => ID_SETTINGS,
         Row::Autostart { .. } => ID_AUTOSTART,
         Row::Clear => ID_CLEAR,
@@ -279,7 +234,6 @@ unsafe fn insert(menu: HMENU, row: &Row, index: usize, id: usize, submenu: Optio
     let mut mi = MENUITEMINFOW {
         cbSize: size_of::<MENUITEMINFOW>() as u32,
         fMask: MIIM_TYPE | MIIM_ID | MIIM_DATA | MIIM_STATE,
-        // Separadores también owner-drawn, si no los pinta Windows en claro.
         fType: if matches!(row, Row::Separator) { MFT_SEPARATOR | MFT_OWNERDRAW } else { MFT_OWNERDRAW },
         wID: id as u32,
         dwItemData: index + 1,
@@ -319,8 +273,6 @@ fn apply_dark(menu: HMENU) {
     }
 }
 
-/// Construye los menús. `convs` ya está purgado y truncado por el llamante;
-/// `open_convs` son las consultas visibles, de la más reciente a la menos.
 pub fn build(owner: HWND, convs: &[Conversation], open_convs: &[Conversation], autostart: bool, hotkey: &str) -> (HMENU, HMENU, HMENU) {
     unsafe {
         MENU_DPI.set(cursor_dpi());
@@ -395,7 +347,6 @@ pub fn build(owner: HWND, convs: &[Conversation], open_convs: &[Conversation], a
     }
 }
 
-/// Libera los datos de las filas, el pincel de fondo y las fuentes (tras cerrar).
 pub fn clear() {
     ROWS.with_borrow_mut(|r| r.clear());
     MENU_DPI.set(0);
@@ -413,7 +364,6 @@ pub fn clear() {
     }
 }
 
-/// Muestra el menú y devuelve el id elegido (0 si se cierra sin elegir).
 pub fn show(owner: HWND, convs: &[Conversation], open_convs: &[Conversation], autostart: bool, hotkey: &str) -> usize {
     unsafe {
         let (m, sub, open) = build(owner, convs, open_convs, autostart, hotkey);
@@ -436,28 +386,23 @@ pub fn show(owner: HWND, convs: &[Conversation], open_convs: &[Conversation], au
     }
 }
 
-/// Ancho del texto con SU fuente seleccionada en el DC, restaurando la anterior.
 fn measure_text(dc: HDC, font: HFONT, s: &str) -> i32 {
     unsafe { theme::measure_text(dc, font, s) }
 }
 
-/// Alto del texto con su fuente (para los tests de geometría).
 #[cfg(test)]
 fn measure_text_height(dc: HDC, font: HFONT, s: &str) -> i32 {
     unsafe { theme::measure_size(dc, font, s).cy }
 }
 
-/// Rectángulo derecho de una fila con texto a la derecha (hora o atajo).
 fn right_rect(rc: &RECT, text_w: i32, dpi: u32) -> RECT {
     RECT { left: rc.right - text_w - scale(12, dpi), top: rc.top, right: rc.right - scale(12, dpi), bottom: rc.bottom }
 }
 
-/// Rectángulo izquierdo: termina donde empieza el derecho menos 12 px.
 fn left_rect(rc: &RECT, right: &RECT, dpi: u32) -> RECT {
     RECT { left: rc.left + scale(36, dpi), top: rc.top, right: right.left - scale(12, dpi), bottom: rc.bottom }
 }
 
-/// Medida de una fila en píxeles de `dpi` (sin ventana: DC de pantalla).
 pub fn measure(row: &Row, dpi: u32) -> (i32, i32) {
     let s = |v| scale(v, dpi);
     let h = match row {
@@ -486,8 +431,6 @@ pub fn measure(row: &Row, dpi: u32) -> (i32, i32) {
             total = (s(36) + measure_text(dc, font, crate::i18n::t_current(crate::i18n::Key::OpenTitle)) + s(34)).max(s(220));
         }
         Row::History { title, time } | Row::Open { title, time } => {
-            // Ancho total del historial limitado a ~420 px lógicos: el
-            // título se recorta con elipsis en el dibujo.
             total = s(36) + measure_text(dc, font, title) + s(12) + measure_text(dc, small, time) + s(12);
             total = total.min(s(420)).max(s(220));
         }
@@ -530,15 +473,10 @@ fn icon_for(row: &Row) -> char {
         Row::Clear => '\u{e74d}',
         Row::CloseAll => '\u{e74d}',
         Row::Exit => '\u{e7e8}',
-        // Filas del historial: conversación, no las tres barras.
         _ => '\u{e8bd}',
     }
 }
 
-/// Letra de acceso de las etiquetas fijas (para `&` y `WM_MENUCHAR`).
-/// Depende del idioma: las etiquetas no comparten siempre la inicial, y
-/// dentro de un menú las letras deben ser únicas (p. ej. en inglés
-/// «Settings…» usa T, no S, que ya es de «Select area»).
 fn access_key(row: &Row) -> Option<char> {
     use crate::i18n::LanguageCode;
     let lang = crate::i18n::current();
@@ -550,8 +488,6 @@ fn access_key(row: &Row) -> Option<char> {
         Row::Settings => Some(if lang == LanguageCode::En { 'T' } else { 'A' }),
         Row::Autostart { .. } => Some(if lang == LanguageCode::En { 'W' } else { 'I' }),
         Row::Clear => Some(if lang == LanguageCode::En { 'D' } else { 'B' }),
-        // «Sair» (gl) no tiene L y su S colisiona con «Seleccionar zona»:
-        // se usa la R; «Exit» (en) usa la E.
         Row::Exit => Some(match lang {
             LanguageCode::En => 'E',
             LanguageCode::Gl => 'r',
@@ -561,7 +497,6 @@ fn access_key(row: &Row) -> Option<char> {
     }
 }
 
-/// Inserta `&` antes de la primera aparición de la letra de acceso, si la hay.
 fn mnemonic(text: &str, key: Option<char>, underline: bool) -> String {
     if !underline {
         return text.to_string();
@@ -581,7 +516,6 @@ enum FontKind {
     Small12,
 }
 
-/// Un texto a dibujar: su rectángulo, su texto y su fuente.
 #[derive(Debug)]
 struct Spec {
     rc: RECT,
@@ -590,11 +524,9 @@ struct Spec {
     color: COLORREF,
     right: bool,
     underline: bool,
-    /// Recortar con elipsis si no cabe (ttítulos de historial).
     ellipsis: bool,
 }
 
-/// Geometría de los textos de una fila. La usan el dibujo y los tests.
 fn layout(dc: HDC, rc: &RECT, row: &Row, active: bool, dpi: u32, underline: bool) -> Vec<Spec> {
     let s = |v| scale(v, dpi);
     let (_font, small, _) = fonts(dpi);
@@ -606,7 +538,6 @@ fn layout(dc: HDC, rc: &RECT, row: &Row, active: bool, dpi: u32, underline: bool
             let mw = measure_text(dc, small, &model_text);
             let sub_top = rc.top + s(26);
             let label = RECT { left: rc.left + s(36) + mw + s(8), top: sub_top, right: rc.right - s(12), bottom: rc.bottom - s(4) };
-            // El modelo termina donde empieza el estado, menos 4 px de hueco.
             let model_rect = RECT { left: rc.left + s(36), top: sub_top, right: label.left - s(4), bottom: rc.bottom - s(4) };
             vec![
                 Spec { rc: title, text: "LocalCompanion".into(), font: FontKind::Bold13, color: theme::FG, right: false, underline: false, ellipsis: false },
@@ -673,7 +604,6 @@ fn layout(dc: HDC, rc: &RECT, row: &Row, active: bool, dpi: u32, underline: bool
     }
 }
 
-/// Dibuja una fila. Misma función en `WM_DRAWITEM` y en las capturas de pruebas.
 pub unsafe fn draw(dc: HDC, rc: &RECT, row: &Row, active: bool, dpi: u32, underline: bool) {
     let s = |v| scale(v, dpi);
     let (font, small, ifont) = fonts(dpi);
@@ -683,8 +613,6 @@ pub unsafe fn draw(dc: HDC, rc: &RECT, row: &Row, active: bool, dpi: u32, underl
         theme::fill_rect_color(dc, &line, theme::BORDER);
         return;
     }
-    // Primero todo el fondo con PANEL, luego el redondeado: sin restos
-    // en las esquinas. La cabecera y el vacío no se resaltan.
     theme::fill_rect_color(dc, rc, theme::PANEL);
     let active = active && !is_disabled(row);
     if active {
@@ -727,7 +655,6 @@ pub unsafe fn draw(dc: HDC, rc: &RECT, row: &Row, active: bool, dpi: u32, underl
     if let Row::Autostart { on } = row {
         if *on {
             let tr = RECT { left: rc.right - s(22), top: rc.top, right: rc.right - s(10), bottom: rc.bottom };
-            // CheckMark: las demás marcas (p. ej. E73A) traen rayas arriba y abajo.
             theme::glyph(dc, ifont, '\u{e73e}', &tr, theme::SUCCESS);
         }
     }
@@ -743,16 +670,12 @@ pub unsafe fn measure_item(mi: &mut MEASUREITEMSTRUCT) {
 
 pub unsafe fn draw_item(di: &DRAWITEMSTRUCT) {
     if let Some(row) = di.itemData.checked_sub(1).and_then(|i| rows().get(i).cloned()) {
-        // El ppp es el fijado al abrir; di.hwndItem es un HMENU, no una ventana.
         let active = theme::item_active(di);
         let underline = di.itemState.0 & ODS_NOACCEL.0 == 0;
         draw(di.hDC, &di.rcItem, &row, active, menu_dpi(), underline);
     }
 }
 
-/// `WM_MENUCHAR`: teclas de acceso. Devuelve el `LRESULT` a enviar, o 0 para
-/// dejar que Windows lo gestione.
-///
 /// El carácter va en LOWORD(wParam) y `lParam` es el `HMENU` donde se ha
 /// pulsado. `MNC_EXECUTE`/`MNC_SELECT` devuelven la POSICIÓN del elemento
 /// en ese menú, no su id.
@@ -790,9 +713,6 @@ pub fn menu_char(wp: WPARAM, lp: LPARAM) -> LRESULT {
     LRESULT(0)
 }
 
-/// Dibuja una lista de filas en una imagen de memoria y la guarda como PNG.
-/// Solo para la prueba `#[ignore]` de capturas. Todas las filas usan el
-/// ancho total; `highlight` marca la fila resaltada, si la hay.
 #[cfg(test)]
 pub(crate) fn render_png(rows: &[Row], dpi: u32, path: &std::path::Path, highlight: Option<usize>) {
     let s = |v| scale(v, dpi);
@@ -822,7 +742,6 @@ pub(crate) fn render_png(rows: &[Row], dpi: u32, path: &std::path::Path, highlig
         let _ = DeleteObject(bmp);
         let _ = DeleteDC(dc);
     }
-    // BGRA -> RGBA, con alfa opaco (GetDIBits/DIBSection no lo rellenan).
     for px in bits.as_chunks_mut::<4>().0 {
         px.swap(0, 2);
         px[3] = 255;
@@ -844,8 +763,6 @@ mod tests {
 
     #[test]
     fn vision_label_no_hace_red() {
-        // Español fijado y con el lock de datos: otros tests cambian el
-        // idioma global en paralelo.
         let _lock = crate::config::TEST_DATA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         crate::i18n::set_from_config_value("es");
         assert_eq!(VisionState::Yes.label(), "Con visión");
@@ -853,13 +770,11 @@ mod tests {
         assert_eq!(VisionState::Unknown.label(), "Visión sin confirmar");
         assert_eq!(VisionState::DeclaredTextOnly.label(), "Visión sin confirmar");
         assert_eq!(VisionState::Off.label(), "Envío de imagen desactivado");
-        // Verde = sí, ámbar = no, gris = sin confirmar.
         assert_eq!(VisionState::Yes.color(), theme::SUCCESS);
         assert_eq!(VisionState::No.color(), theme::WARN);
         assert_eq!(VisionState::Unknown.color(), theme::MUTED);
         assert_eq!(VisionState::DeclaredTextOnly.color(), theme::MUTED);
         assert_eq!(VisionState::Off.color(), theme::MUTED);
-        // Envío desactivado: Off por encima de lo comprobado.
         let mut cfg = Config { use_vision: false, endpoint: "http://127.0.0.1:9931/v1".into(), model: "m".into(), ..Default::default() };
         cfg.vision_checked.insert("http://127.0.0.1:9931/v1|m".into(), true);
         assert_eq!(VisionState::from_config(&cfg), VisionState::Off);
@@ -900,20 +815,13 @@ mod tests {
         let main = HMENU(0x1111 as *mut _);
         let sub = HMENU(0x2222 as *mut _);
         SUB_MENU.set(sub);
-        // S = «Seleccionar zona»: posición 1 del menú principal (id 1).
         assert_eq!(menu_char(WPARAM('s' as usize), LPARAM(main.0 as isize)), LRESULT(((MNC_EXECUTE << 16) | 1) as isize));
-        // H = «Historial»: posición 2 del menú principal (su id es 0).
         assert_eq!(menu_char(WPARAM('h' as usize), LPARAM(main.0 as isize)), LRESULT(((MNC_EXECUTE << 16) | 2) as isize));
-        // C = «Consultas abiertas»: posición 3 del menú principal.
         assert_eq!(menu_char(WPARAM('c' as usize), LPARAM(main.0 as isize)), LRESULT(((MNC_EXECUTE << 16) | 3) as isize));
-        // A = «Ajustes…» (id 2) en la posición 5; I = «Iniciar con Windows» (id 3) en la 6.
         assert_eq!(menu_char(WPARAM('a' as usize), LPARAM(main.0 as isize)), LRESULT(((MNC_EXECUTE << 16) | 5) as isize));
         assert_eq!(menu_char(WPARAM('i' as usize), LPARAM(main.0 as isize)), LRESULT(((MNC_EXECUTE << 16) | 6) as isize));
-        // L = «Salir» (id 5) en la posición 8.
         assert_eq!(menu_char(WPARAM('l' as usize), LPARAM(main.0 as isize)), LRESULT(((MNC_EXECUTE << 16) | 8) as isize));
-        // B = «Borrar historial…» (id 4) en la posición 3 del submenú.
         assert_eq!(menu_char(WPARAM('b' as usize), LPARAM(sub.0 as isize)), LRESULT(((MNC_EXECUTE << 16) | 3) as isize));
-        // Letra sin acceso o menú sin registrar: se deja a Windows.
         assert_eq!(menu_char(WPARAM('z' as usize), LPARAM(main.0 as isize)), LRESULT(0));
         assert_eq!(menu_char(WPARAM('h' as usize), LPARAM(0)), LRESULT(0));
         clear();
@@ -939,7 +847,6 @@ mod tests {
 
     #[test]
     fn draw_item_con_drawitemstruct_de_windows() {
-        // Como el que envía Windows: CtlType ODT_MENU y hwndItem = HMENU.
         ROWS.with_borrow_mut(|r| *r = test_rows());
         MENU_DPI.set(96);
         let (_w, h) = measure(&test_rows()[1], 96);
@@ -953,18 +860,17 @@ mod tests {
         };
         let di = DRAWITEMSTRUCT {
             CtlType: ODT_MENU,
-            hwndItem: HWND(0x3333 as *mut _), // Un HMENU real: GetDpiForWindow devolvería 0
+            hwndItem: HWND(0x3333 as *mut _),
             hDC: dc,
             rcItem: RECT { left: 0, top: 0, right: 320, bottom: h },
             itemID: 0,
             itemAction: ODA_DRAWENTIRE,
             itemState: ODS_SELECTED,
-            itemData: 2, // fila 1: Capture
+            itemData: 2,
             ..Default::default()
         };
         unsafe { draw_item(&di) };
         let center = unsafe { std::slice::from_raw_parts(bits_ptr as *const u8, (320 * h * 4) as usize) }[((h / 2 * 320 + 160) * 4) as usize..((h / 2 * 320 + 160) * 4 + 3) as usize].to_vec();
-        // El centro de la fila resaltada es SELECTED (COLORREF 0x353130 -> BGRA 35 31 30).
         assert_eq!(center, vec![0x35, 0x31, 0x30], "draw_item no pintó el resaltado");
         unsafe {
             let _ = DeleteObject(bmp);
@@ -975,8 +881,6 @@ mod tests {
 
     #[test]
     fn geometria_textos_menu_sin_solapes() {
-        // El idioma es global: se serializa con `TEST_DATA_LOCK` para no
-        // cambiarlo bajo los pies de los tests de llm/search/settings.
         let _lock = crate::config::TEST_DATA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         for lang in ["es", "en", "gl"] {
             crate::i18n::set_from_config_value(lang);
@@ -1006,8 +910,6 @@ mod tests {
                     };
                     let tw = measure_text(dc, f, &text);
                     let th = measure_text_height(dc, f, &text);
-                    // Con elipsis el dibujo recorta: el texto completo puede
-                    // ser más ancho que el rectángulo (el historial, a 420).
                     if !a.ellipsis {
                         assert!(tw <= a.rc.right - a.rc.left, "dpi {dpi} {row:?}: «{text}» {tw} > rect {} (w={w}, h={h})", a.rc.right - a.rc.left);
                     }
@@ -1017,7 +919,6 @@ mod tests {
                         assert!(!overlap, "dpi {dpi} {row:?}: textos solapados {a:?} y {b:?}");
                     }
                 }
-                // Capture e History: el izquierdo termina donde empieza el derecho menos 12.
                 if let [left, right] = specs.as_slice() {
                     assert!(left.rc.right <= right.rc.left - s(12), "dpi {dpi} {row:?}: izquierdo {} > derecho {} - 12", left.rc.right, right.rc.left);
                 }
@@ -1025,7 +926,6 @@ mod tests {
                     let _ = DeleteDC(dc);
                 }
             }
-            // El historial se limita a unos 420 px lógicos.
             let (w, _) = measure(&test_history_rows()[0], dpi);
             assert!(w <= s(420), "dpi {dpi}: historial {w} > 420 lógicos");
     }
@@ -1034,7 +934,6 @@ mod tests {
     fn mnemonicos_unicos_por_menu_e_idioma() {
         let _lock = crate::config::TEST_DATA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         use crate::i18n::Key;
-        // (fila, etiqueta) de las filas fijas de cada menú.
         let main: [(Row, Key); 6] = [
             (Row::Capture { hotkey: String::new() }, Key::SelectAreaRow),
             (Row::HistoryPopup, Key::HistoryTitle),
@@ -1066,8 +965,6 @@ mod tests {
     #[ignore = "genera PNG de las capturas de interfaz en target/ui/<idioma>"]
     #[test]
     fn menu_screenshots() {
-        // El idioma es global: serializa como los demás tests de
-        // capturas para no pisar el idioma de otro en paralelo.
         let _lock = crate::config::TEST_DATA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         for lang in ["es", "en", "gl"] {
             crate::i18n::set_from_config_value(lang);

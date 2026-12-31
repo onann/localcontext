@@ -1,7 +1,3 @@
-//! Guardar y copiar la captura a tamaño original, fuera del hilo de
-//! interfaz. La imagen que va al modelo no cambia: siempre es el PNG
-//! reducido de `Shot::png`.
-
 use crate::{
     config::{data_dir, Config},
     image::{Image, Shot},
@@ -35,25 +31,18 @@ use windows::{
     },
 };
 
-/// PNG a tamaño original: la precedencia (BGRA vivo → `-full.png` →
-/// reducido en memoria) vive en `Shot::original_png_bytes`, que
-/// también cubre el historial borrado con el chat abierto. Sin nada
-/// utilizable, error claro de «no guardada».
 pub fn original_png(shot: &Shot) -> io::Result<Vec<u8>> {
     shot.original_png_bytes().ok_or_else(|| {
         io::Error::new(io::ErrorKind::NotFound, crate::i18n::t_current(crate::i18n::Key::CaptureNotSaved))
     })
 }
 
-/// Guarda en `dir` con nombre de hora local, sin sobrescribir nunca.
 pub fn save_to_dir(shot: &Shot, dir: &Path) -> io::Result<PathBuf> {
     let png = original_png(shot)?;
     write_unique_png(dir, &capture_file_name(), &png)
 }
 
 pub fn copy_original(shot: &Shot, owner: HWND) -> io::Result<()> {
-    // Misma precedencia que Guardar: `with_best` cae al reducido en
-    // memoria si el historial se borró o el `-full.png` no decodifica.
     match shot.with_best(|img| copy_image(img, owner)) {
         Some(Ok(())) => Ok(()),
         Some(Err(e)) => Err(e),
@@ -61,7 +50,6 @@ pub fn copy_original(shot: &Shot, owner: HWND) -> io::Result<()> {
     }
 }
 
-/// Carpeta configurada, o la de Imágenes de Windows + `LocalCompanion`.
 pub fn effective_save_dir(cfg: &Config) -> PathBuf {
     if !cfg.save_dir.trim().is_empty() {
         PathBuf::from(&cfg.save_dir)
@@ -70,8 +58,6 @@ pub fn effective_save_dir(cfg: &Config) -> PathBuf {
     }
 }
 
-/// `FOLDERID_Pictures` vía `SHGetKnownFolderPath`: respeta la
-/// redirección a OneDrive, no es `%USERPROFILE%\Pictures`.
 pub fn default_save_dir() -> PathBuf {
     unsafe {
         SHGetKnownFolderPath(&FOLDERID_Pictures, KNOWN_FOLDER_FLAG(0), None)
@@ -106,9 +92,6 @@ pub fn capture_file_name() -> String {
     unsafe { format_capture_name(&GetLocalTime()) }
 }
 
-/// Escribe sin sobrescribir: el primero va tal cual y los siguientes
-/// añaden « (2)», « (3)»… con creación exclusiva. Si la escritura
-/// falla, no queda el fichero a medias.
 pub fn write_unique_png(dir: &Path, file_name: &str, bytes: &[u8]) -> io::Result<PathBuf> {
     fs::create_dir_all(dir)?;
     let (stem, ext) = match file_name.rsplit_once('.') {
@@ -186,8 +169,6 @@ fn set_clipboard_data(format: u32, bytes: &[u8]) -> io::Result<()> {
 }
 
 pub fn copy_image(img: &Image, owner: HWND) -> io::Result<()> {
-    // Todos los búferes antes de abrir el portapapeles: si la
-    // preparación falla, el contenido anterior no se vacía.
     let dib = dib_bytes(img);
     let png_format = unsafe { RegisterClipboardFormatW(w!("PNG")) };
     let png = if png_format != 0 { Some(img.to_png()) } else { None };
@@ -235,9 +216,6 @@ pub enum SaveAsOutcome {
     Error(String),
 }
 
-/// Diálogo nativo «Guardar como…» con filtro PNG, extensión por
-/// defecto, nombre propuesto y casilla de carpeta por defecto.
-/// El llamante debe abrirlo sin ningún préstamo `RefCell` activo.
 pub fn save_as_dialog(owner: HWND, initial_dir: &Path, suggested: &str) -> SaveAsOutcome {
     unsafe {
         let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
@@ -268,8 +246,6 @@ fn save_as_dialog_inner(owner: HWND, initial_dir: &Path, suggested: &str) -> Sav
         if let Ok(opts) = dialog.GetOptions() {
             let _ = dialog.SetOptions(FILEOPENDIALOGOPTIONS(opts.0 | FOS_OVERWRITEPROMPT.0));
         }
-        // Solo la carpeta inicial: si no se puede crear o fijar, el
-        // diálogo se abre en su sitio normal, sin cancelar.
         let dir_w = wide(&initial_dir.to_string_lossy());
         if let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(dir_w.as_ptr()), None) {
             let _ = dialog.SetFolder(&item);
@@ -280,19 +256,12 @@ fn save_as_dialog_inner(owner: HWND, initial_dir: &Path, suggested: &str) -> Sav
             let check_w = crate::util::wide(crate::i18n::t_current(crate::i18n::Key::SaveAsDialogDefault));
             let _ = customize.AddCheckButton(1, PCWSTR(check_w.as_ptr()), BOOL(0));
         }
-        // `Show` por el `Deref` de `IFileSaveDialog` a `IModalWindow`:
-        // sin `QueryInterface`. Observado en este sistema: un puntero
-        // `IModalWindow` obtenido por `QueryInterface` respondía `S_OK`
-        // al instante sin abrir ventana, mientras que esta entrada sí
-        // bloquea hasta cerrar el diálogo.
         if let Err(e) = dialog.Show(owner) {
             if e.code() == HRESULT::from_win32(1223) {
                 return SaveAsOutcome::Cancelled;
             }
             return SaveAsOutcome::Error(crate::i18n::t_current(crate::i18n::Key::DialogFailed).replace("{}", &e.message()));
         }
-        // GetFileName devuelve solo el nombre: la ruta completa sale
-        // de GetResult() con SIGDN_FILESYSPATH.
         let item: IShellItem = match dialog.GetResult() {
             Ok(i) => i,
             Err(e) => return SaveAsOutcome::Error(crate::i18n::t_current(crate::i18n::Key::DestinationReadFailed).replace("{}", &e.message())),
@@ -319,13 +288,12 @@ mod tests {
     use crate::image::Shot;
 
     fn img_2x2() -> Image {
-        // Filas de arriba abajo: rojo, verde / azul, amarillo (BGRA).
         Image {
             w: 2,
             h: 2,
             px: vec![
-                0, 0, 255, 255, 0, 255, 0, 255, // arriba
-                255, 0, 0, 255, 0, 255, 255, 255, // abajo
+                0, 0, 255, 255, 0, 255, 0, 255,
+                255, 0, 0, 255, 0, 255, 255, 255,
             ],
         }
     }
@@ -373,8 +341,6 @@ mod tests {
 
     #[test]
     fn original_durante_el_guardado_asincrono_siempre_es_el_original() {
-        // `original_png` es lo que usan Guardar y «Guardar como…»:
-        // solo depende de lo que el `Shot` sabe, sin carpeta ni id.
         let d = std::env::temp_dir().join(format!("lc-orig-async-{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
@@ -387,8 +353,6 @@ mod tests {
         }
         let shot = Shot::new(Image { w: 2000, h: 2000, px });
         assert!(!shot.preserve_full_async(&dest), "guardado en curso");
-        // En cualquier momento del intervalo (imagen viva o `-full.png`
-        // ya escrito) Guardar/Copiar ven el original, nunca el reducido.
         for _ in 0..5 {
             let back = Image::from_png(&original_png(&shot).unwrap()).unwrap();
             assert_eq!((back.w, back.h), (2000, 2000));
@@ -409,7 +373,6 @@ mod tests {
         assert!(!shot.preserve_full_async(&d.join("1-full.png")));
         shot.wait_preserve();
         assert_eq!(Image::from_png(&original_png(&shot).unwrap()).unwrap().w, 2000, "`-full.png` manda tras soltar la viva");
-        // Sin fichero, queda el reducido en memoria, no un error.
         fs::remove_file(d.join("1-full.png")).unwrap();
         assert_eq!(Image::from_png(&original_png(&shot).unwrap()).unwrap().w, 1568);
         let _ = fs::remove_dir_all(&d);
@@ -427,7 +390,6 @@ mod tests {
         assert_eq!(Image::from_png(&original_png(&shot).unwrap()).unwrap().w, 2000, "Guardar tras reabrir devuelve el original");
         fs::remove_file(d.join("2-full.png")).unwrap();
         assert_eq!(Image::from_png(&original_png(&shot).unwrap()).unwrap().w, 1568, "sin `-full.png`, el reducido en memoria");
-        // Corrupto: también cae al reducido, no devuelve un error ni bytes rotos.
         fs::write(d.join("3-full.png"), b"roto").unwrap();
         let shot = Shot::from_reopened(reduced.to_png(), Some(d.join("3-full.png")));
         assert_eq!(Image::from_png(&original_png(&shot).unwrap()).unwrap().w, 1568);

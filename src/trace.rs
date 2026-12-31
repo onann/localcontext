@@ -8,7 +8,7 @@
 //! o al purgar, y con «Borrar historial» se borra todo.
 //! Mejor esfuerzo: un fallo al escribir no interrumpe la respuesta.
 
-use crate::history::{now, RETENTION_SECS};
+use crate::history::{fresh_lines, now};
 use serde::Serialize;
 use std::{
     fs,
@@ -80,42 +80,9 @@ pub fn clear() {
     let _ = fs::remove_file(trace_path());
 }
 
-/// Marca de tiempo de una línea JSON, si se puede leer.
-fn line_ts(line: &str) -> Option<u64> {
-    let rest = line.split_once("\"ts\":")?.1;
-    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
-    digits.parse().ok()
-}
-
-/// Líneas que no han caducado: las de menos de 7 días según su `ts`,
-/// y las que no traen marca (no se puede saber su edad).
-fn fresh_lines(content: &str, now_secs: u64) -> Vec<&str> {
-    content
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .filter(|l| line_ts(l).is_none_or(|ts| ts.saturating_add(RETENTION_SECS) >= now_secs))
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn expired_lines_are_filtered_by_ts_not_file_date() {
-        // Aunque el fichero se acabe de escribir, las líneas de más de
-        // 7 días según su `ts` caducan; las recientes y sin marca quedan.
-        let t = 1_700_000_000u64;
-        let content = format!(
-            "{{\"ts\":{}}}\n{{\"ts\":{}}}\n{{\"sin_ts\":true}}\n",
-            t - RETENTION_SECS - 60,
-            t - RETENTION_SECS + 60
-        );
-        let fresh = fresh_lines(&content, t);
-        assert_eq!(fresh.len(), 2, "{fresh:?}");
-        assert!(fresh[0].contains(&format!("\"ts\":{}", t - RETENTION_SECS + 60)), "{fresh:?}");
-        assert_eq!(fresh[1], "{\"sin_ts\":true}");
-    }
 
     #[test]
     fn record_serializes_without_secrets() {

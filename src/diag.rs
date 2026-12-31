@@ -14,7 +14,7 @@
 //! escribir, y el fichero gira a `diagnostico.log.1` al superar 1 MB.
 //! Mejor esfuerzo: un fallo al escribir no interrumpe la respuesta.
 
-use crate::history::{now, RETENTION_SECS};
+use crate::history::{fresh_lines, now};
 use serde::Serialize;
 use std::{
     fs::{self, OpenOptions},
@@ -144,26 +144,10 @@ pub fn origin_of(url: &str) -> String {
     }
 }
 
-/// Marca de tiempo de una línea JSON, si se puede leer.
-fn line_ts(line: &str) -> Option<u64> {
-    let rest = line.split_once("\"ts\":")?.1;
-    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
-    digits.parse().ok()
-}
-
-/// Líneas que no han caducado: las de menos de 7 días según su `ts`, y
-/// las que no traen marca (no se puede saber su edad).
-fn fresh_lines(content: &str, now_secs: u64) -> Vec<&str> {
-    content
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .filter(|l| line_ts(l).is_none_or(|ts| ts.saturating_add(RETENTION_SECS) >= now_secs))
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::history::RETENTION_SECS;
 
     fn record_with(ts: u64) -> Record<'static> {
         Record {

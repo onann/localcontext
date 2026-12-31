@@ -62,8 +62,8 @@ pub fn default_save_dir() -> PathBuf {
     unsafe {
         SHGetKnownFolderPath(&FOLDERID_Pictures, KNOWN_FOLDER_FLAG(0), None)
             .map(pwstr_to_string)
-            .map(|s| PathBuf::from(s).join("LocalCompanion"))
-            .unwrap_or_else(|_| data_dir().join("LocalCompanion"))
+            .map(|s| PathBuf::from(s).join("LocalContext"))
+            .unwrap_or_else(|_| data_dir().join("LocalContext"))
     }
 }
 

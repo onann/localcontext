@@ -42,7 +42,7 @@ use windows::{
     },
 };
 
-const CLASS: PCWSTR = w!("LocalCompanionMain");
+const CLASS: PCWSTR = w!("LocalContextMain");
 const TIMER_PURGE: usize = 1;
 const TIMER_CAPTURE: usize = 2;
 const MAX_HISTORY: usize = 25;
@@ -63,8 +63,8 @@ fn main() {
         std::process::exit(hdr_helper::run_probe(&args[pos + 1..]));
     }
     unsafe {
-        let test = std::env::var_os("LOCALCOMPANION_DATA").is_some();
-        let title = if test { w!("LocalCompanion-test") } else { w!("LocalCompanion") };
+        let test = std::env::var_os("LOCALCONTEXT_DATA").is_some();
+        let title = if test { w!("LocalContext-test") } else { w!("LocalContext") };
         let _mutex = CreateMutexW(None, false, title);
         if GetLastError() == ERROR_ALREADY_EXISTS {
             if let Ok(h) = FindWindowW(CLASS, title) {
@@ -155,7 +155,7 @@ unsafe fn notify(hwnd: HWND, text: &str) {
     let mut d = tray_data(hwnd);
     d.uFlags = NIF_INFO;
     d.dwInfoFlags = NIIF_WARNING;
-    copy_to(&mut d.szInfoTitle, "LocalCompanion");
+    copy_to(&mut d.szInfoTitle, "LocalContext");
     copy_to(&mut d.szInfo, text);
     let _ = Shell_NotifyIconW(NIM_MODIFY, &d);
 }
@@ -186,15 +186,15 @@ unsafe fn capture(hwnd: HWND) {
 }
 
 fn autostart_enabled() -> bool {
-    unsafe { RegGetValueW(HKEY_CURRENT_USER, RUN_KEY, w!("LocalCompanion"), RRF_RT_REG_SZ, None, None, None).is_ok() }
+    unsafe { RegGetValueW(HKEY_CURRENT_USER, RUN_KEY, w!("LocalContext"), RRF_RT_REG_SZ, None, None, None).is_ok() }
 }
 
 unsafe fn toggle_autostart() {
     if autostart_enabled() {
-        let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, w!("LocalCompanion"));
+        let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, w!("LocalContext"));
     } else if let Ok(exe) = std::env::current_exe() {
         let v = wide(&format!("\"{}\"", exe.display()));
-        let _ = RegSetKeyValueW(HKEY_CURRENT_USER, RUN_KEY, w!("LocalCompanion"), REG_SZ.0, Some(v.as_ptr() as _), (v.len() * 2) as u32);
+        let _ = RegSetKeyValueW(HKEY_CURRENT_USER, RUN_KEY, w!("LocalContext"), REG_SZ.0, Some(v.as_ptr() as _), (v.len() * 2) as u32);
     }
 }
 
@@ -232,7 +232,7 @@ unsafe fn menu(hwnd: HWND) {
         menu::ID_AUTOSTART => toggle_autostart(),
         menu::ID_CLEAR => {
             let q = crate::util::wide(crate::i18n::t_current(crate::i18n::Key::ClearHistoryQuestion));
-            if MessageBoxW(hwnd, PCWSTR(q.as_ptr()), w!("LocalCompanion"), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES {
+            if MessageBoxW(hwnd, PCWSTR(q.as_ptr()), w!("LocalContext"), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES {
                 chat::forget();
                 history::clear();
                 trace::clear();

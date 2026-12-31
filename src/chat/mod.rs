@@ -51,7 +51,7 @@ pub use proc::wndproc;
 pub(crate) use render::text_end_raw_pub;
 
 
-pub const CLASS: PCWSTR = w!("LocalCompanionChat");
+pub const CLASS: PCWSTR = w!("LocalContextChat");
 const ID_SEND: usize = 10;
 const ID_NEW: usize = 11;
 const ID_INPUT: usize = 12;
@@ -465,10 +465,10 @@ mod tests {
             });
         }
         let _lock = crate::config::TEST_DATA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let data_dir = std::env::temp_dir().join(format!("localcompanion-chat-text-cache-{}", std::process::id()));
+        let data_dir = std::env::temp_dir().join(format!("localcontext-chat-text-cache-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&data_dir);
         let _ = std::fs::create_dir_all(&data_dir);
-        std::env::set_var("LOCALCOMPANION_DATA", &data_dir);
+        std::env::set_var("LOCALCONTEXT_DATA", &data_dir);
         let (base, requests) = counting_transcribe_server();
         let mut cfg = Config { endpoint: format!("{base}/v1"), model: "cache-model".into(), use_vision: true, ..Default::default() };
         cfg.vision_checked.insert(format!("{base}/v1|cache-model"), true);
@@ -918,7 +918,9 @@ mod tests {
             true,
         );
         replace_from(hidden.parent, view, 0, &body, true);
-        let _ = send(view, EM_EXSETSEL, 0, &CHARRANGE { cpMin: 10, cpMax: -1 } as *const _ as isize);
+        // cpMin tras la etiqueta («LocalContext» + salto): depende de su longitud actual.
+        let cp_min = crate::i18n::t_current(crate::i18n::Key::LocalContext).len() as i32 + 1;
+        let _ = send(view, EM_EXSETSEL, 0, &CHARRANGE { cpMin: cp_min, cpMax: -1 } as *const _ as isize);
         let (_range, text) = selection_text(view).expect("hay selección");
         assert_eq!(text.trim_end_matches(['\r', '\n']), "El coche y Rust, https://ejemplo.es/x");
     }
@@ -940,7 +942,7 @@ mod tests {
             assert_eq!(end, text.encode_utf16().count() as i32, "text_end debe ser la longitud en UTF-16");
             text
         };
-        assert!(visible.contains("Companion"), "{visible:?}");
+        assert!(visible.contains("LocalContext"), "{visible:?}");
         assert!(visible.contains(r#"HYPERLINK "https://b.es/?q=coche"coche"#), "{visible:?}");
         assert!(visible.contains(r#"HYPERLINK "https://ejemplo.es/x"https://ejemplo.es/x"#), "{visible:?}");
         assert!(!visible.contains(r#"HYPERLINK "https://b.es/?q=coche" y"#), "{visible:?}");
@@ -1113,10 +1115,10 @@ mod tests {
             });
         }
         let lock = crate::config::TEST_DATA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let dir = std::env::temp_dir().join(format!("localcompanion-chat-{name}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("localcontext-chat-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::create_dir_all(&dir);
-        std::env::set_var("LOCALCOMPANION_DATA", &dir);
+        std::env::set_var("LOCALCONTEXT_DATA", &dir);
         std::fs::write(dir.join("config.json"), r#"{"ui_language":"en"}"#).unwrap();
         crate::i18n::set_from_config_value(&Config::load().ui_language);
         (dir, lock)
@@ -1779,9 +1781,9 @@ mod tests {
                 ..Default::default()
             });
         }
-        let data_dir = std::env::temp_dir().join(format!("localcompanion-chat-retext-{}", std::process::id()));
+        let data_dir = std::env::temp_dir().join(format!("localcontext-chat-retext-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&data_dir);
-        std::env::set_var("LOCALCOMPANION_DATA", &data_dir);
+        std::env::set_var("LOCALCONTEXT_DATA", &data_dir);
         let write_lang = |lang: &str| {
             std::fs::write(data_dir.join("config.json"), format!(r#"{{"ui_language":"{lang}"}}"#)).unwrap();
         };
@@ -1880,9 +1882,9 @@ mod tests {
             });
         }
         let _lock = crate::config::TEST_DATA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let data_dir = std::env::temp_dir().join(format!("localcompanion-chat-screenshots-{}", std::process::id()));
+        let data_dir = std::env::temp_dir().join(format!("localcontext-chat-screenshots-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&data_dir);
-        std::env::set_var("LOCALCOMPANION_DATA", &data_dir);
+        std::env::set_var("LOCALCONTEXT_DATA", &data_dir);
         let assert_buttons = |lang_code: crate::i18n::LanguageCode| {
             let (send, again, translate, save, save_as, copy) =
                 test_with(|c| (c.send, c.again, c.translate_btn, c.save_btn, c.save_as_btn, c.copy_btn)).expect("chat abierto");
@@ -2040,10 +2042,10 @@ mod tests {
             });
         }
         let _lock = crate::config::TEST_DATA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let data_dir = std::env::temp_dir().join(format!("localcompanion-chat-text-view-{}", std::process::id()));
+        let data_dir = std::env::temp_dir().join(format!("localcontext-chat-text-view-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&data_dir);
         let _ = std::fs::create_dir_all(&data_dir);
-        std::env::set_var("LOCALCOMPANION_DATA", &data_dir);
+        std::env::set_var("LOCALCONTEXT_DATA", &data_dir);
         crate::i18n::set_from_config_value("es");
         let dir = std::path::Path::new("target/text-view");
         let ocr = "El precio es el mismo y no tienes que pagar por eso, porque la entrega y el servicio no están incluidos";
@@ -2111,10 +2113,10 @@ mod tests {
             });
         }
         let _lock = crate::config::TEST_DATA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let data_dir = std::env::temp_dir().join(format!("localcompanion-parar-screenshots-{}", std::process::id()));
+        let data_dir = std::env::temp_dir().join(format!("localcontext-parar-screenshots-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&data_dir);
         let _ = std::fs::create_dir_all(&data_dir);
-        std::env::set_var("LOCALCOMPANION_DATA", &data_dir);
+        std::env::set_var("LOCALCONTEXT_DATA", &data_dir);
         crate::i18n::set_from_config_value("es");
         let dir = std::path::Path::new("target/parar");
         let ocr = "El precio es el mismo y no tienes que pagar por eso, porque la entrega y el servicio no están incluidos";
@@ -2263,9 +2265,9 @@ mod tests {
                 ..Default::default()
             });
         }
-        let data_dir = std::env::temp_dir().join(format!("localcompanion-readme-chat-{}", std::process::id()));
+        let data_dir = std::env::temp_dir().join(format!("localcontext-readme-chat-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&data_dir);
-        std::env::set_var("LOCALCOMPANION_DATA", &data_dir);
+        std::env::set_var("LOCALCONTEXT_DATA", &data_dir);
         std::fs::write(data_dir.join("config.json"), demo_config(demo_lang()))
         .expect("config.json temporal de la portada");
         crate::i18n::set_from_config_value(demo_lang());
@@ -2309,9 +2311,9 @@ mod tests {
                 ..Default::default()
             });
         }
-        let data_dir = std::env::temp_dir().join(format!("localcompanion-demo-chat-{}", std::process::id()));
+        let data_dir = std::env::temp_dir().join(format!("localcontext-demo-chat-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&data_dir);
-        std::env::set_var("LOCALCOMPANION_DATA", &data_dir);
+        std::env::set_var("LOCALCONTEXT_DATA", &data_dir);
         std::fs::write(data_dir.join("config.json"), demo_config(demo_lang()))
         .expect("config.json temporal del demo");
         crate::i18n::set_from_config_value(demo_lang());
@@ -2506,9 +2508,9 @@ mod tests {
                 ..Default::default()
             });
         }
-        let data_dir = std::env::temp_dir().join(format!("localcompanion-gallery-{}", std::process::id()));
+        let data_dir = std::env::temp_dir().join(format!("localcontext-gallery-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&data_dir);
-        std::env::set_var("LOCALCOMPANION_DATA", &data_dir);
+        std::env::set_var("LOCALCONTEXT_DATA", &data_dir);
         std::fs::write(data_dir.join("config.json"), demo_config(demo_lang()))
         .expect("config.json temporal de la galería");
         crate::i18n::set_from_config_value(demo_lang());
@@ -2616,7 +2618,7 @@ mod tests {
                 SelectObject(dc, old);
                 let _ = DeleteObject(font);
             };
-            draw_text("LocalCompanion", 88, true, 235, COLORREF(0xf3ede6));
+            draw_text("LocalContext", 88, true, 235, COLORREF(0xf3ede6));
             for (i, line) in hooks.iter().enumerate() {
                 draw_text(line, 44, false, 340 + i as i32 * 50, COLORREF(0xf3ede6));
             }

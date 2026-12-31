@@ -540,7 +540,7 @@ fn layout(dc: HDC, rc: &RECT, row: &Row, active: bool, dpi: u32, underline: bool
             let label = RECT { left: rc.left + s(36) + mw + s(8), top: sub_top, right: rc.right - s(12), bottom: rc.bottom - s(4) };
             let model_rect = RECT { left: rc.left + s(36), top: sub_top, right: label.left - s(4), bottom: rc.bottom - s(4) };
             vec![
-                Spec { rc: title, text: "LocalCompanion".into(), font: FontKind::Bold13, color: theme::FG, right: false, underline: false, ellipsis: false },
+                Spec { rc: title, text: "LocalContext".into(), font: FontKind::Bold13, color: theme::FG, right: false, underline: false, ellipsis: false },
                 Spec { rc: model_rect, text: model_text, font: FontKind::Small12, color: theme::FG, right: false, underline: false, ellipsis: false },
                 Spec { rc: label, text: format!("· {}", vision.label()), font: FontKind::Small12, color: vision.color(), right: false, underline: false, ellipsis: false },
             ]

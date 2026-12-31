@@ -9,7 +9,7 @@ use windows::{
     },
 };
 
-pub const CLASS: PCWSTR = w!("LocalCompanionOverlay");
+pub const CLASS: PCWSTR = w!("LocalContextOverlay");
 
 struct Dib {
     dc: HDC,

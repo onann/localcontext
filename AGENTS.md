@@ -2,7 +2,7 @@
 
 ## Propósito
 
-Companion para Windows que vive en la bandeja: se selecciona una zona de la
+LocalContext para Windows que vive en la bandeja: se selecciona una zona de la
 pantalla y un modelo local compatible con OpenAI responde y conversa sobre
 ella. Prioridad: rápida y liviana, sin webview ni runtime asíncrono.
 Rust y Win32 nativo (crate `windows` 0.58).
@@ -44,7 +44,7 @@ cargo clippy
 cargo build --release
 ```
 
-La prueba de interfaz, `python tools\e2e.py target\release\localcompanion.exe`,
+La prueba de interfaz, `python tools\e2e.py target\release\localcontext.exe`,
 solo con permiso explícito del usuario: abre ventanas y toma el foco.
 
 ## Reglas
@@ -53,6 +53,6 @@ solo con permiso explícito del usuario: abre ventanas y toma el foco.
 - No hacer llamadas que envíen mensajes a la ventana dentro de los préstamos del `RefCell` (`with` en `chat.rs`).
 - Liberar los `Box` enviados por `PostMessage` si falla el envío.
 - No guardar claves en claro: cifrar con DPAPI.
-- Para pruebas usar `LOCALCOMPANION_DATA`, sin tocar `%LOCALAPPDATA%\LocalCompanion`.
+- Para pruebas usar `LOCALCONTEXT_DATA`, sin tocar `%LOCALAPPDATA%\LocalContext`.
 - No añadir dependencias sin justificarlo.
 - Comentarios en español; textos visibles en `src/i18n.rs`, en español, inglés y gallego.

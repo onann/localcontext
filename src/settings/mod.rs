@@ -21,8 +21,8 @@ use draw::draw_button;
 #[cfg(test)]
 use vision::{vision_state_for, VisionUi};
 
-pub const CLASS: PCWSTR = w!("LocalCompanionSettings");
-const CARD_CLASS: PCWSTR = w!("LocalCompanionVisionCard");
+pub const CLASS: PCWSTR = w!("LocalContextSettings");
+const CARD_CLASS: PCWSTR = w!("LocalContextVisionCard");
 const ID_RELOAD: usize = 20;
 const ID_CHECK: usize = 21;
 const ID_NAV_MODELO: usize = 30;
@@ -1477,7 +1477,7 @@ mod tests {
     }
     fn test_guard() -> TestGuard {
         unsafe {
-            let handle = windows::Win32::System::Threading::CreateMutexW(None, false, w!("LocalCompanionUiTestLock"))
+            let handle = windows::Win32::System::Threading::CreateMutexW(None, false, w!("LocalContextUiTestLock"))
                 .unwrap_or_default();
             if !handle.0.is_null() {
                 let _ = windows::Win32::System::Threading::WaitForSingleObject(handle, windows::Win32::System::Threading::INFINITE);
@@ -1493,7 +1493,7 @@ mod tests {
     fn unique_data_dir() -> std::path::PathBuf {
         static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         std::env::temp_dir().join(format!(
-            "localcompanion-ui-test-{}-{}",
+            "localcontext-ui-test-{}-{}",
             std::process::id(),
             N.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
         ))
@@ -1506,7 +1506,7 @@ mod tests {
     fn write_fictional_config_lang(vision: Option<bool>, ui_language: &str) {
         let dir = unique_data_dir();
         let _ = std::fs::create_dir_all(&dir);
-        std::env::set_var("LOCALCOMPANION_DATA", &dir);
+        std::env::set_var("LOCALCONTEXT_DATA", &dir);
         let mut cfg = Config {
             endpoint: "http://127.0.0.1:9931/v1".into(),
             model: "modelo-ficticio".into(),

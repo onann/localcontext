@@ -387,8 +387,8 @@ fn camofox_search_with_deadline(
         return Err(crate::i18n::t_current(crate::i18n::Key::CamofoxUnconfigured).into());
     }
     let deadline = Instant::now() + budget;
-    let user_id = "localcompanion";
-    let body = serde_json::to_vec(&json!({"userId": user_id, "sessionKey": "localcompanion"})).map_err(|e| e.to_string())?;
+    let user_id = "localcontext";
+    let body = serde_json::to_vec(&json!({"userId": user_id, "sessionKey": "localcontext"})).map_err(|e| e.to_string())?;
     let v = camofox_json(&base, key, "POST", "tabs", Some(&body), deadline, stop)?;
     let tab_id = v["tabId"].as_str().unwrap_or_default().to_string();
     if tab_id.is_empty() {
@@ -600,10 +600,10 @@ mod tests {
         assert!(reqs[0].starts_with("POST /tabs "));
         assert!(reqs[1].starts_with("POST /tabs/tab1/navigate"));
         assert!(reqs[1].contains(r#""macro":"@google_search""#));
-        assert!(reqs[2].starts_with("GET /tabs/tab1/links?userId=localcompanion&limit=50"));
-        assert!(reqs[3].starts_with("GET /tabs/tab1/snapshot?userId=localcompanion"));
-        assert!(reqs[4].starts_with("DELETE /tabs/tab1?userId=localcompanion"));
-        assert!(reqs[4].contains(r#""userId":"localcompanion""#), "DELETE también con body");
+        assert!(reqs[2].starts_with("GET /tabs/tab1/links?userId=localcontext&limit=50"));
+        assert!(reqs[3].starts_with("GET /tabs/tab1/snapshot?userId=localcontext"));
+        assert!(reqs[4].starts_with("DELETE /tabs/tab1?userId=localcontext"));
+        assert!(reqs[4].contains(r#""userId":"localcontext""#), "DELETE también con body");
         assert!(!reqs[0].contains("Authorization"), "sin clave, sin cabecera");
     }
 

@@ -129,10 +129,10 @@ pub static TEST_DATA_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static CONFIG_WRITE_LOCK: Mutex<()> = Mutex::new(());
 
 pub fn data_dir() -> PathBuf {
-    if let Some(d) = std::env::var_os("LOCALCOMPANION_DATA") {
+    if let Some(d) = std::env::var_os("LOCALCONTEXT_DATA") {
         return d.into();
     }
-    PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("LocalCompanion")
+    PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("LocalContext")
 }
 
 static TMP_SEQ: AtomicUsize = AtomicUsize::new(0);
@@ -505,10 +505,10 @@ mod tests {
     #[test]
     fn update_concurrent_no_lose_fields() {
         let _lock = TEST_DATA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let dir = std::env::temp_dir().join(format!("localcompanion-update-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("localcontext-update-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        std::env::set_var("LOCALCOMPANION_DATA", &dir);
+        std::env::set_var("LOCALCONTEXT_DATA", &dir);
         Config::default().save().unwrap();
         let barrier = std::sync::Arc::new(std::sync::Barrier::new(6));
         fn run_updates(barrier: &std::sync::Arc<std::sync::Barrier>, f: impl Fn(&mut Config) + Send + Sync) {
@@ -538,7 +538,7 @@ mod tests {
         assert_eq!(c.ui_language, "gl");
         assert!(c.web_search);
         assert_eq!(c.vision_checked.get("http://127.0.0.1:9931/v1|m"), Some(&true));
-        std::env::remove_var("LOCALCOMPANION_DATA");
+        std::env::remove_var("LOCALCONTEXT_DATA");
         let _ = fs::remove_dir_all(&dir);
     }
 

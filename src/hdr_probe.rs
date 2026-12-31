@@ -199,7 +199,7 @@ mod tests {
             unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) },
             unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) },
         );
-        let class_name = windows::core::w!("LocalCompanionHdrDiag1c");
+        let class_name = windows::core::w!("LocalContextHdrDiag1c");
         unsafe extern "system" fn wndproc(
             hwnd: HWND,
             msg: u32,
@@ -471,7 +471,7 @@ mod tests {
         ) -> LRESULT {
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
-        let class_name = windows::core::w!("LocalCompanionHdrSdr1e");
+        let class_name = windows::core::w!("LocalContextHdrSdr1e");
         unsafe {
             let wc = WNDCLASSW {
                 lpfnWndProc: Some(wndproc),
@@ -648,7 +648,7 @@ mod tests {
         ) -> LRESULT {
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
-        let class_name = windows::core::w!("LocalCompanionHdrAffinity1e");
+        let class_name = windows::core::w!("LocalContextHdrAffinity1e");
         unsafe {
             let wc = WNDCLASSW {
                 lpfnWndProc: Some(wndproc),
@@ -821,7 +821,7 @@ mod tests {
         ) -> LRESULT {
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
-        let class_name = windows::core::w!("LocalCompanionHdrTest");
+        let class_name = windows::core::w!("LocalContextHdrTest");
         unsafe {
             let wc = WNDCLASSW {
                 lpfnWndProc: Some(wndproc),

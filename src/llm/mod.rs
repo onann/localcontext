@@ -883,7 +883,7 @@ mod tests {
         let _guards = answer_guard();
         let data = std::env::temp_dir().join(format!("lc-llm-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&data);
-        std::env::set_var("LOCALCOMPANION_DATA", &data);
+        std::env::set_var("LOCALCONTEXT_DATA", &data);
         let conv = Conversation {
             id: "llm-cycle".into(),
             updated: 0,
@@ -917,7 +917,7 @@ mod tests {
         let _guards = answer_guard();
         let data = std::env::temp_dir().join(format!("lc-llm-tiempo-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&data);
-        std::env::set_var("LOCALCOMPANION_DATA", &data);
+        std::env::set_var("LOCALCONTEXT_DATA", &data);
         let mut times: Vec<f64> = Vec::new();
         for _ in 0..3 {
             let chat = fake_server(vec![(200, sse(vec![content_delta("hola")]))]);
@@ -1008,7 +1008,7 @@ mod tests {
             let data = std::env::temp_dir().join(format!("lc-llm-slow-{w}-{h}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&data);
             let _ = std::fs::create_dir_all(&data);
-            std::env::set_var("LOCALCOMPANION_DATA", &data);
+            std::env::set_var("LOCALCONTEXT_DATA", &data);
             let shot = std::sync::Arc::new(crate::image::Shot::new(crate::image::Image {
                 w,
                 h,
@@ -1422,12 +1422,12 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("lc-llm-{}-{}", std::process::id(), DATA_COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst)));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        std::env::set_var("LOCALCOMPANION_DATA", &dir);
+        std::env::set_var("LOCALCONTEXT_DATA", &dir);
         dir
     }
 
     fn run_in_dir(cfg: Config, chat: &Fake, forced: Option<harness::Mode>, text: &str, data: &std::path::Path) -> Vec<String> {
-        std::env::set_var("LOCALCOMPANION_DATA", data);
+        std::env::set_var("LOCALCONTEXT_DATA", data);
         let cancel = Stop::new();
         do_answer(cfg, chat, forced, text, &cancel)
     }
@@ -1476,7 +1476,7 @@ mod tests {
     }
 
     fn run_in_dir_ocr(cfg: Config, chat: &Fake, forced: Option<harness::Mode>, text: &str, data: &std::path::Path, ocr: Option<String>) -> Vec<String> {
-        std::env::set_var("LOCALCOMPANION_DATA", data);
+        std::env::set_var("LOCALCONTEXT_DATA", data);
         let cancel = Stop::new();
         do_answer_ocr(cfg, chat, forced, text, &cancel, ocr)
     }
@@ -1760,7 +1760,7 @@ mod tests {
     fn enable_vision_conserves_the_other_fields() {
         let _guards = answer_guard();
         let data = unique_data_dir();
-        std::env::set_var("LOCALCOMPANION_DATA", &data);
+        std::env::set_var("LOCALCONTEXT_DATA", &data);
         std::fs::write(
             data.join("config.json"),
             json!({
@@ -2234,7 +2234,7 @@ mod tests {
         });
         let _guards = answer_guard();
         let data = unique_data_dir();
-        std::env::set_var("LOCALCOMPANION_DATA", &data);
+        std::env::set_var("LOCALCONTEXT_DATA", &data);
         let mut cfg = test_cfg(&format!("{base}/v1"));
         cfg.use_vision = true;
         cfg.web_search = false;
@@ -2299,7 +2299,7 @@ mod tests {
         });
         let _guards = answer_guard();
         let data = unique_data_dir();
-        std::env::set_var("LOCALCOMPANION_DATA", &data);
+        std::env::set_var("LOCALCONTEXT_DATA", &data);
         let mut cfg = test_cfg(&format!("{base}/v1"));
         cfg.use_vision = true;
         cfg.web_search = false;
@@ -2339,7 +2339,7 @@ mod tests {
         cfg.web_search = false;
         let _guards = answer_guard();
         let data = unique_data_dir();
-        std::env::set_var("LOCALCOMPANION_DATA", &data);
+        std::env::set_var("LOCALCONTEXT_DATA", &data);
         let cancel = Stop::new();
         cancel.request();
         let events = do_answer_shot(
@@ -2408,7 +2408,7 @@ mod tests {
         });
         let _guards = answer_guard();
         let data = unique_data_dir();
-        std::env::set_var("LOCALCOMPANION_DATA", &data);
+        std::env::set_var("LOCALCONTEXT_DATA", &data);
         let mut cfg = test_cfg(&format!("{base}/v1"));
         cfg.use_vision = true;
         cfg.web_search = false;

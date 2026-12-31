@@ -1,8 +1,8 @@
 # Configuración
 
 Los ajustes se guardan en `config.json`, dentro de la carpeta de datos.
-Por defecto es `%LOCALAPPDATA%\LocalCompanion`; la variable de entorno
-`LOCALCOMPANION_DATA` la cambia (por ejemplo, para pruebas, sin tocar los
+Por defecto es `%LOCALAPPDATA%\LocalContext`; la variable de entorno
+`LOCALCONTEXT_DATA` la cambia (por ejemplo, para pruebas, sin tocar los
 datos reales). La escritura es atómica: el contenido se escribe en un
 temporal de la misma carpeta y se renombra al destino, así que un corte a
 medias no deja un `config.json` corrupto.
@@ -33,7 +33,7 @@ defecto de la tabla.
 | `search_providers` | Proveedores de búsqueda (`tavily`, `firecrawl`, `camofox`), con `enabled` y en el orden elegido | Los tres activados, en ese orden |
 | `harness_trace` | Trazas JSON por línea de cada turno (arnés 4), sin claves ni imágenes | `false` |
 | `diagnostics_log` | Registro de diagnóstico `diagnostico.log` en la carpeta de datos: una línea JSON por turno con metadatos (modelo, si se envió imagen y su tamaño, método de captura, código HTTP y tiempos), sin capturas, textos reconocidos, preguntas, respuestas ni consultas | `false` |
-| `save_dir` | Carpeta por defecto de «Guardar»; vacía usa Imágenes de Windows + `LocalCompanion` | (vacía) |
+| `save_dir` | Carpeta por defecto de «Guardar»; vacía usa Imágenes de Windows + `LocalContext` | (vacía) |
 | `ui_language` | Idioma de la interfaz: `system` (sigue el de Windows), `es`, `en` o `gl`. Se cambia en Ajustes sin reiniciar | `system` |
 
 ## Notas

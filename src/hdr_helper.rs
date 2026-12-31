@@ -559,7 +559,7 @@ pub fn run_probe(args: &[String]) -> i32 {
     }
     let mut report = format!("hdr-probe mode={mode}\n");
     let t0 = Instant::now();
-    let Some(mut helper) = HdrHelper::launch_with_mode(std::env::current_exe().unwrap_or_else(|_| PathBuf::from("localcompanion.exe")), mode) else {
+    let Some(mut helper) = HdrHelper::launch_with_mode(std::env::current_exe().unwrap_or_else(|_| PathBuf::from("localcontext.exe")), mode) else {
         report.push_str(&format!("hdr-probe launch: failed (BitBlt would be used); stage={} last_error={}\n", LAST_LAUNCH_STAGE.load(Ordering::Relaxed), LAST_LAUNCH_ERROR.load(Ordering::Relaxed)));
         write_probe_report(&report);
         println!("{report}");
@@ -583,7 +583,7 @@ pub fn run_probe(args: &[String]) -> i32 {
 
 #[cfg(feature = "hdr-probe")]
 fn write_probe_report(report: &str) {
-    let path = std::env::var_os("LOCALCOMPANION_PROBE_OUT")
+    let path = std::env::var_os("LOCALCONTEXT_PROBE_OUT")
         .map(PathBuf::from)
         .unwrap_or_else(|| std::env::temp_dir().join("lc-hdr-probe.txt"));
     let _ = std::fs::write(path, report);

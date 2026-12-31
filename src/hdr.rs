@@ -1,24 +1,3 @@
-//! Captura HDR con DXGI Desktop Duplication en scRGB.
-//!
-//! En pantallas con el color avanzado encendido, `BitBlt` devuelve el
-//! escritorio tonemapeado a SDR: con ventanas SDR coincide con lo
-//! esperado, pero con contenido scRGB ya sale demasiado claro por
-//! debajo del blanco (gris 0,25x el blanco: 225 en vez de 137) y satura
-//! a 255 en todos los canales desde 2x. La duplicación en
-//! `R16G16B16A16_FLOAT` (scRGB), dividida por el nivel de blanco SDR
-//! de esa pantalla y con mapeo de tonos solo por encima del blanco,
-//! reproduce el valor esperado. Solo cuando una pantalla tiene el
-//! color avanzado encendido se intenta `DuplicateOutput1`; cada
-//! pantalla se empareja con su salida DXGI por nombre de dispositivo
-//! GDI y se captura con un dispositivo D3D11 creado para su adaptador.
-//! Ante un fallo o al agotar el presupuesto de espera del fotograma
-//! (~200 ms) solo esa pantalla conserva el `BitBlt` ya hecho; las
-//! demás no se ven afectadas.
-//!
-//! Este módulo solo lo carga el proceso auxiliar (`hdr_helper`): la
-//! aplicación residente lo usa únicamente para `monitor_infos`, que
-//! no carga D3D11 ni DXGI.
-
 use std::time::{Duration, Instant};
 use windows::{
     core::{s, w, Interface, Type},
@@ -35,17 +14,13 @@ use windows::{
     },
 };
 
-/// Presupuesto de espera de un fotograma HDR; vencido, se usa el `BitBlt`.
 pub(crate) const BUDGET: Duration = Duration::from_millis(200);
 
-/// Giro de la superficie capturada respecto al escritorio.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Rotation {
     Identity,
-    /// 90º en sentido horario.
     Rotate90,
     Rotate180,
-    /// 270º en sentido horario.
     Rotate270,
 }
 
@@ -59,7 +34,6 @@ impl Rotation {
         }
     }
 
-    /// Dimensiones del búfer de destino para una textura `src_w` x `src_h`.
     fn out_dims(self, src_w: u32, src_h: u32) -> (u32, u32) {
         match self {
             Rotation::Rotate90 | Rotation::Rotate270 => (src_h, src_w),
@@ -68,39 +42,24 @@ impl Rotation {
     }
 }
 
-/// Pantalla por su nombre de dispositivo GDI (`\\.\DISPLAYn`).
-///
-/// El nombre es la única clave fiable para emparejarla con una salida
-/// DXGI: `DesktopImageRegion` es relativa a la imagen de cada pantalla
-/// y dos pantallas iguales dan la misma región.
 #[derive(Clone)]
 pub struct HdrMonitor {
-    /// Nombre de `DISPLAYCONFIG_SOURCE_DEVICE_NAME.viewGdiDeviceName`.
     pub name: String,
-    /// Color avanzado (HDR) encendido en esta pantalla.
     pub hdr: bool,
-    /// Nivel de blanco SDR en nits; 0 si no se pudo consultar.
     pub white_nits: f32,
 }
 
-/// Pantalla por nombre que se puede capturar en HDR: existe, tiene el
-/// color avanzado encendido y su nivel de blanco SDR es conocido.
-/// Una SDR, aunque igual en tamaño a otra HDR, no entra aquí.
 fn hdr_monitor<'a>(monitors: &'a [HdrMonitor], device_name: &str) -> Option<&'a HdrMonitor> {
     monitors
         .iter()
         .find(|m| m.name == device_name && m.hdr && m.white_nits > 0.0)
 }
 
-/// Convierte un nombre UTF-16 de 32 unidades a `String`, cortando en
-/// la primera unidad nula.
 pub(crate) fn wide_to_string(buf: &[u16]) -> String {
     let end = buf.iter().position(|&u| u == 0).unwrap_or(buf.len());
     String::from_utf16_lossy(&buf[..end])
 }
 
-/// Decodifica un `f16` IEEE 754 a `f32`. NaN se deja como NaN y los
-/// infinitos como infinitos: la codificación sRGB los recorta a 0/255.
 pub fn half_to_f32(bits: u16) -> f32 {
     let negative = bits & 0x8000 != 0;
     let exp = ((bits >> 10) & 0x1f) as i32;
@@ -131,8 +90,6 @@ pub fn half_to_f32(bits: u16) -> f32 {
     }
 }
 
-/// Codifica un valor lineal 0..=1 a sRGB de 8 bits. Fuera de rango se
-/// recorta; NaN da 0 y +inf da 255.
 pub fn srgb_encode(v: f32) -> u8 {
     if v.is_nan() {
         return 0;
@@ -151,8 +108,6 @@ pub fn srgb_encode(v: f32) -> u8 {
     (s * 255.0 + 0.5) as u8
 }
 
-/// Tabla `f16` -> sRGB para un nivel de blanco SDR en nits: divide
-/// cada valor lineal por el blanco y codifica. El blanco SDR da 255.
 pub fn make_table(white_nits: f32) -> [u8; 65536] {
     let mut table = [0u8; 65536];
     for (i, slot) in table.iter_mut().enumerate() {
@@ -161,9 +116,6 @@ pub fn make_table(white_nits: f32) -> [u8; 65536] {
     table
 }
 
-/// Tabla `f16` -> valor lineal en unidades de blanco SDR: divide cada
-/// valor scRGB por el blanco y lo deja en `f32`, para calcular el
-/// canal máximo sin volver a decodificar el `f16` en cada píxel.
 pub fn make_white_table(white_scrgb: f32) -> [f32; 65536] {
     let mut table = [0f32; 65536];
     if white_scrgb.is_finite() && white_scrgb > 0.0 {
@@ -174,17 +126,6 @@ pub fn make_white_table(white_scrgb: f32) -> [f32; 65536] {
     table
 }
 
-/// Convierte una textura scRGB como `convert_sc_rgb`, pero con mapeo
-/// de tonos por encima del blanco: por debajo o en el blanco (canal
-/// máximo <= 1,0 en unidades de blanco) usa la tabla de bytes y el
-/// resultado es idéntico a la división por el blanco; por encima
-/// comprime el exceso del canal máximo con
-/// `1 + e / (1 + e / 2)` y escala los tres canales por el mismo
-/// factor `t / m`, conservando el matiz. En el umbral el factor
-/// tiende a 1, así que la función es continua y el blanco exacto
-/// (1,0x) da 255. El umbral es 1,0 y no 0,9: comprimir a partir de
-/// 0,9 tocaría valores SDR entre 0,9 y 1,0 y una ventana SDR dejaría
-/// de salir idéntica a `BitBlt`.
 #[allow(clippy::too_many_arguments)]
 pub fn convert_sc_rgb_tone(
     src: &[u8],
@@ -239,12 +180,7 @@ pub fn convert_sc_rgb_tone(
     }
 }
 
-/// Convierte una textura scRGB `src_w` x `src_h` (paso de fila `pitch`
-/// en bytes, halfs en orden R, G, B, A) a BGRA de 8 bits en `dst`,
-/// girando según `rotation`, dividiendo por el blanco con `table`.
-/// Solo se lee el rectángulo útil de cada fila; el resto del paso se
-/// ignora. La captura en producción usa `convert_sc_rgb_tone`.
-#[allow(dead_code)] // Solo lo usan los tests de este módulo.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn convert_sc_rgb(
     src: &[u8],
@@ -285,11 +221,7 @@ pub fn convert_sc_rgb(
     }
 }
 
-/// Codifica un `f32` como `f16` IEEE 754 para la ventana de diagnóstico
-/// HDR. Solo se usan valores normales de `f16` (los escalones emitidos
-/// son >= 0,15); los subnormales de `f16` y los valores por debajo de
-/// `2^-14` se redondean a cero. NaN da un NaN `f16` canónico.
-#[allow(dead_code)] // Solo lo usan los tests de diagnóstico de este módulo.
+#[cfg(test)]
 pub fn float_to_half(v: f32) -> u16 {
     if v.is_nan() {
         return 0x7e00;
@@ -321,15 +253,7 @@ pub fn float_to_half(v: f32) -> u16 {
     sign | ((exp + 15) as u16) << 10 | mant as u16
 }
 
-/// Mapeo de tonos solo para el diagnóstico: idéntico a la conversión
-/// actual (y, por tanto, al `BitBlt`, cuando ningún canal supera el
-/// blanco) si el canal máximo está en o por debajo del blanco SDR.
-/// Solo por encima del blanco comprime el exceso con
-/// `1 + e / (1 + e / 2)` (derivada 1 en el blanco, asíntota 3) y escala
-/// los tres canales por el mismo factor `t / m`, con `m` el canal
-/// máximo en unidades de blanco: se conserva el matiz y ningún canal
-/// por debajo del blanco se toca en píxeles que no superen el blanco.
-#[allow(dead_code)] // Solo lo usan los tests de diagnóstico de este módulo.
+#[cfg(test)]
 pub fn tone_map_pixel(r: f32, g: f32, b: f32, white_scrgb: f32) -> (u8, u8, u8) {
     if !white_scrgb.is_finite() || white_scrgb <= 0.0 {
         return (0, 0, 0);
@@ -349,7 +273,6 @@ pub fn tone_map_pixel(r: f32, g: f32, b: f32, white_scrgb: f32) -> (u8, u8, u8) 
     )
 }
 
-/// Lee una estructura de `DisplayConfigGetDeviceInfo` para un destino.
 unsafe fn device_info<T>(
     kind: DISPLAYCONFIG_DEVICE_INFO_TYPE,
     adapter_id: LUID,
@@ -370,9 +293,6 @@ where
     Some(packet)
 }
 
-/// Pantallas activas con su nombre, estado HDR y nivel de blanco SDR,
-/// sin cargar D3D11 ni DXGI. Incluye las SDR: el filtrado por HDR se
-/// hace al emparejar por nombre, no antes.
 pub fn monitor_infos() -> Vec<HdrMonitor> {
     unsafe {
         let mut num_paths: u32 = 0;
@@ -399,8 +319,6 @@ pub fn monitor_infos() -> Vec<HdrMonitor> {
                 continue;
             }
             seen.push((source.adapterId, source.id));
-            // El nombre GDI de la fuente es la clave de emparejamiento
-            // con `DXGI_OUTPUT_DESC.DeviceName`.
             let Some(name_info) = device_info::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>(
                 DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
                 source.adapterId,
@@ -456,8 +374,6 @@ type D3D11CreateDeviceFn = unsafe extern "system" fn(
     *mut *mut std::ffi::c_void,
 ) -> windows::core::HRESULT;
 
-/// Firma de `CreateDXGIFactory1` en `dxgi.dll`, resuelta con
-/// `GetProcAddress` por el mismo motivo que `D3D11CreateDeviceFn`.
 type CreateDXGIFactory1Fn = unsafe extern "system" fn(
     *const windows::core::GUID,
     *mut *mut std::ffi::c_void,
@@ -482,8 +398,6 @@ unsafe fn load_create_dxgi_factory1() -> Option<CreateDXGIFactory1Fn> {
     Some(unsafe { std::mem::transmute::<usize, CreateDXGIFactory1Fn>(proc as usize) })
 }
 
-/// `CreateDXGIFactory1` sin importar `dxgi.dll` estáticamente: el
-/// proceso residente nunca la carga; solo el auxiliar llega aquí.
 pub(crate) unsafe fn create_dxgi_factory1<T: Interface>() -> Option<T> {
     let create = load_create_dxgi_factory1()?;
     let mut raw: *mut std::ffi::c_void = std::ptr::null_mut();
@@ -494,8 +408,6 @@ pub(crate) unsafe fn create_dxgi_factory1<T: Interface>() -> Option<T> {
     T::from_abi(raw).ok()
 }
 
-/// Crea un dispositivo D3D11 para el adaptador indicado.
-///
 /// Con un adaptador explícito hay que pedir `D3D_DRIVER_TYPE_UNKNOWN`:
 /// `D3D_DRIVER_TYPE_HARDWARE` devuelve `E_INVALIDARG` en esta máquina.
 unsafe fn create_device(adapter: &Dxgi::IDXGIAdapter) -> Option<(ID3D11Device, ID3D11DeviceContext)> {
@@ -522,9 +434,6 @@ unsafe fn create_device(adapter: &Dxgi::IDXGIAdapter) -> Option<(ID3D11Device, I
     Some((ID3D11Device::from_abi(dev_raw).ok()?, ID3D11DeviceContext::from_abi(ctx_raw).ok()?))
 }
 
-/// Dispositivo del adaptador, reutilizado mientras dure la captura.
-/// Un adaptador por entrada: una salida de otra GPU no debe intentar
-/// duplicarse con el dispositivo de la primera.
 pub(crate) unsafe fn device_for<'a>(
     cache: &'a mut Vec<((u32, i32), ID3D11Device, ID3D11DeviceContext)>,
     adapter: &Dxgi::IDXGIAdapter1,
@@ -542,10 +451,6 @@ pub(crate) unsafe fn device_for<'a>(
     Some((&entry.1, &entry.2))
 }
 
-/// Captura cada pantalla HDR como un fotograma BGRA independiente,
-/// con su rectángulo en coordenadas del escritorio virtual. Solo lo
-/// usa el proceso auxiliar: la aplicación residente no carga D3D11
-/// ni DXGI. Un fallo en una pantalla no anula las demás.
 pub fn capture_hdr_frames() -> Vec<(RECT, Vec<u8>, u32, u32)> {
     let monitors = monitor_infos();
     if monitors.is_empty() {
@@ -556,8 +461,6 @@ pub fn capture_hdr_frames() -> Vec<(RECT, Vec<u8>, u32, u32)> {
             return Vec::new();
         };
         let mut results: Vec<(RECT, Vec<u8>, u32, u32)> = Vec::new();
-        // Varios adaptadores pueden enumerar la misma salida: un
-        // nombre de dispositivo no se captura dos veces.
         let mut seen_names: Vec<String> = Vec::new();
         let mut devices: Vec<((u32, i32), ID3D11Device, ID3D11DeviceContext)> = Vec::new();
         let mut adapter_index = 0u32;
@@ -585,15 +488,12 @@ pub fn capture_hdr_frames() -> Vec<(RECT, Vec<u8>, u32, u32)> {
                     continue;
                 }
                 seen_names.push(name.clone());
-                // Empareja por nombre; una SDR o sin blanco conocido
-                // se queda con el BitBlt sin tocar otras pantallas.
                 let Some(monitor) = hdr_monitor(&monitors, &name) else {
                     continue;
                 };
                 let Some((dev, ctx)) = device_for(&mut devices, &adapter) else {
                     continue;
                 };
-                // Un fallo en esta pantalla no anula las demás.
                 if let Some((rect, buf, w, h)) =
                     capture_output(output, dev, ctx, monitor, desc.DesktopCoordinates)
                 {
@@ -605,14 +505,7 @@ pub fn capture_hdr_frames() -> Vec<(RECT, Vec<u8>, u32, u32)> {
     }
 }
 
-/// Captura las pantallas HDR sobre `dst` (BGRA, ancho `dst_w`, alto
-/// `dst_h`, origen `origin_x`/`origin_y` en el escritorio virtual).
-/// Devuelve `true` si al menos una pantalla HDR se capturó. Las
-/// pantallas que fallen conservan el `BitBlt` ya hecho en `dst` y no
-/// impiden capturar las demás; si ninguna funciona, `dst` queda
-/// intacto. Solo lo usan los tests de diagnóstico: en producción el
-/// auxiliar devuelve los fotogramas por memoria compartida.
-#[allow(dead_code)] // Solo lo usan los tests de diagnóstico de este módulo.
+#[cfg(test)]
 pub fn capture_hdr(dst: &mut [u8], dst_w: i32, dst_h: i32, origin_x: i32, origin_y: i32) -> bool {
     if dst_w <= 0 || dst_h <= 0 || dst.len() < (dst_w as usize) * (dst_h as usize) * 4 {
         return false;
@@ -641,8 +534,6 @@ pub fn capture_hdr(dst: &mut [u8], dst_w: i32, dst_h: i32, origin_x: i32, origin
     any
 }
 
-/// Captura una salida DXGI en scRGB y la convierte a BGRA con la
-/// orientación del escritorio. `None` ante cualquier fallo.
 unsafe fn capture_output(
     output: Dxgi::IDXGIOutput,
     device: &ID3D11Device,
@@ -650,9 +541,6 @@ unsafe fn capture_output(
     monitor: &HdrMonitor,
     coords: RECT,
 ) -> Option<(RECT, Vec<u8>, u32, u32)> {
-    // El presupuesto acota la espera del fotograma, no la creación
-    // del dispositivo: la primera carga del driver ya supera los
-    // 200 ms en esta máquina y no debe dejar el HDR sin probar.
     let frame_start = Instant::now();
     let remaining = || BUDGET.saturating_sub(frame_start.elapsed());
     let output5 = output.cast::<Dxgi::IDXGIOutput5>().ok()?;
@@ -681,9 +569,6 @@ unsafe fn capture_output(
     let mut staging: Option<ID3D11Texture2D> = None;
     device.CreateTexture2D(&staging_desc, None, Some(&mut staging)).ok()?;
     let staging = staging?;
-    // Con la pantalla quieta el compositor no presenta nada nuevo y el
-    // primer fotograma puede llegar con `LastPresentTime` 0. Se fuerza
-    // una composición para que haya un fotograma presentable.
     let _ = DwmFlush();
     let mut resource: Option<Dxgi::IDXGIResource> = None;
     let mut frame_info = Dxgi::DXGI_OUTDUPL_FRAME_INFO::default();
@@ -771,8 +656,6 @@ mod tests {
 
     #[test]
     fn empareja_por_nombre_con_dos_pantallas_iguales() {
-        // Dos pantallas del mismo tamaño (el tamaño no se consulta
-        // aquí): solo el nombre distingue la HDR de la SDR.
         let monitors = vec![
             HdrMonitor {
                 name: "\\\\.\\DISPLAY1".to_string(),
@@ -810,7 +693,6 @@ mod tests {
         ];
         assert_eq!(hdr_monitor(&monitors, "\\\\.\\DISPLAY1").unwrap().white_nits, 160.0);
         assert_eq!(hdr_monitor(&monitors, "\\\\.\\DISPLAY2").unwrap().white_nits, 400.0);
-        // Una HDR sin blanco conocido no se captura por HDR.
         let mut sin_blanco = monitors.clone();
         sin_blanco[0].white_nits = 0.0;
         assert!(hdr_monitor(&sin_blanco, "\\\\.\\DISPLAY1").is_none());
@@ -897,37 +779,23 @@ mod tests {
 
     #[test]
     fn tone_map_identico_por_debajo_del_blanco() {
-        // Blanco 240 nits = 3,0 en scRGB: todo en <= 1,0 en unidades
-        // de blanco da exactamente la codificación de la tabla actual.
         for v in [0.0, 0.25, 0.5, 0.75, 0.85, 0.9, 1.0] {
             let (r, g, b) = tone_map_pixel(v * 3.0, 0.2 * v * 3.0, 0.2 * v * 3.0, 3.0);
             assert_eq!((r, g, b), (srgb_encode(v), srgb_encode(0.2 * v), srgb_encode(0.2 * v)), "v={v}");
         }
-        // Un píxel por debajo del blanco con un canal negativo (fuera de
-        // sRGB) se comporta igual que la conversión actual.
         assert_eq!(tone_map_pixel(-0.25, 0.5, 1.0, 3.0), (0, srgb_encode(0.5 / 3.0), srgb_encode(1.0 / 3.0)));
     }
 
     #[test]
     fn tone_map_comprime_solo_por_encima_conservando_matiz() {
-        // Tinte rojo 2x y 4x el blanco (blanco 3,0): el máximo se
-        // satura a 255 en ambos, pero el canal secundario distingue
-        // los escalones (crece, pero menos que con la conversión
-        // actual, que lo deja en srgb_encode(0,4) y srgb_encode(0,8)).
         let (_, g2, _) = tone_map_pixel(2.0 * 3.0, 0.2 * 2.0 * 3.0, 0.2 * 2.0 * 3.0, 3.0);
         let (_, g4, _) = tone_map_pixel(4.0 * 3.0, 0.2 * 4.0 * 3.0, 0.2 * 4.0 * 3.0, 3.0);
         assert!(g4 > g2, "4x {g4} debe superar a 2x {g2}");
         assert!(g2 < srgb_encode(0.4) && g4 < srgb_encode(0.8));
-        // Gris 2x: los tres canales quedan escalados por el mismo
-        // factor, así que coinciden entre sí.
         let (r, g, b) = tone_map_pixel(6.0, 6.0, 6.0, 3.0);
         assert_eq!((r, g, b), (255, 255, 255));
-        // El canal máximo siempre supera 1 tras comprimir (la función
-        // solo comprime el exceso), así que el gris queda en 255.
         let (r, g, b) = tone_map_pixel(4.5, 4.5, 4.5, 3.0);
         assert_eq!((r, g, b), (255, 255, 255));
-        // El factor es común: (2,1,0,5) en unidades de blanco escala
-        // como srgb_encode(unidad * t / m) en los tres canales.
         let (r, g, b) = tone_map_pixel(6.0, 3.0, 1.5, 3.0);
         let (t, s) = (1.0 + 1.0 / 1.5, (1.0 + 1.0 / 1.5) / 2.0);
         let _ = t;
@@ -979,13 +847,11 @@ mod tests {
 
     #[test]
     fn conversion_gira_90_180_270() {
-        // 2 columnas x 3 filas: [a b; c d; e f]
         let pixels = [0x3c00u16, 0x3800, 0x3400, 0x0000, 0x3a00, 0x3000];
         let src = gray_src(&pixels, 2, 3, 0);
         let table = make_table(1.0);
         let read =
             |dst: &[u8], w: u32, x: u32, y: u32| -> u8 { dst[((y * w + x) * 4) as usize + 2] };
-        // 90 horario: destino (x,y) <- origen (y, H-1-x)
         let mut dst = vec![0u8; 3 * 2 * 4];
         convert_sc_rgb(&src, 16, 2, 3, Rotation::Rotate90, &table, &mut dst, 3, 2);
         assert_eq!(read(&dst, 3, 0, 0), table[0x3a00_usize], "e");
@@ -994,12 +860,10 @@ mod tests {
         assert_eq!(read(&dst, 3, 0, 1), table[0x3000_usize], "f");
         assert_eq!(read(&dst, 3, 1, 1), table[0x0000_usize], "d");
         assert_eq!(read(&dst, 3, 2, 1), table[0x3800_usize], "b");
-        // 180: destino (x,y) <- origen (W-1-x, H-1-y)
         let mut dst = vec![0u8; 2 * 3 * 4];
         convert_sc_rgb(&src, 16, 2, 3, Rotation::Rotate180, &table, &mut dst, 2, 3);
         assert_eq!(read(&dst, 2, 0, 0), table[0x3000_usize], "f");
         assert_eq!(read(&dst, 2, 1, 2), table[0x3c00_usize], "a");
-        // 270 horario: destino (x,y) <- origen (W-1-y, x)
         let mut dst = vec![0u8; 3 * 2 * 4];
         convert_sc_rgb(&src, 16, 2, 3, Rotation::Rotate270, &table, &mut dst, 3, 2);
         assert_eq!(read(&dst, 3, 0, 0), table[0x3800_usize], "b");
@@ -1007,7 +871,6 @@ mod tests {
         assert_eq!(read(&dst, 3, 0, 1), table[0x3c00_usize], "a");
     }
 
-    /// Fuente RGB: cada píxel es `(r, g, b)` en `f16` y alfa `0x3c00`.
     fn rgb_src(pixels: &[(u16, u16, u16)], w: u32, h: u32) -> Vec<u8> {
         let pitch = w as usize * 8;
         let mut src = vec![0u8; pitch * h as usize];
@@ -1023,9 +886,6 @@ mod tests {
 
     #[test]
     fn tono_identico_a_tabla_por_debajo_del_blanco() {
-        // Blanco 3,0 en scRGB: píxeles con máximo <= 1,0 de blanco
-        // deben salir byte a byte como `convert_sc_rgb` y como
-        // `tone_map_pixel`.
         let white = 3.0;
         let pixels: Vec<(u16, u16, u16)> = [0.0, 0.25, 0.5, 0.75, 0.9, 1.0]
             .iter()
@@ -1099,8 +959,6 @@ mod tests {
             (dst[6], dst[5], dst[4]),
             tone_map_pixel(12.0, 6.0, 3.0, white)
         );
-        // Matiz rojo dominante: el orden de canales se mantiene y el
-        // secundario crece con el nivel sin saturar igual que el primario.
         assert!(dst[2] > dst[1] && dst[1] > dst[0]);
         assert!(dst[5] > dst[1]);
     }

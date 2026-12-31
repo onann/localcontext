@@ -1,16 +1,3 @@
-//! Evaluación del arnés contra `evals/casos.json` (arnés 5).
-//!
-//! Solo un test, `#[ignore]`: se ejecuta a mano con
-//! `cargo test -- --ignored --nocapture eval_` contra el endpoint y el
-//! modelo de las variables `LC_EVAL_ENDPOINT` y `LC_EVAL_MODEL`
-//! (obligatorias; sin ellas el test termina con un mensaje claro).
-//! No lee ni guarda la configuración del usuario y no cambia el modelo
-//! cargado: antes de lanzar la tabla hay que comprobar en
-//! `<endpoint>/running` que el modelo figura como `ready`. La búsqueda
-//! está siempre simulada con los `resultados` de cada caso: nada sale
-//! a internet. Los casos son ficticios y no se ajustan para que pasen;
-//! se afinan las instrucciones, no los casos.
-
 use crate::{
     config::Config,
     history::{Conversation, Message},
@@ -28,11 +15,8 @@ struct Case {
     #[serde(default)]
     conversacion: Vec<CaseMessage>,
     consulta_final: String,
-    /// `true` si la consulta final es el mensaje automático de la captura
-    /// (arnés 7: siempre Rápido).
     #[serde(default)]
     consulta_auto: bool,
-    /// `true` en los casos añadidos tras la primera evaluación.
     #[serde(default)]
     nuevo: bool,
     #[serde(default)]
@@ -65,8 +49,6 @@ fn load_cases() -> Vec<Case> {
     serde_json::from_str(&data).unwrap_or_else(|e| panic!("analizando {path}: {e}"))
 }
 
-/// Números citados en `text` con `[n]`, `[n, m]`… fuera de comillas
-/// simples de código; para la columna «citas» de la tabla.
 fn citations_in(text: &str) -> Vec<usize> {
     let c: Vec<char> = text.chars().collect();
     let mut out = Vec::new();
@@ -190,16 +172,12 @@ fn casos_json_es_valido_y_suficiente() {
     assert!(cases.iter().any(|c| c.nuevo), "faltan los casos nuevos marcados");
     for c in &cases {
         assert!(!c.id.is_empty() && !c.descripcion.is_empty() && !c.consulta_final.is_empty() && !c.captura.is_empty(), "caso incompleto: {:?}", c.id);
-        // Resultados vacíos con debe_buscar=true es válido: el caso
-        // «sin-datos» comprueba que no inventa cuando no hay resultados.
     }
 }
 
 #[test]
 #[ignore = "evalúa contra LC_EVAL_ENDPOINT/LC_EVAL_MODEL; comprobar antes que el modelo está ready; búsqueda simulada"]
 fn eval_casos_contra_endpoint_configurado() {
-    // Endpoint y modelo de variables de entorno: no se lee ni se guarda
-    // la configuración del usuario.
     let endpoint = std::env::var("LC_EVAL_ENDPOINT")
         .ok()
         .filter(|v| !v.trim().is_empty())
@@ -208,7 +186,6 @@ fn eval_casos_contra_endpoint_configurado() {
         .ok()
         .filter(|v| !v.trim().is_empty())
         .unwrap_or_else(|| panic!("LC_EVAL_MODEL no está definida: la evaluación exige el modelo en una variable de entorno"));
-    // El resto del turno escribe solo en una carpeta temporal.
     let data = std::env::temp_dir().join(format!("lc-eval-{}", std::process::id()));
     let _ = std::fs::create_dir_all(&data);
     std::env::set_var("LOCALCOMPANION_DATA", &data);

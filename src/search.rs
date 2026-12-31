@@ -1,9 +1,3 @@
-//! Búsqueda web con fallback entre los proveedores activados y
-//! configurados, en el orden elegido en `Config::search_providers`.
-//!
-//! A internet solo sale el texto de la consulta (máximo 300 caracteres), nunca
-//! la imagen ni el OCR. Cada clave se envía únicamente a su propio proveedor.
-
 use crate::{config::Config, links::is_safe_http_url, llm::{request_ext, Stop}};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -13,12 +7,7 @@ pub const MAX_RESULTS: usize = 5;
 pub const MAX_SNIPPET: usize = 500;
 pub const MAX_QUERY: usize = 300;
 const TIMEOUTS: (u32, u32, u32, u32) = (4000, 4000, 20_000, 20_000);
-/// Plazo global de una búsqueda en Camofox: las cuatro llamadas
-/// (`tabs`, `navigate`, `links` y `snapshot`) comparten estos 45 s, no
-/// 60 s cada una.
 const CAMOFOX_DEADLINE_SECS: u64 = 45;
-/// Cerrar la pestaña no debe retrasar apreciablemente: si no responde,
-/// se abandona sin esperar.
 const CAMOFOX_CLOSE_TIMEOUTS: (u32, u32, u32, u32) = (2000, 2000, 2000, 5000);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,7 +17,6 @@ pub struct SearchResult {
     pub snippet: String,
 }
 
-/// Recorta por caracteres (no por bytes), para no partir un carácter multibyte.
 pub fn truncate_chars(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
         return s.to_string();
@@ -49,7 +37,6 @@ fn join(base: &str, path: &str) -> String {
     format!("{}/{}", base.trim().trim_end_matches('/'), path.trim_start_matches('/'))
 }
 
-/// Recoge el cuerpo completo con los timeouts indicados.
 fn collect_with_timeouts(
     method: &str,
     url: &str,
@@ -66,7 +53,6 @@ fn collect_with_timeouts(
     Ok((status, data))
 }
 
-/// Recoge el cuerpo completo con el timeout de búsqueda.
 fn collect(method: &str, url: &str, body: Option<&[u8]>, headers: &[(&str, &str)], stop: &Stop) -> Result<(u16, Vec<u8>), String> {
     collect_with_timeouts(method, url, body, headers, TIMEOUTS, stop)
 }
@@ -112,9 +98,7 @@ fn finish(results: Vec<SearchResult>, provider: &str) -> Result<Vec<SearchResult
     Ok(results.into_iter().take(MAX_RESULTS).collect())
 }
 
-/// Envoltorio sin parada para llamantes externos; el flujo principal usa
-/// la variante `*_stop` con el `Stop` de la petición.
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn tavily_search(base: &str, key: &str, query: &str) -> Result<Vec<SearchResult>, String> {
     let stop = Stop::new();
     tavily_search_stop(base, key, query, &stop)
@@ -141,9 +125,7 @@ fn tavily_search_stop(base: &str, key: &str, query: &str, stop: &Stop) -> Result
     finish(results, "Tavily")
 }
 
-/// Envoltorio sin parada para llamantes externos; el flujo principal usa
-/// la variante `*_stop` con el `Stop` de la petición.
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn firecrawl_search(base: &str, key: &str, query: &str) -> Result<Vec<SearchResult>, String> {
     let stop = Stop::new();
     firecrawl_search_stop(base, key, query, &stop)
@@ -166,7 +148,6 @@ fn firecrawl_search_stop(base: &str, key: &str, query: &str, stop: &Stop) -> Res
         .map(|a| {
             a.iter()
                 .filter_map(|r| {
-                    // Sin scrapeOptions viene `description`; si no, `markdown`.
                     let text = if r["description"].as_str().is_some_and(|s| !s.trim().is_empty()) {
                         &r["description"]
                     } else {
@@ -202,17 +183,11 @@ fn camofox_call(
     collect_with_timeouts(method, &join(base, path), body, &refs(&headers), timeouts, stop)
 }
 
-/// Timeouts de una llamada Camofox repartiendo el tiempo restante del
-/// plazo global: cada fase se limita a lo que queda, con el tope
-/// histórico de 60 s en recepción.
 fn camofox_timeouts(remaining: Duration) -> (u32, u32, u32, u32) {
     let ms = remaining.as_millis().min(60_000) as u32;
     (ms.min(2000), ms.min(2000), ms.min(10_000), ms)
 }
 
-/// Como `camofox_call`, pero un 401/403 se explica como falta de clave
-/// de acceso (`CAMOFOX_ACCESS_KEY`): el servidor la exige en `Bearer`.
-/// Si el plazo global se ha agotado, no se intenta la llamada.
 fn camofox_json(
     base: &str,
     key: &str,
@@ -237,12 +212,8 @@ fn camofox_json(
 }
 
 fn close_tab(base: &str, key: &str, tab_id: &str, user_id: &str) {
-    // `userId` en query y en cuerpo: un fork exige uno y otro el otro.
-    // El cierre va en un hilo aparte: no debe retrasar la respuesta
-    // hasta varios segundos si el servidor se queda colgado.
     let (base, key, tab_id, user_id) = (base.to_owned(), key.to_owned(), tab_id.to_owned(), user_id.to_owned());
     std::thread::spawn(move || {
-        // Cierre best-effort sin parada: no debe esperar a «Parar».
         let stop = Stop::new();
         let body = serde_json::to_vec(&json!({"userId": user_id})).unwrap_or_default();
         let _ = camofox_call(
@@ -264,10 +235,6 @@ fn is_blocked_snapshot(snapshot: &str) -> bool {
         .any(|marker| lower.contains(marker))
 }
 
-/// Normaliza la dirección de Camofox: admite `localhost:9377`,
-/// `192.168.1.20:9377` sin esquema (se asume `http://`), barra final y
-/// espacios. No impone localhost: un despliegue propio con `https`
-/// también vale. `None` si no es una URL http/https con host.
 pub fn normalize_camofox_base(raw: &str) -> Option<String> {
     let t = raw.trim();
     if t.is_empty() || t.chars().any(|c| c.is_control() || c == ' ') || (t.contains("://") && !t.starts_with("http://") && !t.starts_with("https://")) {
@@ -283,8 +250,6 @@ pub fn normalize_camofox_base(raw: &str) -> Option<String> {
     is_safe_http_url(&with_scheme).then(|| with_scheme.trim_end_matches('/').to_string())
 }
 
-/// Decodifica una vez las secuencias `%XX` válidas; el resto se deja
-/// intacto. Los `%` ya codificados en el destino no se vuelven a tocar.
 fn percent_decode_once(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
@@ -304,7 +269,6 @@ fn percent_decode_once(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// (host, ruta, query) de una URL http/https, o `None` si no lo es.
 fn url_parts(url: &str) -> Option<(&str, &str, Option<&str>)> {
     let rest = url.strip_prefix("http://").or_else(|| url.strip_prefix("https://"))?;
     let host_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
@@ -328,9 +292,6 @@ fn is_google_host(host: &str) -> bool {
     labels.len() >= 2 && (labels[0] == "google" || (labels.len() >= 3 && labels[1] == "google"))
 }
 
-/// Desenvuelve un redirector de Google (`/url?q=…` o `/url?url=…`)
-/// descodificando el destino una sola vez. Si no es un redirector o el
-/// destino no es seguro, se devuelve la URL tal cual.
 fn unwrap_redirector(raw: &str) -> String {
     let Some((host, path, query)) = url_parts(raw) else { return raw.to_string() };
     if !is_google_host(host) || !(path == "/url" || path == "/goto") {
@@ -349,10 +310,6 @@ fn unwrap_redirector(raw: &str) -> String {
     raw.to_string()
 }
 
-/// Resultados de `GET /tabs/:id/links` (`{links: [{url, text}]}`): se
-/// desenvuelven redirectores, se descartan enlaces propios de Google,
-/// duplicados y no http/https, y se empareja el fragmento del snapshot
-/// solo cuando la URL coincide exactamente.
 fn results_from_links(v: &Value, snippets: &HashMap<String, String>) -> Vec<SearchResult> {
     let mut seen: HashSet<String> = HashSet::new();
     let mut out = Vec::new();
@@ -367,8 +324,6 @@ fn results_from_links(v: &Value, snippets: &HashMap<String, String>) -> Vec<Sear
         if is_google_host(host) || !seen.insert(url.clone()) {
             continue;
         }
-        // El texto del enlace suele traer varias líneas: el título es la
-        // primera no vacía, recortada a 120 caracteres.
         let title = item["text"]
             .as_str()
             .unwrap_or_default()
@@ -390,9 +345,6 @@ fn results_from_links(v: &Value, snippets: &HashMap<String, String>) -> Vec<Sear
     out
 }
 
-/// Fragmentos del fast-path Google SERP del snapshot: un `- link` seguido
-/// de `  - /url: <href>` y `  - text: <fragmento>`. El fragmento se
-/// guarda bajo la URL exacta; sin `/url` previo no se empareja con nada.
 fn parse_snapshot_snippets(snapshot: &str) -> HashMap<String, String> {
     let mut out: HashMap<String, String> = HashMap::new();
     let mut current: Option<String> = None;
@@ -401,9 +353,6 @@ fn parse_snapshot_snippets(snapshot: &str) -> HashMap<String, String> {
             current = Some(rest.trim().to_string());
         } else if let Some(rest) = line.strip_prefix("  - text:") {
             if let Some(url) = &current {
-                // Bajo la URL tal cual y descodificada una vez: los
-                // enlaces del snapshot y los de `links` no siempre
-                // traen la misma codificación.
                 out.entry(url.clone()).or_insert_with(|| rest.trim().to_string());
                 let decoded = percent_decode_once(url);
                 if decoded != *url {
@@ -417,9 +366,7 @@ fn parse_snapshot_snippets(snapshot: &str) -> HashMap<String, String> {
     out
 }
 
-/// Envoltorio sin parada para llamantes externos; el flujo principal usa
-/// la variante `*_stop` con el `Stop` de la petición.
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn camofox_search(base: &str, key: &str, query: &str) -> Result<Vec<SearchResult>, String> {
     let stop = Stop::new();
     camofox_search_with_deadline(base, key, query, Duration::from_secs(CAMOFOX_DEADLINE_SECS), &stop)
@@ -455,9 +402,6 @@ fn camofox_search_with_deadline(
             return Err(crate::i18n::t_current(crate::i18n::Key::CamofoxNavFailed).into());
         }
         let v = camofox_json(&base, key, "GET", &format!("tabs/{tab_id}/links?userId={user_id}&limit=50"), None, deadline, stop)?;
-        // El snapshot solo aporta fragmentos emparejados por URL; si
-        // falla, los enlaces bastan. Pero una página de bloqueo o de
-        // consentimiento sí es un fallo del proveedor.
         let mut snippets = HashMap::new();
         if let Ok(v) = camofox_json(&base, key, "GET", &format!("tabs/{tab_id}/snapshot?userId={user_id}"), None, deadline, stop) {
             if let Some(snapshot) = v["snapshot"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
@@ -479,8 +423,6 @@ fn camofox_search_with_deadline(
 
 type Providers<'a> = Vec<(&'static str, Box<dyn Fn(&str) -> Result<Vec<SearchResult>, String> + 'a>)>;
 
-/// Prueba los proveedores en orden; salta los no configurados y pasa al
-/// siguiente ante error de red, estado no 2xx o cero resultados.
 pub(crate) fn run_providers<'a>(
     query: &str,
     providers: Providers<'a>,
@@ -496,10 +438,6 @@ pub(crate) fn run_providers<'a>(
     Err(last)
 }
 
-/// Recorre solo los proveedores activados Y configurados, en el orden
-/// elegido en `search_providers`, pasando al siguiente ante un fallo.
-/// Igual que `search`, pero también dice qué proveedor ha respondido
-/// (para las trazas del arnés; sin claves ni cabeceras).
 pub fn search_traced(cfg: &Config, query: &str, stop: &Stop) -> Result<(Vec<SearchResult>, &'static str), String> {
     if stop.requested() {
         return Err("cancelled".into());
@@ -624,7 +562,6 @@ mod tests {
         assert!(req.contains("Authorization: Bearer fc-key"));
     }
 
-    /// El cierre va en un hilo aparte: espera a que el servidor lo vea.
     fn wait_for_requests(fake: &Fake, n: usize) -> bool {
         for _ in 0..200 {
             if fake.requests.lock().unwrap().len() >= n {
@@ -716,8 +653,6 @@ mod tests {
 
     #[test]
     fn camofox_timeouts_share_the_remaining_budget() {
-        // Con el plazo completo manda el tope histórico; al agotarse, cada
-        // fase se limita a lo que queda.
         assert_eq!(camofox_timeouts(Duration::from_secs(45)), (2000, 2000, 10_000, 45_000));
         assert_eq!(camofox_timeouts(Duration::from_secs(120)), (2000, 2000, 10_000, 60_000));
         assert_eq!(camofox_timeouts(Duration::from_millis(1500)), (1500, 1500, 1500, 1500));
@@ -745,7 +680,6 @@ mod tests {
         assert_eq!(out[0].title.chars().count(), 120, "máximo 120 caracteres: {:?}", out[0].title);
         assert!(out[0].title.ends_with('…'));
         assert!(!out[0].title.contains("Segunda"), "solo la primera línea no vacía");
-        // Sin texto usable, el título sigue siendo el host.
         let fake = camofox_fake(
             r#"{"links":[{"url":"https://ejemplo.es/","text":"  \n  "}]}"#,
             r#"{"url":"https://example.test","snapshot":""}"#,
@@ -794,7 +728,6 @@ mod tests {
             (200, r#"{"success":true,"data":{"web":[{"title":"FC","url":"https://fc","description":"d"}]}}"#.into()),
             (200, r#"{"success":true,"data":{"web":[{"title":"FC","url":"https://fc","description":"d"}]}}"#.into()),
         ]);
-        // Firecrawl primero, Tavily segundo, Camofox desactivado y sin configurar.
         let mut cfg = Config {
             search_providers: vec![
                 SearchProvider { id: "firecrawl".into(), enabled: true },
@@ -810,7 +743,6 @@ mod tests {
         assert_eq!(out.0[0].title, "FC");
         assert_eq!(out.1, "Firecrawl");
         assert_eq!(good.requests.lock().unwrap().len(), 1);
-        // Tavily activado pero sin clave: se salta sin consultar (no hay servidor Tavily).
         let mut cfg2 = Config {
             search_providers: vec![
                 SearchProvider { id: "tavily".into(), enabled: true },

@@ -1,19 +1,6 @@
-//! Menú de la bandeja dibujado por nosotros (`MF_OWNERDRAW`).
-//!
-//! Sigue siendo un `HMENU` con `TrackPopupMenu`: teclado, submenú y
-//! accesibilidad intactos. La cabecera solo usa datos ya guardados o en
-//! caché: abrir el menú nunca hace red. Los datos de cada fila viven en
-//! `ROWS` mientras el menú está abierto y se liberan al cerrarlo.
-//!
-//! El ppp se fija una vez al abrir, desde el monitor del cursor
-//! (`MonitorFromPoint` + `GetDpiForMonitor`), y lo usan `WM_MEASUREITEM`
-//! y `WM_DRAWITEM` por igual. `di.hwndItem` en un menú es un `HMENU`,
-//! no una ventana: `GetDpiForWindow` sobre él devolvería 0.
-
 use crate::{config::Config, history::Conversation, theme, util::*};
 use std::cell::RefCell;
 
-/// Fuentes de una apertura: ppp y (regular, negrita, icono).
 type MenuFonts = (u32, (HFONT, HFONT, HFONT));
 use windows::Win32::{
     Foundation::*,
@@ -21,6 +8,7 @@ use windows::Win32::{
     UI::{Controls::*, HiDpi::*, WindowsAndMessaging::*},
 };
 
+pub use crate::monitors::ID_FULLSCREEN;
 pub const ID_CAPTURE: usize = 1;
 pub const ID_SETTINGS: usize = 2;
 pub const ID_AUTOSTART: usize = 3;
@@ -36,24 +24,15 @@ pub enum VisionState {
     Yes,
     No,
     Unknown,
-    /// Declarado solo texto sin comprobar: la primera captura lo
-    /// comprobará, así que no se afirma que no vea imágenes.
     DeclaredTextOnly,
-    /// Envío de la imagen desactivado en Ajustes: manda el interruptor
-    /// por encima de lo comprobado o declarado.
     Off,
 }
 
 impl VisionState {
-    /// Del conocimiento de `llm` (disco, sesión y declarado). Sin red:
-    /// solo `config.json` y las cachés ya guardadas en memoria.
     pub fn from_config(cfg: &Config) -> Self {
         Self::from_knowledge(cfg.use_vision, &crate::llm::knowledge(cfg))
     }
 
-    /// Interruptor + conocimiento -> cabecera. Declarado solo texto
-    /// sin comprobar no afirma que no vea: la primera captura lo
-    /// comprobará.
     pub fn from_knowledge(use_vision: bool, knowledge: &crate::llm::VisionKnowledge) -> Self {
         if !use_vision {
             return Self::Off;
@@ -75,7 +54,6 @@ impl VisionState {
         }
     }
 
-    /// Verde = sí, ámbar = no (no es un error), gris = sin confirmar.
     pub fn color(self) -> COLORREF {
         match self {
             Self::Yes => theme::SUCCESS,
@@ -89,6 +67,10 @@ impl VisionState {
 pub enum Row {
     Header { model: String, vision: VisionState },
     Capture { hotkey: String },
+    FullScreenPopup,
+    FullScreenSingle,
+    FullScreenMonitor { number: usize, rect: RECT, primary: bool },
+    AllScreens { count: usize },
     HistoryPopup,
     Find,
     History { title: String, time: String },
@@ -107,36 +89,21 @@ pub enum Row {
 thread_local! {
     static ROWS: RefCell<Vec<Row>> = const { RefCell::new(Vec::new()) };
     static BACK: std::cell::Cell<HBRUSH> = const { std::cell::Cell::new(HBRUSH(std::ptr::null_mut())) };
-    /// Ppp fijado al abrir el menú (monitor del cursor); 0 si no hay menú abierto.
     static MENU_DPI: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-    /// Fuentes de una apertura (ppp y fuentes): se crean una vez y se
-    /// liberan al cerrar; solo valen para el ppp de la apertura.
     static FONTS: RefCell<Option<MenuFonts>> = const { RefCell::new(None) };
-    /// Submenú de historial y su primer índice dentro de `ROWS`.
-    static SUB_MENU: std::cell::Cell<HMENU> = const { std::cell::Cell::new(HMENU(std::ptr::null_mut())) };
-    static SUB_BASE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// Submenú de «Consultas abiertas» y su primer índice dentro de `ROWS`.
-    static OPEN_MENU: std::cell::Cell<HMENU> = const { std::cell::Cell::new(HMENU(std::ptr::null_mut())) };
-    static OPEN_BASE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// Menú abierto: `TrackPopupMenu` es síncrono, así que mientras
-    /// esté a true, `capture()` se aplaza (no se pierde lo anotado).
+    /// Rangos `(menú, inicio, fin)` dentro de `ROWS` para `menu_char`.
+    static RANGES: RefCell<Vec<(HMENU, usize, usize)>> = const { RefCell::new(Vec::new()) };
     static MENU_OPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// Menú raíz en curso (`TrackPopupMenu`), para cerrarlo con `EndMenu`.
     static CURRENT_MENU: std::cell::Cell<HMENU> = const { std::cell::Cell::new(HMENU(std::ptr::null_mut())) };
-    /// Captura pedida mientras el menú estaba abierto: se dispara tras
-    /// que `TrackPopupMenu` haya terminado, no durante.
     static PENDING_CAPTURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FULLSCREEN_MONITORS: RefCell<Vec<crate::monitors::Monitor>> = const { RefCell::new(Vec::new()) };
+    static PENDING_FULLSCREEN: RefCell<Option<crate::monitors::FullscreenChoice>> = const { RefCell::new(None) };
 }
 
-/// ¿Está el menú de la bandeja abierto ahora mismo?
 pub fn is_open() -> bool {
     MENU_OPEN.with(|c| c.get())
 }
 
-/// Cierra el menú abierto para capturar: marca la captura como
-/// pendiente y llama a `EndMenu`, de modo que `TrackPopupMenu`
-/// termine y la captura se dispare después, no encima del menú.
-/// Devuelve si había menú abierto.
 pub fn end_for_capture() -> bool {
     if !is_open() {
         return false;
@@ -144,7 +111,6 @@ pub fn end_for_capture() -> bool {
     PENDING_CAPTURE.with(|c| c.set(true));
     let m = CURRENT_MENU.with(|c| c.get());
     if !m.0.is_null() {
-        // `EndMenu` sin argumentos cierra el menú superior en curso.
         unsafe {
             let _ = EndMenu();
         }
@@ -152,13 +118,16 @@ pub fn end_for_capture() -> bool {
     true
 }
 
-/// Toma la captura pendiente dejada por `end_for_capture` (solo una vez).
 pub fn take_pending_capture() -> bool {
     PENDING_CAPTURE.with(|c| {
         let pending = c.get();
         c.set(false);
         pending
     })
+}
+
+pub fn take_pending_fullscreen() -> Option<crate::monitors::FullscreenChoice> {
+    PENDING_FULLSCREEN.with_borrow_mut(|p| p.take())
 }
 
 fn rows() -> Vec<Row> {
@@ -174,7 +143,6 @@ fn menu_dpi() -> u32 {
     }
 }
 
-/// Ppp del monitor del cursor (el del menú al abrirse).
 fn cursor_dpi() -> u32 {
     unsafe {
         let mut p = POINT::default();
@@ -193,7 +161,6 @@ fn cursor_dpi() -> u32 {
     }
 }
 
-/// Fuentes (13 semibold, 12 regular, iconos) de la apertura actual.
 fn fonts(dpi: u32) -> (HFONT, HFONT, HFONT) {
     if let Some((d, f)) = FONTS.with_borrow(|f| *f) {
         if d == dpi {
@@ -222,12 +189,12 @@ fn clear_fonts() {
     }
 }
 
-/// Fila para la captura de pantalla de pruebas, con datos ficticios.
 #[cfg(test)]
 pub fn test_rows() -> Vec<Row> {
     vec![
         Row::Header { model: "modelo-ficticio".into(), vision: VisionState::Yes },
         Row::Capture { hotkey: "Ctrl+Shift+Space".into() },
+        Row::FullScreenSingle,
         Row::HistoryPopup,
         Row::Find,
         Row::OpenPopup,
@@ -239,7 +206,6 @@ pub fn test_rows() -> Vec<Row> {
     ]
 }
 
-/// Submenú de historial para la captura de pruebas.
 #[cfg(test)]
 pub fn test_history_rows() -> Vec<Row> {
     vec![
@@ -250,7 +216,6 @@ pub fn test_history_rows() -> Vec<Row> {
     ]
 }
 
-/// Submenú de «Consultas abiertas» para la captura de pruebas.
 #[cfg(test)]
 pub fn test_open_rows() -> Vec<Row> {
     vec![
@@ -265,7 +230,8 @@ fn row_id(row: &Row) -> usize {
     match row {
         Row::Capture { .. } => ID_CAPTURE,
         Row::Find => ID_FIND,
-        Row::History { .. } => 0, // se asigna por posición en `build`
+        Row::FullScreenSingle => ID_FULLSCREEN,
+        Row::History { .. } => 0,
         Row::Settings => ID_SETTINGS,
         Row::Autostart { .. } => ID_AUTOSTART,
         Row::Clear => ID_CLEAR,
@@ -283,7 +249,6 @@ unsafe fn insert(menu: HMENU, row: &Row, index: usize, id: usize, submenu: Optio
     let mut mi = MENUITEMINFOW {
         cbSize: size_of::<MENUITEMINFOW>() as u32,
         fMask: MIIM_TYPE | MIIM_ID | MIIM_DATA | MIIM_STATE,
-        // Separadores también owner-drawn, si no los pinta Windows en claro.
         fType: if matches!(row, Row::Separator) { MFT_SEPARATOR | MFT_OWNERDRAW } else { MFT_OWNERDRAW },
         wID: id as u32,
         dwItemData: index + 1,
@@ -323,15 +288,25 @@ fn apply_dark(menu: HMENU) {
     }
 }
 
-/// Construye los menús. `convs` ya está purgado y truncado por el llamante;
-/// `open_convs` son las consultas visibles, de la más reciente a la menos.
-pub fn build(owner: HWND, convs: &[Conversation], open_convs: &[Conversation], autostart: bool, hotkey: &str) -> (HMENU, HMENU, HMENU) {
+pub fn build(owner: HWND, convs: &[Conversation], open_convs: &[Conversation], autostart: bool, hotkey: &str) -> (HMENU, HMENU, HMENU, HMENU) {
     unsafe {
         MENU_DPI.set(cursor_dpi());
         let cfg = Config::load();
+        // Pantallas en cada apertura: una sola usa un renglón directo y dos
+        // o más abren un submenú, con la fila «todas» al final.
+        let monitors = crate::monitors::enumerate_monitors();
+        FULLSCREEN_MONITORS.with_borrow_mut(|v| *v = monitors.clone());
+        let mut full_rows: Vec<Row> = Vec::new();
+        if monitors.len() >= 2 {
+            for (i, mon) in monitors.iter().enumerate() {
+                full_rows.push(Row::FullScreenMonitor { number: i + 1, rect: mon.rect, primary: mon.primary });
+            }
+            full_rows.push(Row::AllScreens { count: monitors.len() });
+        }
         let main_rows = vec![
             Row::Header { model: cfg.model.clone(), vision: VisionState::from_config(&cfg) },
             Row::Capture { hotkey: hotkey.to_string() },
+            if monitors.len() >= 2 { Row::FullScreenPopup } else { Row::FullScreenSingle },
             Row::HistoryPopup,
             Row::Find,
             Row::OpenPopup,
@@ -363,51 +338,64 @@ pub fn build(owner: HWND, convs: &[Conversation], open_convs: &[Conversation], a
         }
         ROWS.with_borrow_mut(|r| {
             *r = main_rows.clone();
+            r.extend_from_slice(&full_rows);
             r.extend_from_slice(&sub_rows);
             r.extend_from_slice(&open_rows);
         });
-        let (Ok(m), Ok(sub), Ok(open)) = (CreatePopupMenu(), CreatePopupMenu(), CreatePopupMenu()) else {
+        let (Ok(m), Ok(full), Ok(sub), Ok(open)) = (CreatePopupMenu(), CreatePopupMenu(), CreatePopupMenu(), CreatePopupMenu()) else {
             clear();
-            return (HMENU::default(), HMENU::default(), HMENU::default());
+            return (HMENU::default(), HMENU::default(), HMENU::default(), HMENU::default());
         };
-        SUB_MENU.set(sub);
-        SUB_BASE.set(main_rows.len());
-        OPEN_MENU.set(open);
-        OPEN_BASE.set(main_rows.len() + sub_rows.len());
         apply_dark(m);
+        apply_dark(full);
         apply_dark(sub);
         apply_dark(open);
         let base = main_rows.len();
         for (i, row) in main_rows.iter().enumerate() {
             let sub_h = match row {
+                Row::FullScreenPopup => Some(full),
                 Row::HistoryPopup => Some(sub),
                 Row::OpenPopup => Some(open),
                 _ => None,
             };
             insert(m, row, i, row_id(row), sub_h);
         }
+        for (j, row) in full_rows.iter().enumerate() {
+            let id = match row {
+                Row::FullScreenMonitor { .. } => crate::monitors::fullscreen_id_for_monitor(monitors.len(), j).unwrap_or(0),
+                Row::AllScreens { .. } => crate::monitors::all_screens_id(monitors.len()).unwrap_or(0),
+                _ => row_id(row),
+            };
+            insert(full, row, base + j, id, None);
+        }
+        let sub_base = base + full_rows.len();
         for (j, row) in sub_rows.iter().enumerate() {
             let id = if matches!(row, Row::History { .. }) { ID_HISTORY + j } else { row_id(row) };
-            insert(sub, row, base + j, id, None);
+            insert(sub, row, sub_base + j, id, None);
         }
-        let open_base = base + sub_rows.len();
+        let open_base = sub_base + sub_rows.len();
         for (j, row) in open_rows.iter().enumerate() {
             let id = if matches!(row, Row::Open { .. }) { ID_OPEN + j } else { row_id(row) };
             insert(open, row, open_base + j, id, None);
         }
+        RANGES.with_borrow_mut(|r| {
+            *r = vec![
+                (m, 0, base),
+                (full, base, sub_base),
+                (sub, sub_base, open_base),
+                (open, open_base, base + full_rows.len() + sub_rows.len() + open_rows.len()),
+            ];
+        });
         let _ = owner;
-        (m, sub, open)
+        (m, full, sub, open)
     }
 }
 
-/// Libera los datos de las filas, el pincel de fondo y las fuentes (tras cerrar).
 pub fn clear() {
     ROWS.with_borrow_mut(|r| r.clear());
+    RANGES.with_borrow_mut(|r| r.clear());
+    FULLSCREEN_MONITORS.with_borrow_mut(|v| v.clear());
     MENU_DPI.set(0);
-    SUB_MENU.set(HMENU::default());
-    SUB_BASE.set(0);
-    OPEN_MENU.set(HMENU::default());
-    OPEN_BASE.set(0);
     clear_fonts();
     let b = BACK.get();
     if !b.0.is_null() {
@@ -418,10 +406,9 @@ pub fn clear() {
     }
 }
 
-/// Muestra el menú y devuelve el id elegido (0 si se cierra sin elegir).
 pub fn show(owner: HWND, convs: &[Conversation], open_convs: &[Conversation], autostart: bool, hotkey: &str) -> usize {
     unsafe {
-        let (m, sub, open) = build(owner, convs, open_convs, autostart, hotkey);
+        let (m, full, sub, open) = build(owner, convs, open_convs, autostart, hotkey);
         if m.0.is_null() {
             return 0;
         }
@@ -433,36 +420,41 @@ pub fn show(owner: HWND, convs: &[Conversation], open_convs: &[Conversation], au
         let id = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, 0, owner, None).0 as usize;
         MENU_OPEN.with(|c| c.set(false));
         CURRENT_MENU.with(|c| c.set(HMENU::default()));
+        // Se resuelve antes de `clear()`, que borra la lista de pantallas.
+        let choice = if id != 0 {
+            FULLSCREEN_MONITORS.with_borrow(|v| crate::monitors::resolve_fullscreen_id(id, v))
+        } else {
+            None
+        };
         let _ = DestroyMenu(m);
+        let _ = DestroyMenu(full);
         let _ = DestroyMenu(sub);
         let _ = DestroyMenu(open);
         clear();
+        if let Some(choice) = choice {
+            PENDING_FULLSCREEN.with_borrow_mut(|p| *p = Some(choice));
+        }
         id
     }
 }
 
-/// Ancho del texto con SU fuente seleccionada en el DC, restaurando la anterior.
 fn measure_text(dc: HDC, font: HFONT, s: &str) -> i32 {
     unsafe { theme::measure_text(dc, font, s) }
 }
 
-/// Alto del texto con su fuente (para los tests de geometría).
 #[cfg(test)]
 fn measure_text_height(dc: HDC, font: HFONT, s: &str) -> i32 {
     unsafe { theme::measure_size(dc, font, s).cy }
 }
 
-/// Rectángulo derecho de una fila con texto a la derecha (hora o atajo).
 fn right_rect(rc: &RECT, text_w: i32, dpi: u32) -> RECT {
     RECT { left: rc.right - text_w - scale(12, dpi), top: rc.top, right: rc.right - scale(12, dpi), bottom: rc.bottom }
 }
 
-/// Rectángulo izquierdo: termina donde empieza el derecho menos 12 px.
 fn left_rect(rc: &RECT, right: &RECT, dpi: u32) -> RECT {
     RECT { left: rc.left + scale(36, dpi), top: rc.top, right: right.left - scale(12, dpi), bottom: rc.bottom }
 }
 
-/// Medida de una fila en píxeles de `dpi` (sin ventana: DC de pantalla).
 pub fn measure(row: &Row, dpi: u32) -> (i32, i32) {
     let s = |v| scale(v, dpi);
     let h = match row {
@@ -484,6 +476,17 @@ pub fn measure(row: &Row, dpi: u32) -> (i32, i32) {
         Row::Capture { hotkey } => {
             total = s(36) + measure_text(dc, font, crate::i18n::t_current(crate::i18n::Key::SelectAreaRow)) + s(12) + measure_text(dc, small, hotkey) + s(12);
         }
+        Row::FullScreenPopup | Row::FullScreenSingle => {
+            total = (s(36) + measure_text(dc, font, crate::i18n::t_current(crate::i18n::Key::FullScreen)) + s(34)).max(s(220));
+        }
+        Row::FullScreenMonitor { number, rect, primary } => {
+            let mon = crate::monitors::Monitor { rect: *rect, primary: *primary };
+            total = s(36) + measure_text(dc, font, &crate::monitors::screen_label(*number, *primary)) + s(12) + measure_text(dc, small, &crate::monitors::resolution_text(&mon)) + s(12);
+        }
+        Row::AllScreens { count } => {
+            let key = if *count == 2 { crate::i18n::Key::BothScreens } else { crate::i18n::Key::AllScreens };
+            total = (s(36) + measure_text(dc, font, crate::i18n::t_current(key)) + s(12)).max(s(220));
+        }
         Row::HistoryPopup => {
             total = (s(36) + measure_text(dc, font, crate::i18n::t_current(crate::i18n::Key::HistoryTitle)) + s(34)).max(s(220));
         }
@@ -494,8 +497,6 @@ pub fn measure(row: &Row, dpi: u32) -> (i32, i32) {
             total = (s(36) + measure_text(dc, font, crate::i18n::t_current(crate::i18n::Key::FindEllipsis)) + s(12)).max(s(220));
         }
         Row::History { title, time } | Row::Open { title, time } => {
-            // Ancho total del historial limitado a ~420 px lógicos: el
-            // título se recorta con elipsis en el dibujo.
             total = s(36) + measure_text(dc, font, title) + s(12) + measure_text(dc, small, time) + s(12);
             total = total.min(s(420)).max(s(220));
         }
@@ -531,6 +532,7 @@ pub fn measure(row: &Row, dpi: u32) -> (i32, i32) {
 fn icon_for(row: &Row) -> char {
     match row {
         Row::Capture { .. } => '\u{e722}',
+        Row::FullScreenPopup | Row::FullScreenSingle | Row::FullScreenMonitor { .. } | Row::AllScreens { .. } => '\u{e722}',
         Row::HistoryPopup => '\u{e823}',
         Row::Find => '\u{e721}',
         Row::OpenPopup => '\u{e916}',
@@ -539,20 +541,16 @@ fn icon_for(row: &Row) -> char {
         Row::Clear => '\u{e74d}',
         Row::CloseAll => '\u{e74d}',
         Row::Exit => '\u{e7e8}',
-        // Filas del historial: conversación, no las tres barras.
         _ => '\u{e8bd}',
     }
 }
 
-/// Letra de acceso de las etiquetas fijas (para `&` y `WM_MENUCHAR`).
-/// Depende del idioma: las etiquetas no comparten siempre la inicial, y
-/// dentro de un menú las letras deben ser únicas (p. ej. en inglés
-/// «Settings…» usa T, no S, que ya es de «Select area»).
 fn access_key(row: &Row) -> Option<char> {
     use crate::i18n::LanguageCode;
     let lang = crate::i18n::current();
     match row {
         Row::Capture { .. } => Some('S'),
+        Row::FullScreenPopup | Row::FullScreenSingle => Some('P'),
         Row::HistoryPopup => Some('H'),
         Row::Find => Some(if lang == LanguageCode::En { 'R' } else { 'B' }),
         Row::OpenPopup => Some(if lang == LanguageCode::En { 'O' } else { 'C' }),
@@ -560,8 +558,6 @@ fn access_key(row: &Row) -> Option<char> {
         Row::Settings => Some(if lang == LanguageCode::En { 'T' } else { 'A' }),
         Row::Autostart { .. } => Some(if lang == LanguageCode::En { 'W' } else { 'I' }),
         Row::Clear => Some(if lang == LanguageCode::En { 'D' } else { 'B' }),
-        // «Sair» (gl) no tiene L y su S colisiona con «Seleccionar zona»:
-        // se usa la R; «Exit» (en) usa la E.
         Row::Exit => Some(match lang {
             LanguageCode::En => 'E',
             LanguageCode::Gl => 'r',
@@ -571,7 +567,6 @@ fn access_key(row: &Row) -> Option<char> {
     }
 }
 
-/// Inserta `&` antes de la primera aparición de la letra de acceso, si la hay.
 fn mnemonic(text: &str, key: Option<char>, underline: bool) -> String {
     if !underline {
         return text.to_string();
@@ -591,7 +586,6 @@ enum FontKind {
     Small12,
 }
 
-/// Un texto a dibujar: su rectángulo, su texto y su fuente.
 #[derive(Debug)]
 struct Spec {
     rc: RECT,
@@ -600,11 +594,9 @@ struct Spec {
     color: COLORREF,
     right: bool,
     underline: bool,
-    /// Recortar con elipsis si no cabe (ttítulos de historial).
     ellipsis: bool,
 }
 
-/// Geometría de los textos de una fila. La usan el dibujo y los tests.
 fn layout(dc: HDC, rc: &RECT, row: &Row, active: bool, dpi: u32, underline: bool) -> Vec<Spec> {
     let s = |v| scale(v, dpi);
     let (_font, small, _) = fonts(dpi);
@@ -616,7 +608,6 @@ fn layout(dc: HDC, rc: &RECT, row: &Row, active: bool, dpi: u32, underline: bool
             let mw = measure_text(dc, small, &model_text);
             let sub_top = rc.top + s(26);
             let label = RECT { left: rc.left + s(36) + mw + s(8), top: sub_top, right: rc.right - s(12), bottom: rc.bottom - s(4) };
-            // El modelo termina donde empieza el estado, menos 4 px de hueco.
             let model_rect = RECT { left: rc.left + s(36), top: sub_top, right: label.left - s(4), bottom: rc.bottom - s(4) };
             vec![
                 Spec { rc: title, text: "LocalCompanion".into(), font: FontKind::Bold13, color: theme::FG, right: false, underline: false, ellipsis: false },
@@ -654,6 +645,31 @@ fn layout(dc: HDC, rc: &RECT, row: &Row, active: bool, dpi: u32, underline: bool
                 Spec { rc: rr, text: hotkey.clone(), font: FontKind::Small12, color: theme::MUTED, right: true, underline: false, ellipsis: false },
             ]
         }
+        Row::FullScreenMonitor { number, rect, primary } => {
+            let mon = crate::monitors::Monitor { rect: *rect, primary: *primary };
+            let rr = right_rect(rc, measure_text(dc, small, &crate::monitors::resolution_text(&mon)), dpi);
+            vec![
+                Spec { rc: left_rect(rc, &rr, dpi), text: crate::monitors::screen_label(*number, *primary), font: FontKind::Bold13, color: theme::FG, right: false, underline: false, ellipsis: false },
+                Spec { rc: rr, text: crate::monitors::resolution_text(&mon), font: FontKind::Small12, color: theme::MUTED, right: true, underline: false, ellipsis: false },
+            ]
+        }
+        Row::FullScreenPopup | Row::FullScreenSingle | Row::AllScreens { .. } => {
+            let key = match row {
+                Row::AllScreens { count } if *count == 2 => crate::i18n::Key::BothScreens,
+                Row::AllScreens { .. } => crate::i18n::Key::AllScreens,
+                _ => crate::i18n::Key::FullScreen,
+            };
+            let right = if matches!(row, Row::FullScreenPopup) { rc.right - s(34) } else { rc.right - s(12) };
+            vec![Spec {
+                rc: RECT { left: rc.left + s(36), top: rc.top, right, bottom: rc.bottom },
+                text: mnemonic(crate::i18n::t_current(key), access_key(row), underline),
+                font: FontKind::Bold13,
+                color: theme::FG,
+                right: false,
+                underline,
+                ellipsis: false,
+            }]
+        }
         _ => {
             let label = match row {
                 Row::HistoryPopup => crate::i18n::t_current(crate::i18n::Key::HistoryTitle),
@@ -684,7 +700,6 @@ fn layout(dc: HDC, rc: &RECT, row: &Row, active: bool, dpi: u32, underline: bool
     }
 }
 
-/// Dibuja una fila. Misma función en `WM_DRAWITEM` y en las capturas de pruebas.
 pub unsafe fn draw(dc: HDC, rc: &RECT, row: &Row, active: bool, dpi: u32, underline: bool) {
     let s = |v| scale(v, dpi);
     let (font, small, ifont) = fonts(dpi);
@@ -694,8 +709,6 @@ pub unsafe fn draw(dc: HDC, rc: &RECT, row: &Row, active: bool, dpi: u32, underl
         theme::fill_rect_color(dc, &line, theme::BORDER);
         return;
     }
-    // Primero todo el fondo con PANEL, luego el redondeado: sin restos
-    // en las esquinas. La cabecera y el vacío no se resaltan.
     theme::fill_rect_color(dc, rc, theme::PANEL);
     let active = active && !is_disabled(row);
     if active {
@@ -728,7 +741,7 @@ pub unsafe fn draw(dc: HDC, rc: &RECT, row: &Row, active: bool, dpi: u32, underl
         }
         theme::text(dc, f, &spec.text, &spec.rc, spec.color, flags);
     }
-    if matches!(row, Row::HistoryPopup | Row::OpenPopup) {
+    if matches!(row, Row::HistoryPopup | Row::OpenPopup | Row::FullScreenPopup) {
         let tr = RECT { left: rc.right - s(22), top: rc.top, right: rc.right - s(10), bottom: rc.bottom };
         theme::text(dc, small, "▸", &tr, theme::MUTED, DT_SINGLELINE | DT_RIGHT | DT_VCENTER | DT_NOPREFIX);
         // Zona de la flecha: que nada más (ni la flecha del sistema) se
@@ -738,7 +751,6 @@ pub unsafe fn draw(dc: HDC, rc: &RECT, row: &Row, active: bool, dpi: u32, underl
     if let Row::Autostart { on } = row {
         if *on {
             let tr = RECT { left: rc.right - s(22), top: rc.top, right: rc.right - s(10), bottom: rc.bottom };
-            // CheckMark: las demás marcas (p. ej. E73A) traen rayas arriba y abajo.
             theme::glyph(dc, ifont, '\u{e73e}', &tr, theme::SUCCESS);
         }
     }
@@ -754,16 +766,12 @@ pub unsafe fn measure_item(mi: &mut MEASUREITEMSTRUCT) {
 
 pub unsafe fn draw_item(di: &DRAWITEMSTRUCT) {
     if let Some(row) = di.itemData.checked_sub(1).and_then(|i| rows().get(i).cloned()) {
-        // El ppp es el fijado al abrir; di.hwndItem es un HMENU, no una ventana.
         let active = theme::item_active(di);
         let underline = di.itemState.0 & ODS_NOACCEL.0 == 0;
         draw(di.hDC, &di.rcItem, &row, active, menu_dpi(), underline);
     }
 }
 
-/// `WM_MENUCHAR`: teclas de acceso. Devuelve el `LRESULT` a enviar, o 0 para
-/// dejar que Windows lo gestione.
-///
 /// El carácter va en LOWORD(wParam) y `lParam` es el `HMENU` donde se ha
 /// pulsado. `MNC_EXECUTE`/`MNC_SELECT` devuelven la POSICIÓN del elemento
 /// en ese menú, no su id.
@@ -771,39 +779,19 @@ pub fn menu_char(wp: WPARAM, lp: LPARAM) -> LRESULT {
     if lp.0 == 0 {
         return LRESULT(0);
     }
-    let ch = (wp.0 & 0xffff) as u8;
-    let key = match ch as char {
-        's' | 'S' => Some('S'),
-        'h' | 'H' => Some('H'),
-        'a' | 'A' => Some('A'),
-        'i' | 'I' => Some('I'),
-        'b' | 'B' => Some('B'),
-        'l' | 'L' => Some('L'),
-        'c' | 'C' => Some('C'),
-        'o' | 'O' => Some('O'),
-        'p' | 'P' => Some('P'),
-        _ => None,
-    };
-    let Some(key) = key else { return LRESULT(0) };
+    let Some(ch) = char::from_u32((wp.0 & 0xffff) as u32) else { return LRESULT(0) };
     let all = rows();
-    let (base, end) = if !SUB_MENU.get().0.is_null() && lp.0 == SUB_MENU.get().0 as isize {
-        (SUB_BASE.get(), OPEN_BASE.get())
-    } else if !OPEN_MENU.get().0.is_null() && lp.0 == OPEN_MENU.get().0 as isize {
-        (OPEN_BASE.get(), all.len())
-    } else {
-        (0, SUB_BASE.get())
+    let Some((base, end)) = RANGES.with_borrow(|r| r.iter().find(|(h, _, _)| h.0 as isize == lp.0).map(|(_, b, e)| (*b, *e))) else {
+        return LRESULT(0);
     };
     for (offset, row) in all.iter().enumerate().skip(base).take(end.saturating_sub(base)) {
-        if access_key(row) == Some(key) {
+        if access_key(row).is_some_and(|key| key.eq_ignore_ascii_case(&ch)) {
             return LRESULT(((MNC_EXECUTE << 16) | (offset - base) as u32) as isize);
         }
     }
     LRESULT(0)
 }
 
-/// Dibuja una lista de filas en una imagen de memoria y la guarda como PNG.
-/// Solo para la prueba `#[ignore]` de capturas. Todas las filas usan el
-/// ancho total; `highlight` marca la fila resaltada, si la hay.
 #[cfg(test)]
 pub(crate) fn render_png(rows: &[Row], dpi: u32, path: &std::path::Path, highlight: Option<usize>) {
     let s = |v| scale(v, dpi);
@@ -833,7 +821,6 @@ pub(crate) fn render_png(rows: &[Row], dpi: u32, path: &std::path::Path, highlig
         let _ = DeleteObject(bmp);
         let _ = DeleteDC(dc);
     }
-    // BGRA -> RGBA, con alfa opaco (GetDIBits/DIBSection no lo rellenan).
     for px in bits.as_chunks_mut::<4>().0 {
         px.swap(0, 2);
         px[3] = 255;
@@ -855,8 +842,6 @@ mod tests {
 
     #[test]
     fn vision_label_no_hace_red() {
-        // Español fijado y con el lock de datos: otros tests cambian el
-        // idioma global en paralelo.
         let _lock = crate::config::TEST_DATA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         crate::i18n::set_from_config_value("es");
         assert_eq!(VisionState::Yes.label(), "Con visión");
@@ -864,13 +849,11 @@ mod tests {
         assert_eq!(VisionState::Unknown.label(), "Visión sin confirmar");
         assert_eq!(VisionState::DeclaredTextOnly.label(), "Visión sin confirmar");
         assert_eq!(VisionState::Off.label(), "Envío de imagen desactivado");
-        // Verde = sí, ámbar = no, gris = sin confirmar.
         assert_eq!(VisionState::Yes.color(), theme::SUCCESS);
         assert_eq!(VisionState::No.color(), theme::WARN);
         assert_eq!(VisionState::Unknown.color(), theme::MUTED);
         assert_eq!(VisionState::DeclaredTextOnly.color(), theme::MUTED);
         assert_eq!(VisionState::Off.color(), theme::MUTED);
-        // Envío desactivado: Off por encima de lo comprobado.
         let mut cfg = Config { use_vision: false, endpoint: "http://127.0.0.1:9931/v1".into(), model: "m".into(), ..Default::default() };
         cfg.vision_checked.insert("http://127.0.0.1:9931/v1|m".into(), true);
         assert_eq!(VisionState::from_config(&cfg), VisionState::Off);
@@ -906,29 +889,44 @@ mod tests {
             *r = test_rows();
             r.extend_from_slice(&test_history_rows());
         });
-        SUB_BASE.set(test_rows().len());
-        OPEN_BASE.set(test_rows().len() + test_history_rows().len());
+        RANGES.with_borrow_mut(|r| {
+            *r = vec![
+                (HMENU(0x1111 as *mut _), 0, test_rows().len()),
+                (HMENU(0x2222 as *mut _), test_rows().len(), test_rows().len() + test_history_rows().len()),
+            ];
+        });
         let main = HMENU(0x1111 as *mut _);
         let sub = HMENU(0x2222 as *mut _);
-        SUB_MENU.set(sub);
-        // S = «Seleccionar zona»: posición 1 del menú principal (id 1).
         assert_eq!(menu_char(WPARAM('s' as usize), LPARAM(main.0 as isize)), LRESULT(((MNC_EXECUTE << 16) | 1) as isize));
-        // H = «Historial»: posición 2 del menú principal (su id es 0).
-        assert_eq!(menu_char(WPARAM('h' as usize), LPARAM(main.0 as isize)), LRESULT(((MNC_EXECUTE << 16) | 2) as isize));
-        // B = «Buscar en el historial…» (id 7) en la posición 3 del menú principal.
-        assert_eq!(menu_char(WPARAM('b' as usize), LPARAM(main.0 as isize)), LRESULT(((MNC_EXECUTE << 16) | 3) as isize));
-        // C = «Consultas abiertas»: posición 4 del menú principal.
-        assert_eq!(menu_char(WPARAM('c' as usize), LPARAM(main.0 as isize)), LRESULT(((MNC_EXECUTE << 16) | 4) as isize));
-        // A = «Ajustes…» (id 2) en la posición 6; I = «Iniciar con Windows» (id 3) en la 7.
-        assert_eq!(menu_char(WPARAM('a' as usize), LPARAM(main.0 as isize)), LRESULT(((MNC_EXECUTE << 16) | 6) as isize));
-        assert_eq!(menu_char(WPARAM('i' as usize), LPARAM(main.0 as isize)), LRESULT(((MNC_EXECUTE << 16) | 7) as isize));
-        // L = «Salir» (id 5) en la posición 9.
-        assert_eq!(menu_char(WPARAM('l' as usize), LPARAM(main.0 as isize)), LRESULT(((MNC_EXECUTE << 16) | 9) as isize));
-        // B = «Borrar historial…» (id 4) en la posición 3 del submenú.
+        assert_eq!(menu_char(WPARAM('p' as usize), LPARAM(main.0 as isize)), LRESULT(((MNC_EXECUTE << 16) | 2) as isize));
+        assert_eq!(menu_char(WPARAM('h' as usize), LPARAM(main.0 as isize)), LRESULT(((MNC_EXECUTE << 16) | 3) as isize));
+        assert_eq!(menu_char(WPARAM('b' as usize), LPARAM(main.0 as isize)), LRESULT(((MNC_EXECUTE << 16) | 4) as isize));
+        assert_eq!(menu_char(WPARAM('c' as usize), LPARAM(main.0 as isize)), LRESULT(((MNC_EXECUTE << 16) | 5) as isize));
+        assert_eq!(menu_char(WPARAM('a' as usize), LPARAM(main.0 as isize)), LRESULT(((MNC_EXECUTE << 16) | 7) as isize));
+        assert_eq!(menu_char(WPARAM('i' as usize), LPARAM(main.0 as isize)), LRESULT(((MNC_EXECUTE << 16) | 8) as isize));
+        assert_eq!(menu_char(WPARAM('l' as usize), LPARAM(main.0 as isize)), LRESULT(((MNC_EXECUTE << 16) | 10) as isize));
         assert_eq!(menu_char(WPARAM('b' as usize), LPARAM(sub.0 as isize)), LRESULT(((MNC_EXECUTE << 16) | 3) as isize));
-        // Letra sin acceso o menú sin registrar: se deja a Windows.
         assert_eq!(menu_char(WPARAM('z' as usize), LPARAM(main.0 as isize)), LRESULT(0));
         assert_eq!(menu_char(WPARAM('h' as usize), LPARAM(0)), LRESULT(0));
+        clear();
+    }
+
+    #[test]
+    fn menu_char_atiende_toda_tecla_de_acceso_en_cada_idioma() {
+        let _lock = crate::config::TEST_DATA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        ROWS.with_borrow_mut(|r| *r = test_rows());
+        RANGES.with_borrow_mut(|r| *r = vec![(HMENU(0x1111 as *mut _), 0, test_rows().len())]);
+        for lang in ["es", "en", "gl"] {
+            crate::i18n::set_from_config_value(lang);
+            for row in test_rows() {
+                let Some(key) = access_key(&row) else { continue };
+                for ch in [key.to_ascii_lowercase(), key.to_ascii_uppercase()] {
+                    let result = menu_char(WPARAM(ch as usize), LPARAM(0x1111));
+                    assert_eq!((result.0 as u32) >> 16, MNC_EXECUTE, "{lang}/{ch}");
+                }
+            }
+        }
+        crate::i18n::set_from_config_value("es");
         clear();
     }
 
@@ -952,7 +950,6 @@ mod tests {
 
     #[test]
     fn draw_item_con_drawitemstruct_de_windows() {
-        // Como el que envía Windows: CtlType ODT_MENU y hwndItem = HMENU.
         ROWS.with_borrow_mut(|r| *r = test_rows());
         MENU_DPI.set(96);
         let (_w, h) = measure(&test_rows()[1], 96);
@@ -966,18 +963,17 @@ mod tests {
         };
         let di = DRAWITEMSTRUCT {
             CtlType: ODT_MENU,
-            hwndItem: HWND(0x3333 as *mut _), // Un HMENU real: GetDpiForWindow devolvería 0
+            hwndItem: HWND(0x3333 as *mut _),
             hDC: dc,
             rcItem: RECT { left: 0, top: 0, right: 320, bottom: h },
             itemID: 0,
             itemAction: ODA_DRAWENTIRE,
             itemState: ODS_SELECTED,
-            itemData: 2, // fila 1: Capture
+            itemData: 2,
             ..Default::default()
         };
         unsafe { draw_item(&di) };
         let center = unsafe { std::slice::from_raw_parts(bits_ptr as *const u8, (320 * h * 4) as usize) }[((h / 2 * 320 + 160) * 4) as usize..((h / 2 * 320 + 160) * 4 + 3) as usize].to_vec();
-        // El centro de la fila resaltada es SELECTED (COLORREF 0x353130 -> BGRA 35 31 30).
         assert_eq!(center, vec![0x35, 0x31, 0x30], "draw_item no pintó el resaltado");
         unsafe {
             let _ = DeleteObject(bmp);
@@ -988,8 +984,6 @@ mod tests {
 
     #[test]
     fn geometria_textos_menu_sin_solapes() {
-        // El idioma es global: se serializa con `TEST_DATA_LOCK` para no
-        // cambiarlo bajo los pies de los tests de llm/search/settings.
         let _lock = crate::config::TEST_DATA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         for lang in ["es", "en", "gl"] {
             crate::i18n::set_from_config_value(lang);
@@ -1019,8 +1013,6 @@ mod tests {
                     };
                     let tw = measure_text(dc, f, &text);
                     let th = measure_text_height(dc, f, &text);
-                    // Con elipsis el dibujo recorta: el texto completo puede
-                    // ser más ancho que el rectángulo (el historial, a 420).
                     if !a.ellipsis {
                         assert!(tw <= a.rc.right - a.rc.left, "dpi {dpi} {row:?}: «{text}» {tw} > rect {} (w={w}, h={h})", a.rc.right - a.rc.left);
                     }
@@ -1030,7 +1022,6 @@ mod tests {
                         assert!(!overlap, "dpi {dpi} {row:?}: textos solapados {a:?} y {b:?}");
                     }
                 }
-                // Capture e History: el izquierdo termina donde empieza el derecho menos 12.
                 if let [left, right] = specs.as_slice() {
                     assert!(left.rc.right <= right.rc.left - s(12), "dpi {dpi} {row:?}: izquierdo {} > derecho {} - 12", left.rc.right, right.rc.left);
                 }
@@ -1038,7 +1029,6 @@ mod tests {
                     let _ = DeleteDC(dc);
                 }
             }
-            // El historial se limita a unos 420 px lógicos.
             let (w, _) = measure(&test_history_rows()[0], dpi);
             assert!(w <= s(420), "dpi {dpi}: historial {w} > 420 lógicos");
     }
@@ -1061,9 +1051,9 @@ mod tests {
     fn mnemonicos_unicos_por_menu_e_idioma() {
         let _lock = crate::config::TEST_DATA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         use crate::i18n::Key;
-        // (fila, etiqueta) de las filas fijas de cada menú.
-        let main: [(Row, Key); 7] = [
+        let main: [(Row, Key); 8] = [
             (Row::Capture { hotkey: String::new() }, Key::SelectAreaRow),
+            (Row::FullScreenSingle, Key::FullScreen),
             (Row::HistoryPopup, Key::HistoryTitle),
             (Row::Find, Key::FindEllipsis),
             (Row::OpenPopup, Key::OpenTitle),
@@ -1094,8 +1084,6 @@ mod tests {
     #[ignore = "genera PNG de las capturas de interfaz en target/ui/<idioma>"]
     #[test]
     fn menu_screenshots() {
-        // El idioma es global: serializa como los demás tests de
-        // capturas para no pisar el idioma de otro en paralelo.
         let _lock = crate::config::TEST_DATA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         for lang in ["es", "en", "gl"] {
             crate::i18n::set_from_config_value(lang);

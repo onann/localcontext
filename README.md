@@ -56,7 +56,7 @@ There is no prebuilt binary yet: build it from source.
 
    Without `--mmproj` the model is text-only and OCR is used. In Settings → Model, set the address (default `http://127.0.0.1:9931/v1`) and the model name. Vision is not taken on trust from the server: the first capture probes it and remembers the result, and OCR is used when the model does not see images.
 
-3. **Capture.** Press `Ctrl+Shift+Space`, drag a rectangle and release. The app appears in the system tray.
+3. **Capture.** Press `Ctrl+Shift+Space`, drag a rectangle and release. The app appears in the system tray. From the tray menu, **Capture full screen** captures a whole screen without dragging: pick one screen, or all of them when there are several.
 
 ## Several consultations
 

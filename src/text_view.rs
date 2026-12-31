@@ -1,8 +1,3 @@
-//! Vista «Seleccionar texto»: RichEdit de solo lectura con el OCR de
-//! Windows primero y, debajo, la lectura de la IA. El estado es puro
-//! (sin ventanas) para probarlo sin interfaz; el render conserva la
-//! selección y el desplazamiento al añadir la lectura de la IA.
-
 use crate::{i18n, llm::TextEvent, theme, util::*};
 use windows::{
     Win32::{
@@ -12,7 +7,6 @@ use windows::{
     },
 };
 
-/// Estado del OCR de la vista.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OcrState {
     Pending,
@@ -20,18 +14,14 @@ pub enum OcrState {
     Failed,
 }
 
-/// Estado de la lectura de la IA.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AiState {
-    /// Sin lectura de IA (sin visión o `use_vision` apagado).
     Idle,
-    /// Comprobando si el modelo ve (declarado solo texto).
     Checking,
     Pending,
     Streaming(String),
     Done(String),
     DoneIncomplete(String),
-    /// Parado por el usuario: se conserva lo escrito.
     Stopped(String),
     NoText,
     Failed,
@@ -39,18 +29,13 @@ pub enum AiState {
 
 #[derive(Clone, Debug)]
 pub struct State {
-    /// Generación de la captura: resultados de otra se descartan.
     gen: usize,
     ocr: OcrState,
     ai: AiState,
-    /// Modelo que se sabe que ve con el envío apagado: se sugiere
-    /// activarlo bajo el OCR. `None` si no se sabe o no ve.
     vision_off_model: Option<String>,
-    /// El modelo no ve: aviso de que el texto pequeño puede no salir.
     no_vision_note: bool,
 }
 
-/// Tipo de un segmento: cuerpo leído, rótulo de origen o nota.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SegmentKind {
     Body,
@@ -58,8 +43,6 @@ pub enum SegmentKind {
     Note,
 }
 
-/// Fragmento del render con su tipo, para darle formato en el RichEdit
-/// sin interpretar el texto leído: solo se le aplica color y negrita.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Segment {
     pub kind: SegmentKind,
@@ -86,9 +69,6 @@ impl State {
         Self { gen, ocr: OcrState::Pending, ai, vision_off_model, no_vision_note }
     }
 
-    /// Resultado de la sonda de visión de la vista de texto:
-    /// `Some(true)`/`Some(false)` si está comprobado, `None` si error o
-    /// cancelada (entonces se intenta la IA). `false` solo se descarta.
     pub fn apply_vision_probe(&mut self, gen: usize, result: Option<bool>) -> bool {
         if gen != self.gen {
             return false;
@@ -112,12 +92,10 @@ impl State {
         matches!(self.ai, AiState::Pending)
     }
 
-    /// Lectura de la IA en curso: mientras tanto se ofrece «Parar».
     pub fn is_busy(&self) -> bool {
         matches!(self.ai, AiState::Checking | AiState::Pending | AiState::Streaming(_))
     }
 
-    /// Detiene la lectura conservando lo escrito y descarta el resto.
     pub fn stop_ai(&mut self) {
         match &self.ai {
             AiState::Streaming(t) => self.ai = AiState::Stopped(t.clone()),
@@ -126,13 +104,10 @@ impl State {
         }
     }
 
-    /// Botón «Activar»: envío apagado y modelo que se sabe que ve,
-    /// sin lectura de IA en curso.
     pub fn show_activate(&self) -> bool {
         self.vision_off_model.is_some() && matches!(self.ai, AiState::Idle)
     }
 
-    /// Aplica el OCR de la captura. `false` si es de otra generación.
     pub fn apply_ocr(&mut self, gen: usize, result: Result<String, String>) -> bool {
         if gen != self.gen {
             return false;
@@ -144,7 +119,6 @@ impl State {
         true
     }
 
-    /// Aplica un evento de la IA. `false` si es de otra generación.
     pub fn apply_event(&mut self, gen: usize, event: TextEvent) -> bool {
         if gen != self.gen {
             return false;
@@ -168,8 +142,6 @@ impl State {
         true
     }
 
-    /// Si la lectura de la IA está terminada bien, su texto; si no, el
-    /// OCR; si no, `None`. Sin rótulos ni notas.
     pub fn copy_all_text(&self) -> Option<String> {
         if let AiState::Done(t) | AiState::DoneIncomplete(t) | AiState::Stopped(t) = &self.ai {
             if !t.trim().is_empty() {
@@ -184,16 +156,11 @@ impl State {
         None
     }
 
-    /// Texto plano unido por `\n\n`, solo para las aserciones de
-    /// los tests (la producción formatea los segmentos).
     #[cfg(test)]
     pub fn render_text(&self) -> String {
         self.render_segments().iter().map(|s| s.text.as_str()).collect::<Vec<_>>().join("\n\n")
     }
 
-    /// Segmentos con su tipo para el formato del RichEdit: cuerpo en el
-    /// color del tema, rótulos en acento y negrita, notas en `MUTED`.
-    /// El texto leído se inserta tal cual: solo se le aplica formato.
     pub fn render_segments(&self) -> Vec<Segment> {
         let mut out: Vec<Segment> = Vec::new();
         let ocr = match &self.ocr {
@@ -208,11 +175,12 @@ impl State {
         if let Some(o) = &ocr {
             out.push(Segment::new(SegmentKind::Label, i18n::t_current(i18n::Key::TextOcrLabel)));
             out.push(Segment::new(SegmentKind::Body, o));
-        } else if !matches!(self.ocr, OcrState::Pending) && self.ai_is_terminal() && self.ai_text().is_none() {
-            // Sin OCR ni lectura de IA que esperar: mensaje claro.
-            if !matches!(self.ai, AiState::Failed) {
-                out.push(Segment::new(SegmentKind::Note, i18n::t_current(i18n::Key::TextNoText)));
-            }
+        } else if !matches!(self.ocr, OcrState::Pending)
+            && self.ai_is_terminal()
+            && self.ai_text().is_none()
+            && !matches!(self.ai, AiState::Failed)
+        {
+            out.push(Segment::new(SegmentKind::Note, i18n::t_current(i18n::Key::TextNoText)));
         }
         if self.ai_requested() && !ai_duplicate {
             match &self.ai {
@@ -238,7 +206,6 @@ impl State {
             }
         }
         if out.is_empty() && matches!(self.ocr, OcrState::Pending) {
-            // Aún no hay nada: si la IA ya va, su aviso; si no, vacío.
             if matches!(self.ai, AiState::Checking) {
                 out.push(Segment::new(SegmentKind::Note, i18n::t_current(i18n::Key::CheckingVision)));
             } else if matches!(self.ai, AiState::Pending) {
@@ -246,7 +213,6 @@ impl State {
             }
         }
         if let Some(model) = &self.vision_off_model {
-            // Con «Activar» visible no se manda a Ajustes: se pulsa ahí.
             let text = if self.show_activate() {
                 i18n::t_current(i18n::Key::TextVisionOffActivate).replace("{}", model)
             } else {
@@ -276,28 +242,19 @@ impl State {
     }
 }
 
-/// Igualdad salvo espacios: las rachas de blancos valen como uno.
 fn same_text(a: &str, b: &str) -> bool {
     let norm = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
     norm(a) == norm(b)
 }
 
-// ---------- Disposición ----------
-
-/// Ancho del texto solo, con la fuente pequeña de los botones
-/// owner-drawn. `None` si no se pudo medir (sin DC).
 fn text_width_measured(text: &str, dpi: u32) -> Option<i32> {
     theme::text_width_with_font(12, dpi, false, text)
 }
 
-/// Ancho medido con la fuente pequeña de los botones owner-drawn.
 pub fn button_width(text: &str, dpi: u32) -> i32 {
     text_width_measured(text, dpi).map_or_else(|| scale(80, dpi), |w| w + scale(16, dpi))
 }
 
-/// Ancho del grupo «texto + hueco + icono» de «Parar»: hueco `s(8)`
-/// y cuadrado de `s(10)`. El botón entero mide el grupo más `s(8)`
-/// de relleno a cada lado.
 pub fn stop_content_width(text_w: i32, dpi: u32) -> i32 {
     text_w + scale(8, dpi) + scale(10, dpi)
 }
@@ -306,9 +263,6 @@ pub fn stop_button_width(text: &str, dpi: u32) -> i32 {
     text_width_measured(text, dpi).map_or_else(|| scale(80, dpi), |w| stop_content_width(w, dpi) + 2 * scale(8, dpi))
 }
 
-/// Rectángulos del grupo de «Parar» centrado juntos en `r`: el texto
-/// y, tras el hueco, el cuadrado. Sin solape: el texto acaba `s(8)`
-/// antes de que empiece el icono.
 pub fn stop_group_rect(r: RECT, text_w: i32, dpi: u32) -> (RECT, RECT) {
     let content = stop_content_width(text_w, dpi);
     let left = r.left + ((r.right - r.left - content) / 2).max(0);
@@ -322,9 +276,6 @@ pub fn stop_group_rect(r: RECT, text_w: i32, dpi: u32) -> (RECT, RECT) {
     (RECT { left, top: r.top, right: left + text_w, bottom: r.bottom }, icon)
 }
 
-/// Vista de texto: «Volver» a la izquierda, «Activar» junto a ella
-/// si hay, «Copiar todo» a la derecha; la vista ocupa el resto. Con
-/// error en curso, la vista baja para dejar una línea fuera del texto.
 pub fn text_layout(
     client: RECT,
     dpi: u32,
@@ -364,9 +315,6 @@ pub fn text_layout_measured(client: RECT, dpi: u32, activate: bool, show_error: 
     text_layout(client, dpi, back_w, copy_w, activate_w, show_error)
 }
 
-// ---------- RichEdit plano ----------
-
-/// Texto actual del RichEdit, con saltos `\n` (sin el `\r` de CRLF).
 pub fn plain_text(view: HWND) -> String {
     let end = crate::chat::text_end_raw_pub(view);
     if end <= 0 {
@@ -379,13 +327,9 @@ pub fn plain_text(view: HWND) -> String {
     };
     send(view, EM_GETTEXTRANGE, 0, &tr as *const _ as isize);
     let stop = buf.iter().position(|&u| u == 0).unwrap_or(buf.len());
-    String::from_utf16_lossy(&buf[..stop]).replace("\r\n", "\n")
+    normalized_segment_text(&String::from_utf16_lossy(&buf[..stop]))
 }
 
-/// Formato de un segmento: fuente del tema (`Segoe UI`) a 200 twips
-/// (10 pt, como el cuerpo de la conversación en `\fs20`), cuerpo en
-/// `FG`, rótulos en acento y negrita, notas en `MUTED`. Sin fondo
-/// propio: el fondo de selección del control queda intacto.
 fn charformat(kind: SegmentKind) -> CHARFORMAT2W {
     let mut cf = CHARFORMAT2W::default();
     cf.Base.cbSize = std::mem::size_of::<CHARFORMAT2W>() as u32;
@@ -403,8 +347,6 @@ fn charformat(kind: SegmentKind) -> CHARFORMAT2W {
     cf
 }
 
-/// Texto de un segmento en las unidades del control: cada salto
-/// (`\r\n`, `\r` o `\n`) es un único carácter, no dos.
 fn normalized_segment_text(text: &str) -> String {
     text.replace("\r\n", "\n").replace('\r', "\n")
 }
@@ -419,10 +361,6 @@ fn normalized_segments(segments: &[Segment]) -> Vec<Segment> {
         .collect()
 }
 
-/// Rangos de caracteres del texto unido con `\n\n`: en UTF-16, un
-/// salto vale una unidad dentro de los segmentos y el separador
-/// vale dos. Contar el salto como dos desplazaba cada segmento
-/// siguiente y el formato caía sobre los caracteres vecinos.
 fn segment_ranges(segments: &[Segment]) -> Vec<(SegmentKind, CHARRANGE)> {
     let mut out = Vec::with_capacity(segments.len());
     let mut start = 0;
@@ -434,18 +372,12 @@ fn segment_ranges(segments: &[Segment]) -> Vec<(SegmentKind, CHARRANGE)> {
     out
 }
 
-/// Aplica el formato por defecto (cuerpo) a todo el contenido, sin
-/// tocar el texto: al crear la vista y tras cada sustitución.
 pub fn apply_default_charformat(view: HWND) {
     let cf = charformat(SegmentKind::Body);
     send(view, EM_SETCHARFORMAT, SCF_DEFAULT as usize, &cf as *const _ as isize);
     send(view, EM_SETCHARFORMAT, SCF_ALL as usize, &cf as *const _ as isize);
 }
 
-/// Sustituye todo el texto por segmentos con su formato sin mover la
-/// selección ni el desplazamiento: se guardan antes y se restauran
-/// después, acotados a la nueva longitud. Sin cambios, no toca el
-/// control (el formato ya aplicado se mantiene).
 pub fn set_segments_preserving(view: HWND, segments: &[Segment]) {
     let normalized = normalized_segments(segments);
     let text = normalized.iter().map(|s| s.text.as_str()).collect::<Vec<_>>().join("\n\n");
@@ -480,8 +412,6 @@ pub fn set_segments_preserving(view: HWND, segments: &[Segment]) {
     }
 }
 
-/// Formato efectivo del primer carácter del rango, con `SCF_SELECTION`:
-/// solo para el test de contraste.
 #[cfg(test)]
 pub(crate) fn charformat_at(view: HWND, range: CHARRANGE) -> CHARFORMAT2W {
     let mut cf = CHARFORMAT2W::default();
@@ -492,9 +422,6 @@ pub(crate) fn charformat_at(view: HWND, range: CHARRANGE) -> CHARFORMAT2W {
 }
 
 
-/// Pone el texto en el portapapeles como `CF_UNICODETEXT`.
-/// `Err` con el mensaje del sistema si el portapapeles no se abre
-/// o el bloque no se puede asignar, bloquear o entregar.
 pub fn set_clipboard_text(text: &str) -> Result<(), String> {
     let w = wide(text);
     unsafe {
@@ -512,7 +439,7 @@ pub fn set_clipboard_text(text: &str) -> Result<(), String> {
                 } else {
                     std::ptr::copy_nonoverlapping(w.as_ptr(), ptr, w.len());
                     let _ = GlobalUnlock(handle);
-                    SetClipboardData(13, HANDLE(handle.0)).map_err(|e| e.message()).map(|_| ())
+                    SetClipboardData(windows::Win32::System::Ole::CF_UNICODETEXT.0 as u32, HANDLE(handle.0)).map_err(|e| e.message()).map(|_| ())
                 }
             }
             Err(e) => Err(e.message()),
@@ -535,7 +462,6 @@ mod tests {
         let mut s = state(true);
         assert!(s.apply_ocr(1, Ok("Hola\nMundo".into())));
         assert!(s.apply_event(1, TextEvent::Done("Hola Mundo".into())));
-        // Salvo espacios son lo mismo: solo una (la de Windows).
         let txt = s.render_text();
         assert!(txt.contains("OCR de Windows"));
         assert!(!txt.contains("Lectura de la IA"));
@@ -569,10 +495,8 @@ mod tests {
                 assert_eq!(icon.right - icon.left, scale(10, dpi));
                 assert!(text_r.right <= icon.left, "{lang:?} dpi {dpi}: solape texto/icono");
                 assert!(text_r.left >= r.left && icon.right <= r.right);
-                // Centrados juntos: huecos izquierdo y derecho casi iguales.
                 let (margin_l, margin_r) = (text_r.left - r.left, r.right - icon.right);
                 assert!((margin_l - margin_r).abs() <= 1, "{lang:?} dpi {dpi}: grupo no centrado ({margin_l} vs {margin_r})");
-                // Icono centrado verticalmente.
                 assert!(((icon.top + icon.bottom) - (r.top + r.bottom)).abs() <= 1);
             }
         }
@@ -620,10 +544,8 @@ mod tests {
         assert!(!s.is_busy());
         assert!(s.render_text().contains("parcial"), "{}", s.render_text());
         assert!(s.render_text().contains("ocr"), "{}", s.render_text());
-        // Marcada como detenida, sin «Lendo…» ni «Lendo coa IA…».
         assert!(s.render_text().to_lowercase().contains("deten") || s.render_text().contains("stopped"), "{}", s.render_text());
         assert_eq!(s.copy_all_text(), Some("parcial".to_string()));
-        // Un evento tardío de la generación vieja no revive la lectura.
         assert!(s.apply_event(1, TextEvent::Delta("viejo".into())));
         assert!(!s.render_text().contains("viejo"));
     }
@@ -633,7 +555,6 @@ mod tests {
         let mut s = State::new(1, false, Some("mi-modelo".into()), false);
         s.apply_ocr(1, Ok("texto".into()));
         assert!(s.render_text().contains("mi-modelo"));
-        // Con «Activar» visible se pulsa ahí, no se va a Ajustes.
         assert!(s.render_text().contains("«Activar»"), "{}", s.render_text());
         assert!(!s.render_text().contains("Ajustes"));
         let mut s2 = State::new(1, false, None, true);
@@ -695,9 +616,6 @@ mod tests {
         assert!(s.show_activate());
     }
 
-    /// Rangos en UTF-16: un salto vale una unidad dentro del
-    /// segmento y el separador `\n\n` vale dos; `\r\n` y `\r` se
-    /// normalizan a un solo salto y el emoji ocupa dos unidades.
     #[test]
     fn rangos_utf16_un_salto_es_una_unidad() {
         let segments = vec![
@@ -715,8 +633,6 @@ mod tests {
         );
     }
 
-    /// Sin segmentos, sin rango; un segmento vacío no desplaza al
-    /// siguiente salvo el separador.
     #[test]
     fn rangos_segmento_vacio_solo_cuenta_separador() {
         assert!(segment_ranges(&[]).is_empty());
@@ -729,7 +645,6 @@ mod tests {
         );
     }
 
-    /// Contraste WCAG de un `COLORREF` (0x00BBGGRR) contra otro.
     fn contrast(a: COLORREF, b: COLORREF) -> f64 {
         let lum = |c: COLORREF| {
             let f = |v: u8| {
@@ -742,9 +657,6 @@ mod tests {
         (l1.max(l2) + 0.05) / (l1.min(l2) + 0.05)
     }
 
-    /// El formato aplicado se lee con `EM_GETCHARFORMAT`: cuerpo en
-    /// `FG`, rótulo en acento y negrita, nota en `MUTED`, todos a
-    /// 200 twips y con contraste ≥ 4,5:1 contra el fondo.
     #[test]
     fn formato_por_segmentos_contraste_sobre_fondo() {
         use windows::{core::w, Win32::System::LibraryLoader::LoadLibraryW};
@@ -801,7 +713,6 @@ mod tests {
             assert_eq!(cf.Base.dwEffects.0 & CFE_BOLD.0 != 0, bold, "{name}: negrita");
             assert!(contrast(cf.Base.crTextColor, BG) >= 4.5, "{name}: contraste");
         }
-        // Sin cambios, no se reescribe: el formato se conserva.
         set_segments_preserving(view, &segments);
         assert_eq!(charformat_at(view, ranges[1].1).Base.crTextColor, FG);
         unsafe {
@@ -810,9 +721,6 @@ mod tests {
         }
     }
 
-    /// Formato del primer y del último carácter de cada segmento
-    /// con varias líneas, `\r\n` y emoji: si los rangos contaran
-    /// un salto como dos, el formato caería fuera del segmento.
     #[test]
     fn formato_primer_y_ultimo_caracter_con_saltos_y_emoji() {
         use windows::{core::w, Win32::System::LibraryLoader::LoadLibraryW};
@@ -879,12 +787,9 @@ mod tests {
         }
     }
 
-    /// RichEdit oculto con datos ficticios: al añadir la lectura de la
-    /// IA, la selección y el desplazamiento del usuario no se mueven.
     #[test]
     fn render_preserva_seleccion_y_desplazamiento() {
         use windows::{core::w, Win32::System::LibraryLoader::LoadLibraryW};
-        // Carga `msftedit.dll` una vez, en exclusiva, como en `chat`.
         static INIT: std::sync::Once = std::sync::Once::new();
         INIT.call_once(|| unsafe {
             let _ = LoadLibraryW(w!("msftedit.dll"));
@@ -908,7 +813,6 @@ mod tests {
                 None, None, instance(), None,
             )
             .expect("ventana oculta");
-            // Fuera de pantalla para que el RichEdit calcule líneas.
             let _ = SetWindowPos(parent, None, -2000, -2000, 400, 200, SWP_NOZORDER | SWP_NOACTIVATE);
             let _ = ShowWindow(parent, SW_SHOWNORMAL);
             let view = CreateWindowExW(
@@ -922,7 +826,6 @@ mod tests {
         let initial: String = (0..120).map(|i| format!("Línea ficticia {i:03} (datos de prueba)")).collect::<Vec<_>>().join("\n");
         let body = |t: &str| vec![Segment::new(SegmentKind::Body, t.to_string())];
         set_segments_preserving(view, &body(&initial));
-        // Selección en el OCR y desplazamiento hacia abajo.
         let sel = CHARRANGE { cpMin: 3, cpMax: 9 };
         send(view, EM_EXSETSEL, 0, &sel as *const _ as isize);
         for _ in 0..5 {
@@ -937,13 +840,13 @@ mod tests {
         };
         let (before_sel, before_pos) = read_state(view);
         assert_ne!(before_pos.y, 0, "el desplazamiento no se aplicó");
-        // Llega la lectura de la IA debajo del OCR.
         set_segments_preserving(view, &body(&format!("{initial}\n\nLectura ficticia de la IA")));
         let (after_sel, after_pos) = read_state(view);
         assert_eq!(after_sel, before_sel, "la selección se movió");
         assert_eq!(after_pos, before_pos, "el desplazamiento se movió");
         assert!(plain_text(view).contains("Lectura ficticia de la IA"));
         assert!(plain_text(view).contains("Línea ficticia 000"));
+        assert!(!plain_text(view).contains('\r'), "los saltos del RichEdit se normalizan para poder comparar");
         unsafe {
             let _ = DestroyWindow(view);
             let _ = DestroyWindow(parent);

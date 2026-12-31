@@ -23,6 +23,7 @@ mod links;
 mod llm;
 mod markdown;
 mod menu;
+mod monitors;
 mod ocr;
 mod overlay;
 mod search;
@@ -52,13 +53,11 @@ const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 
 thread_local! {
     static TASKBAR_CREATED: Cell<u32> = const { Cell::new(0) };
-    /// Icono de la bandeja, cargado una sola vez y reutilizado en cada TaskbarCreated.
     static TRAY_ICON: Cell<HICON> = const { Cell::new(HICON(std::ptr::null_mut())) };
+    static PENDING_FULLSCREEN: std::cell::RefCell<Option<monitors::FullscreenChoice>> = const { std::cell::RefCell::new(None) };
 }
 
 fn main() {
-    // Proceso auxiliar y punto de prueba: antes de instancia única,
-    // bandeja, atajo y configuración, para no cargar nada extra.
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(pos) = args.iter().position(|a| a == hdr_helper::ARG) {
         std::process::exit(hdr_helper::run_helper(&args[pos + 1..]));
@@ -68,12 +67,10 @@ fn main() {
         std::process::exit(hdr_helper::run_probe(&args[pos + 1..]));
     }
     unsafe {
-        // Con datos aparte (pruebas) puede convivir con la instancia normal.
         let test = std::env::var_os("LOCALCOMPANION_DATA").is_some();
         let title = if test { w!("LocalCompanion-test") } else { w!("LocalCompanion") };
         let _mutex = CreateMutexW(None, false, title);
         if GetLastError() == ERROR_ALREADY_EXISTS {
-            // Abrir la app otra vez equivale a pedir una captura.
             if let Ok(h) = FindWindowW(CLASS, title) {
                 let mut pid = 0;
                 GetWindowThreadProcessId(h, Some(&mut pid));
@@ -180,23 +177,53 @@ unsafe fn register_hotkey(hwnd: HWND) {
 }
 
 unsafe fn capture(hwnd: HWND) {
-    // Menú abierto: se cierra con `EndMenu` y la captura queda
-    // pendiente hasta que `TrackPopupMenu` termine; el selector nunca
-    // debe abrirse encima del menú ni capturarlo.
     if menu::is_open() {
         let _ = menu::end_for_capture();
         return;
     }
-    // Límite antes de abrir el selector: no se pierde una captura
-    // ocultando ventanas que luego no se podrán reabrir.
     if !chat::can_open_new() {
         notify(hwnd, crate::i18n::t_current(crate::i18n::Key::MaxWindows));
         return;
     }
-    // Oculta chats y ventanas auxiliares con foto para restaurarlos siempre;
-    // si el selector ya está abierto, `hide_for_capture` no duplica.
     chat::hide_for_capture();
     overlay::open(hwnd);
+}
+
+fn clear_pending_fullscreen() {
+    PENDING_FULLSCREEN.with_borrow_mut(|p| *p = None);
+}
+
+/// Captura de pantalla completa: valida el rectángulo guardado contra la
+/// enumeración actual y solo entonces oculta las ventanas y abre el overlay.
+unsafe fn capture_fullscreen(hwnd: HWND, choice: monitors::FullscreenChoice) {
+    // Si el atajo abrió ya la selección de zona durante los 200 ms, no
+    // se vuelve a ocultar ni se abre otro overlay: la captura pendiente
+    // se consume y se descarta.
+    if overlay::is_open() {
+        return;
+    }
+    if !chat::can_open_new() {
+        notify(hwnd, crate::i18n::t_current(crate::i18n::Key::MaxWindows));
+        return;
+    }
+    match choice {
+        monitors::FullscreenChoice::Monitor(rect) => {
+            if !monitors::rect_still_present(&monitors::enumerate_monitors(), &rect) {
+                notify(hwnd, crate::i18n::t_current(crate::i18n::Key::MonitorGone));
+                return;
+            }
+            chat::hide_for_capture();
+            overlay::open_rect(hwnd, rect);
+        }
+        monitors::FullscreenChoice::All => {
+            let rect = monitors::virtual_desktop_rect(&monitors::enumerate_monitors()).unwrap_or_else(monitors::virtual_desktop_now);
+            if rect.right <= rect.left || rect.bottom <= rect.top {
+                return;
+            }
+            chat::hide_for_capture();
+            overlay::open_rect(hwnd, rect);
+        }
+    }
 }
 
 fn autostart_enabled() -> bool {
@@ -212,7 +239,6 @@ unsafe fn toggle_autostart() {
     }
 }
 
-/// "28/12 19:40" en hora local.
 fn local_time(unix: u64) -> String {
     let t = (unix + 11_644_473_600) * 10_000_000;
     let ft = FILETIME { dwLowDateTime: t as u32, dwHighDateTime: (t >> 32) as u32 };
@@ -235,14 +261,16 @@ unsafe fn menu(hwnd: HWND) {
     let open_convs = chat::open_consultations();
     let cfg = Config::load();
     let id = menu::show(hwnd, &convs, &open_convs, autostart_enabled(), &cfg.hotkey);
+    if let Some(choice) = menu::take_pending_fullscreen() {
+        PENDING_FULLSCREEN.with_borrow_mut(|p| *p = Some(choice));
+        SetTimer(hwnd, TIMER_CAPTURE, 200, None);
+        return;
+    }
     if menu::take_pending_capture() {
-        // Atajo durante el menú: el menú ya terminó, se captura con el
-        // mismo retardo que «Seleccionar zona» para no salir en la foto.
         SetTimer(hwnd, TIMER_CAPTURE, 200, None);
         return;
     }
     match id {
-        // Da tiempo a que el menú termine de desvanecerse y no salga en la captura.
         menu::ID_CAPTURE => {
             SetTimer(hwnd, TIMER_CAPTURE, 200, None);
         }
@@ -285,17 +313,12 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             WM_APP_TRAY => {
                 match lp.0 as u32 {
                     WM_LBUTTONUP => {
-                        // Clic izquierdo = captura nueva siempre, haya o no
-                        // consultas abiertas. Con el selector ya abierto no
-                        // se roba el foco ni se vuelve a ocultar nada: la
-                        // foto ya está guardada y `overlay::open` no
-                        // duplicaría. `SetForegroundWindow` + temporizador,
-                        // como «Seleccionar zona»: el panel de iconos
-                        // ocultos no sale en la foto. Un doble clic solo
-                        // vuelve a fijar el mismo temporizador.
                         if overlay::is_open() {
                             return LRESULT(0);
                         }
+                        // Un clic izquierdo pide siempre zona: cancela una
+                        // pantalla completa elegida en los 200 ms previos.
+                        clear_pending_fullscreen();
                         let _ = SetForegroundWindow(hwnd);
                         SetTimer(hwnd, TIMER_CAPTURE, 200, None);
                     }
@@ -312,17 +335,13 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 if lp.0 != 0 {
                     let (img, rect, capture) = take_box::<(image::Image, RECT, image::CaptureInfo)>(lp);
                     if chat::start(hwnd, img, rect, capture) {
-                        // Correcta: vuelven detrás de la nueva, sin foco.
                         chat::restore_after_capture(true);
                         return LRESULT(0);
                     }
-                    // No se abrió (límite): se restauran con el foco previo.
                     if !chat::restore_after_capture(false) {
                         trim_working_set();
                     }
                 } else if !chat::restore_after_capture(false) {
-                    // Cancelada y sin ventana que restaurar: aquí sí se
-                    // devuelve el working set, una sola vez.
                     trim_working_set();
                 }
                 return LRESULT(0);
@@ -340,14 +359,17 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     TIMER_PURGE => history::purge(),
                     TIMER_CAPTURE => {
                         let _ = KillTimer(hwnd, TIMER_CAPTURE);
-                        capture(hwnd);
+                        if let Some(choice) = PENDING_FULLSCREEN.with_borrow_mut(|p| p.take()) {
+                            capture_fullscreen(hwnd, choice);
+                        } else {
+                            capture(hwnd);
+                        }
                     }
                     _ => {}
                 }
                 return LRESULT(0);
             }
             WM_MEASUREITEM => {
-                // El ppp lo fija el menú al abrir (monitor del cursor).
                 menu::measure_item(&mut *(lp.0 as *mut MEASUREITEMSTRUCT));
                 return LRESULT(0);
             }

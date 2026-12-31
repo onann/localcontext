@@ -9,8 +9,6 @@ use std::{
 
 pub const RETENTION_SECS: u64 = 7 * 24 * 3600;
 
-/// Fuente numerada de una respuesta: el número que el modelo cita con
-/// `[n]` en la copia enviada, con su título y su URL real.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Source {
     pub number: usize,
@@ -22,15 +20,10 @@ pub struct Source {
 pub struct Message {
     pub role: String,
     pub text: String,
-    /// Pregunta lanzada sola al capturar: no se pinta en la conversación.
     #[serde(default)]
     pub auto: bool,
-    /// Fuentes citadas en esta respuesta. Las conversaciones guardadas
-    /// antes del arnés no traen el campo: se interpreta como vacío.
     #[serde(default)]
     pub sources: Vec<Source>,
-    /// Respuesta de acción directa (traducción): sus `[n]` son texto del
-    /// original, no citas, y se muestran y reenvían tal cual.
     #[serde(default)]
     pub direct: bool,
 }
@@ -39,7 +32,6 @@ pub struct Message {
 pub struct Conversation {
     pub id: String,
     pub updated: u64,
-    /// Texto OCR de la captura, si se ha calculado.
     #[serde(default)]
     pub ocr: Option<String>,
     pub messages: Vec<Message>,
@@ -49,17 +41,12 @@ pub fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
 }
 
-/// Marca de tiempo de una línea JSON, si se puede leer.
 fn line_ts(line: &str) -> Option<u64> {
     let rest = line.split_once("\"ts\":")?.1;
     let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
     digits.parse().ok()
 }
 
-/// Líneas de un registro JSON por línea (`trace` y `diag`) que no han
-/// caducado: las de menos de 7 días según su `ts`, y las que no traen
-/// marca (no se puede saber su edad). Solo comparten esto: la
-/// escritura de cada registro es distinta a propósito.
 pub(crate) fn fresh_lines(content: &str, now_secs: u64) -> Vec<&str> {
     content
         .lines()
@@ -76,7 +63,6 @@ pub fn image_path(id: &str) -> PathBuf {
     history_dir().join(format!("{id}.png"))
 }
 
-/// Original a tamaño completo cuando la captura supera `MAX_SEND`.
 pub fn full_path(id: &str) -> PathBuf {
     history_dir().join(format!("{id}-full.png"))
 }
@@ -140,7 +126,6 @@ pub fn load(id: &str) -> Option<Conversation> {
     load_file(&history_dir().join(format!("{id}.json")))
 }
 
-/// Conversaciones vigentes, de más reciente a más antigua.
 pub fn list() -> Vec<Conversation> {
     let mut v: Vec<_> = fs::read_dir(history_dir())
         .into_iter()
@@ -155,20 +140,12 @@ pub fn list() -> Vec<Conversation> {
 
 pub fn purge() {
     purge_dir(&history_dir(), now(), &crate::chat::open_conv_ids());
-    // Las trazas del arnés comparten la retención de 7 días.
     crate::trace::purge();
     crate::diag::purge();
 }
 
-/// Borra lo que lleva más de 7 días sin actividad, incluidas capturas huérfanas.
-/// Agrupa por id único: `<id>.json`, `<id>.png` y `<id>-full.png` se
-/// borran juntos, y el sufijo `-full` no se confunde con otra conversación
-/// porque los ids son marcas de tiempo sin guiones.
 fn purge_dir(dir: &Path, now: u64, protected: &std::collections::HashSet<String>) {
     use std::collections::HashSet;
-    // Temporales huérfanos de `write_atomic` (`.<nombre>-<pid>-<nanos>-<seq>.tmp`):
-    // solo se reconocen dentro del historial y por la hora del fichero,
-    // nunca por el nombre del destino. Fuera de aquí no se borra nada.
     for e in fs::read_dir(dir).into_iter().flatten().flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
         if !name.ends_with(".tmp") {
@@ -212,8 +189,6 @@ fn purge_dir(dir: &Path, now: u64, protected: &std::collections::HashSet<String>
         }
     }
     for (id, s) in stamps {
-        // Conversación abierta en una ventana: aunque lleve más de 7 días,
-        // no se borra (resucitaría corrupta al volver a guardarla).
         if protected.contains(&id) {
             continue;
         }
@@ -242,8 +217,6 @@ mod tests {
     use super::*;
     #[test]
     fn expired_lines_are_filtered_by_ts_not_file_date() {
-        // Aunque el fichero se acabe de escribir, las líneas de más de
-        // 7 días según su `ts` caducan; las recientes y sin marca quedan.
         let t = 1_700_000_000u64;
         let content = format!(
             "{{\"ts\":{}}}\n{{\"ts\":{}}}\n{{\"sin_ts\":true}}\n",
@@ -306,12 +279,10 @@ mod tests {
         let tmp = d.join(".123-full.png-42-999-0.tmp");
         fs::write(&tmp, b"a medias").unwrap();
         let mtime = fs::metadata(&tmp).unwrap().modified().unwrap().duration_since(UNIX_EPOCH).unwrap().as_secs();
-        // Recién creado: se conserva. Pasada la retención: se borra.
         purge_dir(&d, mtime, &std::collections::HashSet::new());
         assert!(tmp.exists(), "un temporal reciente no se toca");
         purge_dir(&d, mtime + RETENTION_SECS + 60, &std::collections::HashSet::new());
         assert!(!tmp.exists(), "un temporal de más de 7 días se borra");
-        // `clear` también lo borra por su extensión.
         fs::write(d.join(".otro-1-2-3.tmp"), b"x").unwrap();
         clear_dir(&d);
         assert_eq!(fs::read_dir(&d).unwrap().count(), 0);

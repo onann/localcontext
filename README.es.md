@@ -56,7 +56,7 @@ Aún no hay binario compilado listo: se compila desde el código.
 
    Sin `--mmproj`, el modelo es de solo texto y se usa el OCR. En Ajustes → Modelo, indica la dirección (por defecto `http://127.0.0.1:9931/v1`) y el nombre del modelo. La visión no se da por hecha según lo que declare el servidor: la primera captura la comprueba y recuerda el resultado, y si el modelo no ve imágenes se usa el OCR.
 
-3. **Capturar.** Pulsa `Ctrl+Shift+Space`, arrastra un rectángulo y suelta. La app aparece en la bandeja de Windows.
+3. **Capturar.** Pulsa `Ctrl+Shift+Space`, arrastra un rectángulo y suelta. La app aparece en la bandeja de Windows. Desde el menú de la bandeja, «Capturar pantalla completa» captura una pantalla entera sin arrastrar: elige una pantalla, o todas cuando hay varias.
 
 ## Varias consultas
 

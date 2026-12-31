@@ -45,8 +45,6 @@ pub(super) extern "system" fn view_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 close_window(root(h));
                 return LRESULT(0);
             }
-            // Copiar sin el U+200B ni la parte oculta: Ctrl+C, Ctrl+Insert
-            // y WM_COPY (también desde el menú contextual) se interceptan.
             WM_KEYDOWN if (wp.0 as u16 == VK_C.0 || wp.0 as u16 == VK_INSERT.0)
                 && GetKeyState(VK_CONTROL.0 as i32) < 0
             => {
@@ -58,17 +56,12 @@ pub(super) extern "system" fn view_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 return LRESULT(0);
             }
             WM_CONTEXTMENU => {
-                // `WM_CONTEXTMENU` ya trae coordenadas de pantalla; solo
-                // si `lParam` es -1 (teclado) se usa la posición de la
-                // selección. Mayús+F10 llega como `WM_SYSKEYDOWN`: no se
-                // maneja a mano para no abrir el menú dos veces.
                 if let Some(pt) = context_menu_point(lp.0) {
                     show_view_menu(root(h), h, pt);
                 } else {
                     let mut range = CHARRANGE::default();
                     let _ = send(h, EM_EXGETSEL, 0, &mut range as *mut _ as isize);
-                    let mut pt = POINT::default();
-                    let _ = send(h, EM_POSFROMCHAR, range.cpMax as usize, &mut pt as *mut _ as isize);
+                    let mut pt = char_pos(h, range.cpMax);
                     let _ = ClientToScreen(h, &mut pt);
                     show_view_menu(root(h), h, pt);
                 }
@@ -127,8 +120,6 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             WM_APP_OCR_DETECTED => {
                 let (window_id, ocr_id, text) = take_box::<(WindowId, String, String)>(lp);
-                // Solo vale para la captura que lo pidió: si el usuario ya
-                // hizo otra, el texto antiguo no contamina la nueva.
                 let current = is_current(hwnd, window_id)
                     && with(hwnd, |c| ocr_belongs(&ocr_id, &c.conv.id)).unwrap_or(false);
                 if current && !text.trim().is_empty() {
@@ -224,10 +215,8 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             WM_APP_CAPTURE_RESULT => {
                 let (window_id, msg) = take_box::<(WindowId, String)>(lp);
-                // Sin pisar el estado de una respuesta en curso.
                 if is_current(hwnd, window_id) && with(hwnd, |c| c.cancel.is_none()) == Some(true) {
                     set_status(hwnd, &msg);
-                    // Vuelve al estado normal a los pocos segundos.
                     let _ = SetTimer(hwnd, TIMER_STATUS, 4_000, None);
                 }
                 return LRESULT(0);
@@ -261,7 +250,6 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             WM_TIMER if wp.0 == TIMER_HIDE => {
                 let _ = KillTimer(hwnd, TIMER_HIDE);
                 if crate::overlay::is_open() {
-                    // Con el selector abierto no se destruye: se reprograma.
                     let _ = SetTimer(hwnd, TIMER_HIDE, 60_000, None);
                 } else if hide_still_idle(hwnd) {
                     destroy_chat(hwnd);
@@ -279,8 +267,6 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 return LRESULT(0);
             }
             WM_CONTEXTMENU => {
-                // Solo sobre la ventana (no sobre hijos) y solo si el
-                // punto cae en la miniatura dibujada, no en su hueco.
                 if wp.0 == hwnd.0 as usize {
                     if let Some(pt) = context_menu_point(lp.0) {
                         let mut pt = pt;
@@ -353,9 +339,6 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             WM_COMMAND => {
                 let (id, code) = (wp.0 & 0xffff, (wp.0 >> 16) as u32);
-                // Los desplazamientos llegan por `WM_COMMAND` con el
-                // identificador de la vista: `EN_HSCROLL` / `EN_VSCROLL`
-                // (no hay un `EN_SCROLL` por `WM_NOTIFY`).
                 if HWND(lp.0 as *mut _) == with(hwnd, |c| c.view).unwrap_or_default() && matches!(code, EN_HSCROLL | EN_VSCROLL) {
                     hide_selection_button(hwnd);
                     return LRESULT(0);
@@ -391,8 +374,6 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                         on_enable_vision_click(hwnd);
                     }
                     ID_TRANSLATE if code == BN_CLICKED => {
-                        // Solo si no hay respuesta en curso: un clic lanza
-                        // la acción directa y el botón no vuelve en esta captura.
                         if with(hwnd, |c| c.cancel.is_none()) == Some(true) {
                             with(hwnd, |c| c.translate_used = true);
                             hide_translate_button(hwnd);
@@ -415,8 +396,6 @@ pub extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 }
                 return LRESULT(0);
             }
-            // Cerrar para y guarda el borrador; si queda texto, la
-            // ventana se destruye y el borrador se recupera al reabrir.
             WM_CLOSE => {
                 close_window(hwnd);
                 return LRESULT(0);

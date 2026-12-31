@@ -23,7 +23,7 @@ con paleta en dos pasadas (palettegen y paletteuse); la duración total
 se calcula de la línea de tiempo, sin un `-t` fijo. Sin dependencias
 de Python más allá de la biblioteca estándar.
 
-También: `--lang es|en` genera un solo idioma y `--sin-generar` salta
+También: `--lang=es|en` genera un solo idioma y `--sin-generar` salta
 los tests `#[ignore]` y solo monta el GIF desde `target/ui/`.
 """
 import os
@@ -36,8 +36,6 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 CANVAS_W, CANVAS_H = 1000, 680
 CHAT_W, CHAT_X = 520, 1000 - 520 - 24
-# Pruebas `#[ignore]` en orden: la social preview reutiliza la portada
-# ya generada y la galería escribe directamente en docs/img.
 GENERATION_TESTS = (
     "overlay::tests::demo_desktop_frames",
     "chat::tests::demo_chat_frames",
@@ -45,14 +43,10 @@ GENERATION_TESTS = (
     "chat::tests::gallery_screenshots",
     "chat::tests::social_preview",
 )
-# Una sola vez: recorren los tres idiomas (es/en/gl) y dejan las
-# capturas en target/ui/<idioma>/.
 UI_TESTS = (
     "settings::tests::settings_screenshots",
     "menu::tests::menu_screenshots",
 )
-# Capturas de 144 dpi que usan los README, por base: se copian a
-# docs/img con el sufijo del idioma.
 UI_IMAGES = ("ajustes-modelo-vision", "ajustes-busqueda", "menu-resaltado")
 
 
@@ -84,8 +78,6 @@ def generate(lang, skip=False):
         env = dict(os.environ, LC_DEMO_LANG=lang)
         for test in GENERATION_TESTS:
             run(["cargo", "test", "--", "--ignored", "--exact", test], env=env)
-        # La portada va a docs/img con el sufijo del idioma; el test la
-        # deja en target/ui/.
         if lang == "es":
             shutil.copyfile(demo_dir.parent / "readme-chat.png",
                             ROOT / "docs" / "img" / "readme-chat.png")
@@ -93,21 +85,12 @@ def generate(lang, skip=False):
             shutil.copyfile(demo_dir.parent / "readme-chat-en.png",
                             ROOT / "docs" / "img" / "readme-chat-en.png")
     comps = [composite_chat(demo_dir, i) for i in range(8)]
-    # (archivo, duración en segundos). Seis estados de escritorio: ~1 s
-    # normal, oscurecido y arrastre crecientes, y tras soltar sin velo.
-    # Luego los ocho estados del chat; la última pausa es >= 2,5 s.
     timeline = [
         ("desk-0.png", 1.0), ("desk-1.png", 0.7), ("desk-2.png", 0.5),
         ("desk-3.png", 0.5), ("desk-4.png", 0.7), ("desk-5.png", 0.5),
     ] + [(f"comp-{i}.png", d) for i, d in enumerate(
         [1.0, 0.9, 0.9, 0.9, 1.2, 0.8, 0.9, 2.8])]
     total = sum(d for _, d in timeline)
-    # Lista expandida a pasos de 0,1 s: el demuxer concat con duraciones
-    # largas fusionaba fotogramas idénticos al pasar por un filtro. La
-    # paleta en una sola pasada (split + palettegen) perdía los primeros
-    # fotogramas, así que se generan en dos: primero la paleta, luego la
-    # codificación con la paleta en bucle y salida limitada a la duración
-    # calculada de la línea de tiempo.
     listing = demo_dir / "lista.txt"
     with open(listing, "w", encoding="utf-8") as f:
         for name, seconds in timeline:
@@ -126,7 +109,6 @@ def generate(lang, skip=False):
          "-filter_complex",
          f"[0:v]fps=10,scale={CANVAS_W}:{CANVAS_H}[v];[v][1:v]paletteuse=dither=bayer:bayer_scale=5",
          "-t", str(total), "-loop", "0", str(out)])
-    # Seis fotogramas clave, en target/ui/ para revisarlos sin el GIF.
     suffix = "" if lang == "es" else f"-{lang}"
     keyframes = [
         (demo_dir / "desk-0.png", ROOT / "target" / "ui" / f"demo-1-escritorio{suffix}.png"),
@@ -146,17 +128,12 @@ def generate(lang, skip=False):
 
 
 def composite_chat(demo_dir, index):
-    # Tras soltar, velo y selección desaparecen: el chat se abre sobre el
-    # escritorio limpio (desk-5), no sobre el estado oscurecido.
     base = demo_dir / "desk-5.png"
     chat = demo_dir / f"chat-{index}.png"
     out = demo_dir / f"comp-{index}.png"
     cw, ch = png_size(chat)
     h = round(ch * CHAT_W / cw)
     y = (CANVAS_H - h) // 2
-    # El rectángulo del chat cabe entero en el lienzo, con margen, y
-    # queda por encima de la barra de tareas (CANVAS_H - 40) para que
-    # se vea el icono de la bandeja.
     assert CHAT_X >= 20 and CHAT_X + CHAT_W <= CANVAS_W - 20, (CHAT_X, CHAT_W)
     assert y >= 20 and y + h <= CANVAS_H - 20, (y, h)
     assert y + h <= CANVAS_H - 40, f"el chat tapa la barra de tareas: y+h={y + h}"

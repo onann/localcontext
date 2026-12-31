@@ -1,35 +1,15 @@
-//! Arnés de modos: decide el código, no el modelo, cuánto puede buscar y
-//! cómo debe responder. Puro: sin red ni ventanas; la única lectura del
-//! sistema es la fecha local de hoy, para la copia enviada al modelo.
-//!
-//! Las instrucciones de modo solo se añaden a la copia de mensajes que
-//! sale (`llm::build_messages`); nunca se escriben en `cfg.system_prompt`.
-//! Si la búsqueda no está activa o no hay ningún proveedor utilizable, la
-//! instrucción no la menciona ni la ofrece.
-
-/// Modo de respuesta de un turno.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
-    /// 2-3 frases y, como mucho, una búsqueda si el dato puede haber
-    /// cambiado o no se sabe con seguridad.
     Fast,
-    /// Hasta tres búsquedas; los hechos se contrastan con al menos dos
-    /// fuentes independientes de dominios distintos.
     Contrastado,
-    /// Traducción: sin herramientas y sin nada más que la traducción.
     AccionDirecta,
 }
 
-/// Límites de un modo, como tabla de datos: instrucción, herramientas y
-/// máximos. `max_rounds` incluye la ronda final sin herramientas.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Spec {
     pub mode: Mode,
-    /// Rondas con `buscar_web` permitidas como máximo.
     pub max_searches: usize,
-    /// Rondas totales, incluida la última, siempre sin herramientas.
     pub max_rounds: usize,
-    /// Si el modo puede usar herramientas en absoluto.
     pub tools: bool,
 }
 
@@ -49,7 +29,6 @@ pub fn label(mode: Mode) -> &'static str {
     }
 }
 
-/// Minúsculas sin tildes: «cuánto» y «cuanto» se tratan igual.
 fn normalize(s: &str) -> String {
     s.chars()
         .map(|c| match c {
@@ -64,11 +43,6 @@ fn normalize(s: &str) -> String {
         .collect()
 }
 
-/// Petición de traducir: palabra con prefijo «traduc» (traduce,
-/// tradúcelo…), «traduz» (traduzca, traduzcas…) o «translate» al
-/// principio del mensaje o tras «puedes», «me» o «por favor», o tras
-/// un «quiero» («quiero que lo traduzcas»). Así «¿quién tradujo el
-/// Quijote?» (forma pasada, prefijo «traduj») no es una traducción.
 fn asks_translation(words: &[String]) -> bool {
     words.iter().enumerate().any(|(i, w)| {
         (w.starts_with("traduc") || w.starts_with("traduz") || w.starts_with("translate"))
@@ -85,30 +59,22 @@ fn asks_translation(words: &[String]) -> bool {
     })
 }
 
-/// Reformular lo anterior («más corto», «resume», «explícalo más
-/// fácil»…): no hay que buscar, se trabaja sobre lo ya dicho.
 fn asks_reformulation(t: &str) -> bool {
     const PHRASES: &[&str] = &[
         "mas corto", "mas facil", "mas sencillo", "mas breve", "mas claro",
         "mas simple", "en resumen", "acorta", "acortalo", "acortar",
         "simplifica", "simplificalo", "simplificar", "resumelo", "resumir",
         "resumime", "resumen", "explicamelo mas facil", "explicamelo mas sencillo",
-        // Gallego: «máis» normaliza a «mais».
         "mais curto", "mais facil", "mais sinxelo", "mais breve", "mais claro",
         "mais simple", "en resumo", "acurta", "acurtao", "acurtar",
         "simplifica", "simplificalo", "simplificar", "resumelo", "resumir",
         "resumime", "explicamelo mais facil", "explicamelo mais sinxelo",
-        // Inglés.
         "shorter", "shorten", "simpler", "simplify", "summarize", "summarise",
         "make it shorter", "make it simpler",
     ];
     PHRASES.iter().any(|k| t.contains(k)) || t.split_whitespace().any(|w| w.starts_with("resume"))
 }
 
-/// Elige el modo a partir del último mensaje del usuario. Traducir va
-/// siempre a Acción directa; el mensaje automático de la captura, a
-/// Rápido siempre; el escrito por el usuario, a Contrastado por
-/// defecto, salvo reformular lo anterior, que va a Rápido.
 pub fn classify(last_user: &str, auto: bool) -> Mode {
     let t = normalize(last_user);
     let words: Vec<String> = t
@@ -129,8 +95,6 @@ pub fn classify(last_user: &str, auto: bool) -> Mode {
     }
 }
 
-/// Fecha local de hoy como `AAAA-MM-DD`, vía `FILETIME`/`SYSTEMTIME` de
-/// Windows (sin dependencias ni lectura de la configuración).
 pub fn today_local() -> String {
     let unix = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -147,9 +111,6 @@ pub fn today_local() -> String {
     format!("{:04}-{:02}-{:02}", local.wYear, local.wMonth, local.wDay)
 }
 
-/// Instrucción del modo para la copia enviada. `search_available` es
-/// `web_search` y al menos un proveedor utilizable: si es `false`, la
-/// búsqueda no aparece por ningún lado.
 pub fn instruction(mode: Mode, search_available: bool, today: &str) -> String {
     match mode {
         Mode::AccionDirecta => format!(
@@ -199,9 +160,7 @@ mod tests {
         assert_eq!(classify("Me traduces esto al inglés", false), Mode::AccionDirecta);
         assert_eq!(classify("Traduzca esto al inglés", false), Mode::AccionDirecta);
         assert_eq!(classify("Quiero que lo traduzcas al inglés", false), Mode::AccionDirecta);
-        // Preguntar quién tradujo no es pedir una traducción.
         assert_eq!(classify("¿Quién tradujo el Quijote?", false), Mode::Contrastado);
-        // Gallego e inglés.
         assert_eq!(classify("Tradúceo ao inglés", false), Mode::AccionDirecta);
         assert_eq!(classify("Podes traducilo ao inglés?", false), Mode::AccionDirecta);
         assert_eq!(classify("Quero que o traduzas ao inglés", false), Mode::AccionDirecta);
@@ -223,13 +182,11 @@ mod tests {
         assert_eq!(classify("¿Cuánto cuesta hoy?", false), Mode::Contrastado);
         assert_eq!(classify("Compara las dos fuentes", false), Mode::Contrastado);
         assert_eq!(classify("Identifica lo que aparece en la captura", false), Mode::Contrastado);
-        // Sin tildes también cuenta como pregunta de hecho (por defecto).
         assert_eq!(classify("cuanto cuesta", false), Mode::Contrastado);
         assert_eq!(classify("quien es", false), Mode::Contrastado);
         assert_eq!(classify("Más corto, por favor", false), Mode::Fast);
         assert_eq!(classify("Resume esto", false), Mode::Fast);
         assert_eq!(classify("Explícalo más fácil", false), Mode::Fast);
-        // Gallego e inglés.
         assert_eq!(classify("Máis curto, por favor", false), Mode::Fast);
         assert_eq!(classify("Explícalo máis sinxelo", false), Mode::Fast);
         assert_eq!(classify("Resúmelo", false), Mode::Fast);

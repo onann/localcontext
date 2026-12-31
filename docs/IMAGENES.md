@@ -55,9 +55,9 @@ Los fotogramas intermedios quedan en `target/ui/demo/` (español) y
 ## Un solo idioma
 
 ```powershell
-python tools\demo.py --lang es
-python tools\demo.py --lang en
-python tools\demo.py --lang es --sin-generar
+python tools\demo.py --lang=es
+python tools\demo.py --lang=en
+python tools\demo.py --lang=es --sin-generar
 ```
 
 `--sin-generar` salta los tests y solo monta el GIF desde los

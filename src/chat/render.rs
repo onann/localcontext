@@ -1,17 +1,11 @@
 use super::*;
 use super::{window::*, layout::*, request::*, selection::*};
 
-/// Longitud del texto en unidades UTF-16, sin tocar la selección: la
-/// consulta `EM_EXSETSEL(-1, -1)` que se usaba antes dependía de lo que
-/// RichEdit hiciera con ese rango no documentado y podía devolver 0 con
-/// el contenido ya insertado.
 pub(super) fn text_end_raw(view: HWND) -> i32 {
     let gle = GETTEXTLENGTHEX { flags: GTL_DEFAULT, codepage: 1200 };
     send(view, EM_GETTEXTLENGTHEX, &gle as *const _ as usize, 0) as i32
 }
 
-/// Sin `EN_SELCHANGE` mientras se mueve la selección por programa:
-/// si no, el botón parpadearía en cada repintado.
 pub(super) fn text_end(view: HWND) -> i32 {
     let mask = send(view, EM_GETEVENTMASK, 0, 0);
     send(view, EM_SETEVENTMASK, 0, 0);
@@ -22,9 +16,6 @@ pub(super) fn text_end(view: HWND) -> i32 {
 
 pub(crate) fn text_end_raw_pub(view: HWND) -> i32 { text_end_raw(view) }
 
-/// Sustituye lo que hay desde `start` por `body` (RTF), sin mover al usuario si ha subido a leer.
-/// La máscara de eventos se suspende durante la sustitución y el botón
-/// de selección se actualiza una sola vez, al final, según la selección real.
 pub(super) fn replace_from(hwnd: HWND, view: HWND, start: i32, body: &str, force_end: bool) {
     unsafe {
         let mask = send(view, EM_GETEVENTMASK, 0, 0);
@@ -41,8 +32,6 @@ pub(super) fn replace_from(hwnd: HWND, view: HWND, start: i32, body: &str, force
         send(view, EM_EXSETSEL, 0, &range as *const _ as isize);
         let rtf = std::ffi::CString::new(md::document(body)).unwrap_or_default();
         let st = SETTEXTEX { flags: ST_SELECTION, codepage: 0 };
-        // Con `ST_SELECTION` devuelve los caracteres copiados; 0 es fallo:
-        // no se finge que el texto entró y se restaura lo anterior.
         let inserted = send(view, EM_SETTEXTEX, &st as *const _ as usize, rtf.as_ptr() as isize) != 0;
 
         if !inserted {
@@ -73,11 +62,7 @@ pub(super) fn append(hwnd: HWND, view: HWND, body: &str, force_end: bool) {
     replace_from(hwnd, view, end, body, force_end);
 }
 
-/// Muestra «Traducir» solo si el texto OCR es otro idioma con claridad
-/// y no se está respondiendo ya.
 pub(super) fn refresh_translate_button(hwnd: HWND, text: &str) {
-    // El texto se guarda siempre (aunque haya una respuesta en curso y
-    // no se pueda mostrar): `finish` lo reevalúa al terminar.
     let show = with(hwnd, |c| {
         c.translate_text = text.to_string();
         if c.cancel.is_some() || c.translate_used {
@@ -125,8 +110,6 @@ pub(super) fn vision_off_suggestion_text(model: &str, sees: Option<bool>) -> Str
     }
 }
 
-// ---------- Conversación ----------
-
 pub(super) fn flush(hwnd: HWND, final_text: bool) {
     if let Some((hwnd, view, start, text, template, sources, direct)) = with(hwnd, |c| {
         c.dirty = false;
@@ -142,18 +125,12 @@ pub(super) fn flush(hwnd: HWND, final_text: bool) {
     }
 }
 
-/// Cierra la respuesta en curso guardando lo recibido. Con `stopped`
-/// (pulsó «Parar») no se pierde la pregunta aunque no haya texto.
 pub(super) fn finish(hwnd: HWND, stopped: bool) {
     flush(hwnd, true);
     enum Outcome {
-        /// Respuesta nueva guardada.
         New,
-        /// Reintento sin texto: la respuesta anterior vuelve.
         Restored,
-        /// Sin texto y sin respuesta anterior que restaurar.
         None,
-        /// Parado sin texto: la pregunta del usuario se conserva.
         StoppedEmpty,
     }
     let outcome = with(hwnd, |c| {
@@ -163,17 +140,12 @@ pub(super) fn finish(hwnd: HWND, stopped: bool) {
         let direct = std::mem::take(&mut c.pending_direct);
         if text.trim().is_empty() {
             if let Some(prev) = c.stashed_prev.take() {
-                // La vista no se ha tocado (sin deltas) y el historial
-                // recupera la respuesta anterior, solo con texto.
                 c.conv.messages.push(prev);
                 if let Err(e) = c.conv.save() {
                     eprintln!("No se pudo guardar el historial: {e}");
                 }
                 Outcome::Restored
             } else if stopped {
-                // Parado sin texto: la pregunta queda en el historial
-                // (y vuelve a la caja) para reintentar; no se marca
-                // como error ni se pierde.
                 Outcome::StoppedEmpty
             } else {
                 c.conv.messages.pop();
@@ -190,13 +162,9 @@ pub(super) fn finish(hwnd: HWND, stopped: bool) {
     }).unwrap_or(Outcome::None);
     match outcome {
         Outcome::New => {
-            // Tras el `flush` (que reescribe desde `start`): la
-            // sugerencia se añade aquí, no se borra.
             if let Some((view, suggestion)) = with(hwnd, |c| c.view).zip(with(hwnd, |c| c.pending_vision_off_suggestion.take()).flatten()) {
                 append(hwnd, view, &md::plain(&vision_off_suggestion_text(&suggestion.0, suggestion.1), md::MUTED), true);
             }
-            // Con texto legible y envío desactivado, el botón sale
-            // al terminar, no durante la respuesta.
             if with(hwnd, |c| c.shot.is_some() && c.pending_vision_off.is_some()) == Some(true) {
                 show_enable_vision_button(hwnd);
             }
@@ -228,9 +196,6 @@ pub(super) fn finish(hwnd: HWND, stopped: bool) {
             }
         }
     }
-    // La petición terminó: si «Traducir» no se usó y ya se conoce el
-    // texto de la captura, se vuelve a evaluar (por si llegó con otra
-    // respuesta en curso y `refresh_translate_button` no lo mostró).
     if let Some(text) = with(hwnd, |c| {
         if c.translate_used || c.translate_text.trim().is_empty() {
             None
@@ -247,9 +212,6 @@ pub(super) fn finish(hwnd: HWND, stopped: bool) {
 }
 
 pub(super) fn stop(hwnd: HWND) {
-    // Solo la respuesta en curso: el OCR de fondo sigue, para que
-    // «Traducir» pueda ofrecerse. Se cancela al cerrar la ventana o al
-    // cambiar de captura, vía `cancel_ocr`.
     let running = with(hwnd, |c| match &c.cancel {
         Some(f) => {
             f.request();
@@ -273,8 +235,6 @@ pub(super) fn set_status(hwnd: HWND, s: &str) {
     }
 }
 
-/// Reescribe los textos de los botones con el idioma actual (al
-/// abrir y al cambiar el idioma en Ajustes, vía `config_changed`).
 pub(super) fn retext_buttons(hwnd: HWND) {
     if let Some((hwnd, send, again, translate, enable, sel, save, save_as, copy, busy, select_text, text_back, text_copy, text_activate, text_stop)) = with(hwnd, |c| (
         c.hwnd, c.send, c.again, c.translate_btn, c.enable_btn, c.sel_btn, c.save_btn, c.save_as_btn, c.copy_btn, c.cancel.is_some(),
@@ -293,9 +253,6 @@ pub(super) fn retext_buttons(hwnd: HWND) {
         set_text(text_copy, crate::i18n::t_current(crate::i18n::Key::TextCopyAll));
         set_text(text_activate, crate::i18n::t_current(crate::i18n::Key::TextActivate));
         set_text(text_stop, crate::i18n::t_current(crate::i18n::Key::Stop));
-        // El ancho de los botones de captura se mide por texto
-        // (`capture_button_rects`): sin relayout, un cambio de idioma
-        // deja los botones con el ancho del idioma anterior y cortan.
         layout(hwnd);
         unsafe {
             for h in [send, again, translate, enable, sel, save, save_as, copy, select_text, text_back, text_copy, text_activate, text_stop] {
@@ -318,8 +275,6 @@ pub(super) fn on_enable_vision_click(hwnd: HWND) {
             ask_mode_inner(hwnd, retry.text, retry.auto, retry.forced, retry.replace);
         }
         Err(e) => {
-            // Sin fingir que se activó: el botón vuelve para reintentar
-            // y el error se muestra en la conversación.
             with(hwnd, |c| c.pending_vision_off = Some(retry));
             show_enable_vision_button(hwnd);
             if let Some(view) = with(hwnd, |c| c.view) {
@@ -348,8 +303,6 @@ pub(super) fn refresh_capture_buttons(hwnd: HWND) {
     }
 }
 
-// ---------- Vista «Seleccionar texto» ----------
-
 pub(super) unsafe fn round_rect(dc: HDC, r: &RECT, color: COLORREF, radius: i32) {
     let (b, p) = (CreateSolidBrush(color), CreatePen(PS_SOLID, 1, color));
     let (ob, op) = (SelectObject(dc, b), SelectObject(dc, p));
@@ -367,12 +320,8 @@ pub(super) unsafe fn paint(hwnd: HWND) {
     let dpi = dpi_of(hwnd);
     round_rect(dc, &a.panel, PANEL, scale(14, dpi));
     let small = shared_pair(dpi).small;
-    // Con la vista de texto abierta, la foto y el estado principal no
-    // se pintan por debajo: solo queda la vista y sus botones.
     with(hwnd, |c| {
         if c.text_active {
-            // Error de la vista de texto, fuera del RichEdit: su hueco
-            // lo reserva `layout(hwnd)` y aquí se dibuja la línea.
             if let Some(e) = &c.text_error {
                 let mut client = RECT::default();
                 unsafe { let _ = GetClientRect(hwnd, &mut client); }
@@ -451,9 +400,6 @@ pub(super) unsafe fn draw_button(d: &DRAWITEMSTRUCT) {
             let _ = DrawTextW(d.hDC, &mut t, &mut tr, DT_SINGLELINE | DT_VCENTER);
         }
         _ if is_stop => {
-            // «Parar» distinguible de «Enviar» sin depender solo del
-            // texto: texto, hueco y cuadrado centrados juntos en el
-            // botón (medido con la fuente ya seleccionada).
             let mut sz = SIZE { cx: 0, cy: 0 };
             let _ = GetTextExtentPoint32W(d.hDC, &t, &mut sz);
             let (mut text_r, sq_rect) = text_view::stop_group_rect(r, sz.cx, dpi);

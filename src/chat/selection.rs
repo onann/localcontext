@@ -23,12 +23,6 @@ pub(super) fn open_url(dest: &str) {
     }
 }
 
-/// Destino del campo `HYPERLINK` de la selección, con `EM_STREAMOUT`:
-/// el texto visible no basta, porque el destino va en el grupo oculto.
-/// El destino ya va codificado en porcentaje en el campo: se devuelve
-/// tal cual, sin descodificarlo (descodificarlo rompería `?q=Visual%20Studio`
-/// o convertiría `C#` en un fragmento). La selección previa se restaura
-/// y `EN_SELCHANGE` se suprime mientras se cambia la selección.
 pub(super) fn field_destination(view: HWND, range: CHARRANGE) -> Option<String> {
     let mut prev_sel = CHARRANGE::default();
     let _ = send(view, EM_EXGETSEL, 0, &mut prev_sel as *mut _ as isize);
@@ -47,7 +41,6 @@ pub(super) fn field_destination(view: HWND, range: CHARRANGE) -> Option<String> 
     (!dest.is_empty()).then_some(dest)
 }
 
-/// Texto visible del rango, sin el destino oculto de un campo.
 pub(super) fn text_range(view: HWND, range: CHARRANGE) -> String {
     if range.cpMax <= range.cpMin || range.cpMax - range.cpMin > 65536 {
         return String::new();
@@ -59,9 +52,6 @@ pub(super) fn text_range(view: HWND, range: CHARRANGE) -> String {
     String::from_utf16_lossy(&buf[..end])
 }
 
-/// Normaliza los saltos de `EM_GETTEXTEX` a `\r\n` y quita el U+200B
-/// que se añade a los campos cuyo resultado es la propia URL: `\r`,
-/// `\n` y el salto suave `\v` (U+000B, de `\line`) son todos `\r\n`.
 pub(super) fn normalize_line_breaks(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
@@ -81,11 +71,6 @@ pub(super) fn normalize_line_breaks(text: &str) -> String {
     out
 }
 
-/// Solo el texto visible de la selección: `EM_GETTEXTEX` con
-/// `GT_SELECTION | GT_NOHIDDENTEXT` no devuelve la parte oculta de los
-/// campos (`HYPERLINK "…"`) ni el U+200B de los enlaces. `GT_USECRLF`
-/// devuelve `\r\n` (el búfer va sobredimensionado: cada `\r` crece un
-/// carácter) y `normalize_line_breaks` remata los saltos suaves.
 pub(super) fn selection_text(view: HWND) -> Option<(CHARRANGE, String)> {
     let mut range = CHARRANGE::default();
     send(view, EM_EXGETSEL, 0, &mut range as *mut _ as isize);
@@ -95,8 +80,6 @@ pub(super) fn selection_text(view: HWND) -> Option<(CHARRANGE, String)> {
     let n = ((range.cpMax - range.cpMin) + 1).max(2) as usize;
     let mut buf = vec![0u16; 2 * n + 3];
     let gte = GETTEXTEX {
-        // `cb` es el tamaño del búfer en bytes y 1200 (UTF-16) devuelve
-        // los caracteres en UTF-16LE, no en el codepage ANSI por defecto.
         cb: (buf.len() * 2) as u32,
         flags: GETTEXTEX_FLAGS(GT_SELECTION.0 | GT_NOHIDDENTEXT.0 | GT_USECRLF.0),
         codepage: 1200,
@@ -120,12 +103,15 @@ pub(super) fn hide_selection_button(hwnd: HWND) {
     });
 }
 
-/// Rectángulo del botón flotante junto al ancla de la selección: centrado
-/// sobre ella, encima si cabe y si no debajo del fondo real de la línea,
-/// sin salirse de la vista. `anchor` y `line_bottom` van en coordenadas
-/// de cliente del RichEdit y `view` en las de la ventana padre: se suman
-/// `view.left`/`view.top` al convertir. `None` si el ancla está fuera de
-/// la zona visible del cliente.
+/// Posición de un carácter en la vista: `EM_POSFROMCHAR` la
+/// devuelve codificada en el valor de retorno (palabra baja = x,
+/// alta = y); el `POINT` del `lParam` queda en (0, 0).
+pub(super) fn char_pos(view: HWND, cp: i32) -> POINT {
+    let mut pt = POINT::default();
+    let ret = send(view, EM_POSFROMCHAR, cp as usize, &mut pt as *mut _ as isize);
+    POINT { x: (ret & 0xffff) as i16 as i32, y: ((ret >> 16) & 0xffff) as i16 as i32 }
+}
+
 pub(super) fn selection_button_rect(anchor: POINT, line_bottom: i32, view: RECT, bw: i32, bh: i32, gap: i32) -> Option<RECT> {
     if anchor.x < 0 || anchor.x >= view.right - view.left || anchor.y < 0 || anchor.y >= view.bottom - view.top {
         return None;
@@ -149,37 +135,30 @@ pub(super) fn selection_button_rect(anchor: POINT, line_bottom: i32, view: RECT,
 pub(super) unsafe fn place_selection_button(hwnd: HWND, view: HWND, btn: HWND, range: CHARRANGE) -> bool {
     let dpi = dpi_of(hwnd);
     let (bw, bh) = (scale(200, dpi), scale(28, dpi));
-    let mut pt = POINT::default();
     let cp = if range.cpMax > range.cpMin { range.cpMax - 1 } else { range.cpMin };
-    let _ = send(view, EM_POSFROMCHAR, cp as usize, &mut pt as *mut _ as isize);
-    // Fondo real de la línea: `y` de la siguiente línea, o una altura
-    // de línea si el ancla ya está en la última.
+    let pt = char_pos(view, cp);
     let mut line_bottom = pt.y + scale(28, dpi);
     let line = send(view, EM_LINEFROMCHAR, cp as usize, 0);
     let count = send(view, EM_GETLINECOUNT, 0, 0);
     if line >= 0 && line + 1 < count {
         let next_start = send(view, EM_LINEINDEX, (line + 1) as usize, 0);
-        let mut next_pt = POINT::default();
-        if send(view, EM_POSFROMCHAR, next_start as usize, &mut next_pt as *mut _ as isize) != 0 {
-            line_bottom = next_pt.y;
+        if next_start >= 0 {
+            line_bottom = char_pos(view, next_start as i32).y;
         }
     }
     let v = areas(hwnd).view;
-    let Some(r) = selection_button_rect(pt, line_bottom, v, bw, bh, scale(6, dpi)) else {
+    let Some(r) = selection_button_rect(pt, line_bottom, v, bw, bh, scale(6, dpi))
+        .or_else(|| selection_button_rect(POINT { x: 0, y: 0 }, 0, v, bw, bh, scale(6, dpi))) else {
         return false;
     };
     let _ = SetWindowPos(btn, None, r.left, r.top, bw, bh, SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
     true
 }
 
-/// Texto que va al portapapeles: visible, con saltos `\r\n` y sin el
-/// U+200B que se añade a los campos cuyo resultado es la propia URL.
 pub(super) fn clipboard_text(text: &str) -> String {
     normalize_line_breaks(text)
 }
 
-/// Pone el texto visible (sin U+200B) en el portapapeles como
-/// `CF_UNICODETEXT` (13: la feature `Win32_System_Ole` no está cargada).
 pub(super) fn copy_visible_selection(view: HWND) {
     let Some((_, text)) = selection_text(view) else { return };
     let clean = clipboard_text(&text);
@@ -196,7 +175,7 @@ pub(super) fn copy_visible_selection(view: HWND) {
             if !ptr.is_null() {
                 std::ptr::copy_nonoverlapping(wide_text.as_ptr(), ptr, wide_text.len());
                 let _ = GlobalUnlock(handle);
-                let _ = SetClipboardData(13, HANDLE(handle.0));
+                let _ = SetClipboardData(windows::Win32::System::Ole::CF_UNICODETEXT.0 as u32, HANDLE(handle.0));
             }
         }
         let _ = CloseClipboard();
@@ -218,8 +197,6 @@ pub(super) fn quote_text(text: &str, draft: &str) -> String {
     }
 }
 
-/// Muestra u oculta el botón según la selección actual, sin enviar
-/// mensajes dentro de los préstamos de `with`.
 pub(super) fn update_selection_button(hwnd: HWND) {
     let Some((hwnd, view)) = with(hwnd, |c| (c.hwnd, c.view)) else { return };
     let Some((range, text)) = selection_text(view) else {
@@ -234,7 +211,6 @@ pub(super) fn update_selection_button(hwnd: HWND) {
         return;
     };
     if !unsafe { place_selection_button(hwnd, view, btn, range) } {
-        // Ancla fuera de la zona visible: no se muestra el botón.
         hide_selection_button(hwnd);
     }
 }
@@ -312,8 +288,6 @@ pub(super) unsafe fn open_link(view: HWND, l: &ENLINK) {
     if l.msg != WM_LBUTTONUP {
         return;
     }
-    // Arrastrando para seleccionar y soltando sobre un enlace: hay
-    // selección no vacía, no se abre nada.
     let mut sel = CHARRANGE::default();
     let _ = send(view, EM_EXGETSEL, 0, &mut sel as *mut _ as isize);
     if sel.cpMax > sel.cpMin {
@@ -323,14 +297,12 @@ pub(super) unsafe fn open_link(view: HWND, l: &ENLINK) {
     if range.cpMax <= range.cpMin || range.cpMax - range.cpMin > 2048 {
         return;
     }
-    // El destino va en el grupo oculto del campo: se lee con EM_STREAMOUT.
     if let Some(dest) = field_destination(view, range) {
         if links::is_safe_http_url(&dest) {
             open_url(&dest);
         }
         return;
     }
-    // Sin campo: solo se abre si el texto visible es una URL segura.
     let text = text_range(view, range);
     if links::is_safe_http_url(text.trim()) {
         open_url(text.trim());

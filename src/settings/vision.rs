@@ -1,6 +1,3 @@
-//! Tarjeta de visión: estados comprobado/declarado, geometría y
-//! la sonda real del botón «Comprobar».
-
 use super::*;
 use crate::llm;
 
@@ -9,14 +6,9 @@ pub(super) enum VisionUi {
     Yes,
     No,
     Unknown,
-    /// Declarado solo texto pero sin comprobar: no se afirma que no
-    /// vea imágenes; la primera captura lo comprobará.
     DeclaredTextOnly,
     Checking,
-    /// Envío de la imagen desactivado, con el modelo comprobado o
-    /// declarado como con visión.
     OffSees,
-    /// Envío de la imagen desactivado sin saber si el modelo ve.
     Off,
 }
 
@@ -42,7 +34,6 @@ impl VisionUi {
             Self::Off => crate::i18n::t_current(crate::i18n::Key::VisionOffSubtitle).to_string(),
         }
     }
-    /// Verde = sí, ámbar = no (no es un error), gris = sin confirmar, acento = comprobando.
     fn color(self) -> COLORREF {
         match self {
             Self::Yes => theme::SUCCESS,
@@ -68,11 +59,6 @@ impl VisionUi {
     }
 }
 
-/// Estado de visión para un endpoint y un modelo explícitos: el llamante
-/// decide qué modelo mirar (en `CBN_SELCHANGE`, el seleccionado). Pregunta
-/// al módulo de `llm` (disco, sesión y declarado, sin red). Con el envío
-/// desactivado manda el interruptor de la ventana: `Off` (o `OffSees` si
-/// se sabe que el modelo ve), sin guardar nada.
 pub(super) fn vision_state_for(endpoint: &str, model: &str, use_vision: bool) -> (VisionUi, Option<String>) {
     if CHECKING.get() {
         return (VisionUi::Checking, None);
@@ -80,9 +66,6 @@ pub(super) fn vision_state_for(endpoint: &str, model: &str, use_vision: bool) ->
     ui_for(&llm::knowledge_for(endpoint, model), use_vision)
 }
 
-/// Conocimiento -> tarjeta: `OffSees` solo si se sabe que ve (comprobado
-/// o declarado). Declarado solo texto sin comprobar no se afirma «sin
-/// visión»: la primera captura lo comprobará.
 fn ui_for(knowledge: &llm::VisionKnowledge, use_vision: bool) -> (VisionUi, Option<String>) {
     if !use_vision {
         return if llm::sees(knowledge).is_some() {
@@ -112,10 +95,6 @@ pub(super) struct CardLayout {
     pub(super) check: RECT,
 }
 
-/// Geometría de la tarjeta de visión (500×84 lógicos): icono de 32 px
-/// centrado en vertical, título a y=14, subtítulo a y=38, origen a y=58
-/// y «Comprobar» dentro, a la derecha y centrado; su ancho (en píxeles
-/// físicos) se mide según su texto al crear la ventana.
 pub(super) fn card_layout(rc: &RECT, dpi: u32, check_w: i32) -> CardLayout {
     let s = |v| scale(v, dpi);
     let h = rc.bottom - rc.top;
@@ -144,9 +123,6 @@ pub(super) extern "system" fn card_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
             let _ = GetClientRect(h, &mut rc);
             let (state, origin) = vision_state(&u);
             let lay = card_layout(&rc, u.dpi, scale(104, u.dpi));
-            // Todo el rectángulo antes del redondeado: sin esto las
-            // esquinas salen blancas (el rectángulo redondeado no las
-            // rellena y WM_ERASEBKGND no pinta nada).
             theme::fill_rect_color(dc, &rc, theme::BG);
             theme::round_rect_bordered(dc, &rc, state.bg(), state.color(), scale(6, u.dpi));
             theme::round_rect_fill(dc, &lay.icon, state.color(), lay.icon.bottom - lay.icon.top);
@@ -181,9 +157,6 @@ pub(super) fn update_vision_status() {
     }
 }
 
-/// El chat activó el envío (guardándolo ya en disco): si Ajustes está
-/// abierto, su interruptor y su tarjeta reflejan el cambio, para que un
-/// «Guardar» posterior no lo vuelva a apagar.
 pub(crate) fn vision_enabled_from_chat() {
     let Some(u) = ui() else { return };
     UI.with_borrow_mut(|state| {
@@ -197,8 +170,6 @@ pub(crate) fn vision_enabled_from_chat() {
     update_vision_status();
 }
 
-/// Actualiza la tarjeta con un endpoint y un modelo dados (sin releer los
-/// controles, para que el seleccionado mande sobre el texto anterior).
 pub(super) fn update_vision_for(u: &Ui, endpoint: &str, model: &str) {
     let (state, _) = vision_state_for(endpoint, model, u.vision_state);
     let title = state.title();

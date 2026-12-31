@@ -20,9 +20,6 @@ pub(super) fn is_reusable_hidden(hwnd: HWND) -> bool {
     if unsafe { IsWindowVisible(hwnd).as_bool() } {
         return false;
     }
-    // Fuera del préstamo: `window_text` envía `WM_GETTEXT`. Solo se lee
-    // el texto si ya cumplieron las demás condiciones; sin ventana
-    // registrada o si alguna falla, se devuelve `false` sin leerlo.
     let Some(input) = with(hwnd, |c| {
         (c.window_state == WindowState::Closed && c.cancel.is_none()).then_some(c.input)
     })
@@ -36,14 +33,10 @@ pub(super) fn reusable_hidden() -> Option<HWND> {
     mru_hwnds().into_iter().find(|h| is_reusable_hidden(*h))
 }
 
-/// ¿Sigue registrada la ventana `id` en `hwnd`? Descarta avisos de
-/// una ventana ya cerrada aunque el sistema reutilice su `HWND`.
 pub(super) fn is_current(hwnd: HWND, id: WindowId) -> bool {
     CHATS.with(|c| c.borrow().matches(hwnd, id))
 }
 
-/// Ventana raíz (de nivel superior) de un control hijo: la de chat
-/// de la que forma parte, sin pasar por «la ventana actual».
 pub(super) fn root(hwnd: HWND) -> HWND {
     unsafe {
         let r = GetAncestor(hwnd, GA_ROOT);
@@ -51,13 +44,10 @@ pub(super) fn root(hwnd: HWND) -> HWND {
     }
 }
 
-/// Par de fuentes compartidas de la escala `dpi`, sin adquirirlas.
 pub(super) fn shared_pair(dpi: u32) -> FontPair {
     SHARED_FONTS.with(|f| f.borrow().pair(dpi)).unwrap_or_default()
 }
 
-/// Orden Z real de `hwnds` de arriba a abajo, recorriendo con
-/// `GetWindow(..., GW_HWNDNEXT)` desde cada ventana hacia abajo.
 pub(super) fn z_order_top_to_bottom(hwnds: &[HWND]) -> Vec<HWND> {
     let mut sorted = hwnds.to_vec();
     for i in 0..sorted.len() {
@@ -82,11 +72,6 @@ pub(super) fn z_order_top_to_bottom(hwnds: &[HWND]) -> Vec<HWND> {
     sorted
 }
 
-/// Oculta chats y ventanas auxiliares (Ajustes y búsqueda) para
-/// capturar, sin tocar su estado: sin temporizadores ni limpieza.
-/// Guarda `HWND` + id, posición, si estaba maximizada y el foco previo.
-/// Minimizadas o ya ocultas no se tocan; si ya hay una foto, no se
-/// vuelve a ocultar (el selector ya está abierto).
 pub fn hide_for_capture() {
     if CAPTURE_SNAPSHOT.with(|s| s.borrow().is_some()) {
         return;
@@ -116,8 +101,6 @@ pub fn hide_for_capture() {
         }
         let foreground = GetForegroundWindow();
         if chats.is_empty() && tools.is_empty() {
-            // Nada que ocultar: no se crea foto; el foco no se toca.
-            // (Si había una foto previa ya se habría salido arriba.)
             return;
         }
         let mut hidden: Vec<HWND> = chats.iter().map(|c| c.hwnd).collect();
@@ -142,9 +125,6 @@ pub fn hide_for_capture() {
     }
 }
 
-/// Muestra una ventana restaurada justo detrás de `insert_after`,
-/// sin activarla: con su rectángulo si no estaba maximizada y con
-/// `NOMOVE|NOSIZE` si lo estaba, para conservar el maximizado.
 pub(super) unsafe fn show_restored(hwnd: HWND, rect: RECT, maximized: bool, insert_after: HWND) {
     let _ = SetWindowDisplayAffinity(hwnd, WDA_NONE);
     if maximized {
@@ -154,21 +134,11 @@ pub(super) unsafe fn show_restored(hwnd: HWND, rect: RECT, maximized: bool, inse
     }
 }
 
-/// Restaura lo ocultado por `hide_for_capture`, siempre: captura
-/// correcta, cancelación, fallo o límite. Con `success`, las ventanas
-/// vuelven detrás de la nueva sin activarse y sin tocar el foco; en
-/// cancelación/fallo el foco vuelve al previo. El orden Z se guarda en
-/// la foto y se restaura en ese orden, con `SetWindowPos` encadenando
-/// cada ventana detrás de la anterior, y con las auxiliares en su sitio.
-/// Devuelve si había foto.
 pub fn restore_after_capture(success: bool) -> bool {
     let Some(snap) = CAPTURE_SNAPSHOT.with(|s| s.borrow_mut().take()) else {
         return false;
     };
     unsafe {
-        // En éxito la ventana nueva (la abierta más reciente, no en la
-        // foto) queda arriba de todas las restauradas; sin ella, o en
-        // cancelación, la primera restaurada va al frente.
         let mut insert_after: Option<HWND> = None;
         if success {
             insert_after = mru_hwnds().into_iter().find(|h| {
@@ -177,8 +147,6 @@ pub fn restore_after_capture(success: bool) -> bool {
             });
         }
         let insert_after = insert_after.unwrap_or(HWND_TOP);
-        // Sin orden Z guardado (foto creada a mano en pruebas): chats
-        // y luego ventanas auxiliares.
         let order = if snap.z.is_empty() {
             let mut v: Vec<HWND> = snap.chats.iter().map(|c| c.hwnd).collect();
             v.extend(snap.tools.iter().map(|t| t.hwnd));
@@ -198,8 +166,6 @@ pub fn restore_after_capture(success: bool) -> bool {
                     behind = hwnd;
                 }
             } else if let Some(snap_chat) = snap.chats.iter().find(|c| c.hwnd == hwnd) {
-                // Solo restaurar la ventana que se ocultó: descarta si
-                // el HWND se reutilizó o la conversación cambió.
                 let still = with(hwnd, |c| (c.id == snap_chat.id && c.window_state == WindowState::HiddenForCapture).then_some(c.hwnd));
                 if let Some(hwnd) = still.flatten() {
                     with(hwnd, |c| c.window_state = WindowState::Open);
@@ -230,12 +196,8 @@ pub(super) fn show_chat(hwnd: HWND) {
         }
         make_thumb(hwnd);
     }
-    // Sin ventana (destruida tras 60 s oculta) no hay nada que mostrar:
-    // la próxima captura o historial abrirá una nueva con `open`.
 }
 
-/// Cancela el OCR en espera de la ventana (si lo hay) sin tocar el
-/// estado de la vista de texto.
 pub(super) fn cancel_ocr(hwnd: HWND) {
     with(hwnd, |c| {
         if let Some(f) = &c.ocr_cancel {
@@ -245,7 +207,6 @@ pub(super) fn cancel_ocr(hwnd: HWND) {
     });
 }
 
-/// Cancela el OCR en espera de la vista de texto (si lo hay).
 pub(super) fn cancel_text_ocr(hwnd: HWND) {
     with(hwnd, |c| {
         if let Some(f) = &c.text_ocr_cancel {
@@ -255,12 +216,6 @@ pub(super) fn cancel_text_ocr(hwnd: HWND) {
     });
 }
 
-/// Cierra una ventana: para respuesta y lectura de texto, re-lee el
-/// borrador tras parar y lo guarda en memoria por conversación si
-/// queda texto; con borrador se destruye al momento (y antes la
-/// cerrada reutilizable anterior), sin texto queda oculta como la
-/// única cerrada reutilizable. X, Alt+F4, Esc y «Cerrar todas»
-/// pasan por aquí.
 pub(super) fn close_window(hwnd: HWND) {
     cancel_ocr(hwnd);
     if with(hwnd, |c| c.text_active).unwrap_or(false) {
@@ -274,8 +229,6 @@ pub(super) fn close_window(hwnd: HWND) {
     if has_draft {
         DRAFTS.with(|d| crate::chat_windows::drafts_insert(&mut d.borrow_mut(), &conv_id, draft));
     }
-    // Como mucho una cerrada en memoria: al cerrar otra, la anterior
-    // se destruye al momento, no a los 60 s.
     for h in all_hwnds() {
         if h != hwnd && with(h, |c| c.window_state == WindowState::Closed).unwrap_or(false) {
             destroy_chat(h);
@@ -285,9 +238,6 @@ pub(super) fn close_window(hwnd: HWND) {
         destroy_chat(hwnd);
         return;
     }
-    // Sin borrador queda oculta reutilizable, pero como `hide_chat`:
-    // suelta la captura sin comprimir y la miniatura, y programa el
-    // trim a 2 s y la destrucción a 60 s si sigue oculta e inactiva.
     if let Some(shot) = with(hwnd, |c| c.shot.clone()).flatten() {
         shot.release_img();
     }
@@ -302,8 +252,6 @@ pub(super) fn close_window(hwnd: HWND) {
     }
 }
 
-/// Si la ventana está oculta y no hay respuesta ni texto sin enviar,
-/// programa su destrucción.
 pub(super) fn schedule_destroy_if_idle(hwnd: HWND) {
     let Some((hwnd, busy, input)) = with(hwnd, |c| (c.hwnd, c.cancel.is_some(), c.input)) else { return };
     if unsafe { IsWindowVisible(hwnd).as_bool() } || busy || !window_text(input).is_empty() {
@@ -340,8 +288,6 @@ pub(super) fn destroy_chat(hwnd: HWND) {
         let _ = KillTimer(hwnd, TIMER_TRIM);
         let _ = KillTimer(hwnd, TIMER_FLUSH);
         let _ = KillTimer(hwnd, TIMER_STATUS);
-        // Vaciar todos los WM_APP_* en cola, liberando sus Box: cada
-        // uno lleva su tipo de aviso en el LPARAM.
         let mut m = MSG::default();
         for msg in [WM_APP_EVENT, WM_APP_OCR_DETECTED, WM_APP_CAPTURE_RESULT, WM_APP_TEXT_EVENT, WM_APP_TEXT_OCR, WM_APP_TEXT_VISION] {
             while PeekMessageW(&mut m, hwnd, msg, msg, PM_REMOVE).as_bool() {
@@ -363,7 +309,6 @@ pub(super) fn destroy_chat(hwnd: HWND) {
     trim_working_set();
 }
 
-/// Conversación nueva a partir de una captura, colocada junto a la selección.
 pub fn start(owner: HWND, img: Image, rect: RECT, capture: crate::image::CaptureInfo) -> bool {
     let cfg = Config::load();
     let Some(hwnd) = open(owner, Conversation::new(), Arc::new(Shot::new_with_capture(img, capture)), Some(rect)) else { return false };
@@ -375,13 +320,9 @@ pub fn start(owner: HWND, img: Image, rect: RECT, capture: crate::image::Capture
 }
 
 pub fn resume(owner: HWND, conv: Conversation) {
-    // Solo se leen los bytes de `<id>.png` (reducido): se comprueba
-    // que decodifica sin retener el BGRA, y el `Shot` reabierto sabe
-    // dónde está `<id>-full.png` sin decodificarlo hasta usarlo.
     let reduced = std::fs::read(image_path(&conv.id))
         .ok()
         .filter(|b| Image::from_png(b).is_ok());
-    // Sin imagen (borrada a mano) la conversación se puede leer, pero no continuar.
     match reduced {
         Some(bytes) => {
             let full = crate::history::full_path(&conv.id);
@@ -394,16 +335,12 @@ pub fn resume(owner: HWND, conv: Conversation) {
                 c.shot = None;
                 c.thumb = None;
             });
-            // Sin imagen ni miniatura: botones y menú contextual fuera
-            // (open() ya los había habilitado con el blanco).
             refresh_capture_buttons(hwnd);
         }
     }
 }
 
 pub(super) fn open(owner: HWND, conv: Conversation, shot: Arc<Shot>, near: Option<RECT>) -> Option<HWND> {
-    // Conversación ya abierta: traer su ventana al frente sin tocar su
-    // estado. Dos ventanas nunca editan la misma conversación.
     if let Some(hwnd) = find_by_conv(&conv.id) {
         focus_window(hwnd);
         return Some(hwnd);
@@ -446,7 +383,6 @@ pub(super) fn open(owner: HWND, conv: Conversation, shot: Arc<Shot>, near: Optio
         c.pending_vision_off_suggestion = None;
         c.last_forced = None;
         c.stashed_prev = None;
-        // Sin datos de la conversación anterior: la reutilizable se vacía.
         c.text_active = false;
         c.text_state = None;
         c.text_cancel = None;
@@ -469,19 +405,11 @@ pub(super) fn open(owner: HWND, conv: Conversation, shot: Arc<Shot>, near: Optio
         (c.view, c.input)
     })?;
     update_window_title(hwnd);
-    // El botón «Traducir» no debe esperar al OCR ni retrasar la primera
-    // petición. Con un modelo sin visión el OCR lo hace la petición y
-    // llega por `Event::Ocr`: un solo OCR por captura. Con visión, se
-    // hace en otro hilo y sin retrasar la primera respuesta.
     if let Some(t) = with(hwnd, |c| c.conv.ocr.clone()).flatten().filter(|t| !t.trim().is_empty()) {
         refresh_translate_button(hwnd, &t);
     } else if crate::llm::initial(&cfg, false) {
         let window_id = with(hwnd, |c| c.id).unwrap_or(WindowId::UNASSIGNED);
         let target = hwnd.0 as isize;
-        // Por la cola única de OCR: con un hilo por ventana el pico era
-        // de decenas de MiB por ventana. El manejador valida que el
-        // `conv_id` siga siendo el actual, así que el retraso en cola
-        // no contamina otra captura.
         let conv_id_ocr = conv_id.clone();
         let ocr_cancel = crate::ocr::submit(shot, Box::new(move |result| {
             if let Ok(t) = result {
@@ -494,13 +422,6 @@ pub(super) fn open(owner: HWND, conv: Conversation, shot: Arc<Shot>, near: Optio
     }
     refresh_capture_buttons(hwnd);
     make_thumb(hwnd);
-    // Con la miniatura hecha, el original a tamaño completo se guarda
-    // en `-full.png` en un hilo propio: al terminar, el propio hilo
-    // suelta el BGRA, así que la ventana no lo retiene hasta enviar.
-    // Guardar/Copiar caen al fichero, y si la escritura falla se
-    // conserva la imagen viva para reintentar. Si cabe en `MAX_SEND`
-    // no hace nada. El envío lo vuelve a pedir: si ya está guardado
-    // (o en curso) no reescribe nada.
     if let Some(shot) = with(hwnd, |c| c.shot.clone()).flatten() {
         let _ = shot.preserve_full_async(&crate::history::full_path(&conv_id));
     }
@@ -532,7 +453,6 @@ pub(super) fn idle_status() -> String {
 
 pub(super) fn message_rtf(m: &Message, template: &str, final_text: bool) -> String {
     if m.role == "user" {
-        // En los mensajes del usuario no hay enlaces de palabras clave.
         md::label(crate::i18n::t_current(crate::i18n::Key::You)) + &md::plain(&m.text, md::TEXT)
     } else {
         let body = if m.direct {
@@ -563,8 +483,6 @@ pub(super) fn create(owner: HWND, conv: &Conversation) -> Option<HWND> {
         };
         let view = child(w!("RICHEDIT50W"), w!(""), WS_VSCROLL.0 | (ES_MULTILINE | ES_READONLY) as u32, 0).ok()?;
         let input = child(w!("EDIT"), w!(""), WS_TABSTOP.0 | (ES_MULTILINE | ES_AUTOVSCROLL) as u32, ID_INPUT).ok()?;
-        // Títulos iniciales en el idioma actual; `retext_buttons(hwnd)` los
-        // vuelve a fijar (y los actualiza al cambiar el idioma).
         let send_w = crate::util::wide(crate::i18n::t_current(crate::i18n::Key::Send));
         let again_w = crate::util::wide(crate::i18n::t_current(crate::i18n::Key::NewCapture));
         let translate_w = crate::util::wide(crate::i18n::t_current(crate::i18n::Key::Translate));
@@ -579,8 +497,6 @@ pub(super) fn create(owner: HWND, conv: &Conversation) -> Option<HWND> {
             WINDOW_EX_STYLE(0), w!("BUTTON"), PCWSTR(translate_w.as_ptr()),
             WINDOW_STYLE(WS_CHILD.0 | BS_OWNERDRAW as u32), 0, 0, 10, 10, hwnd, HMENU(ID_TRANSLATE as *mut _), instance(), None,
         ).ok()?;
-        // Botón flotante de selección: sin WS_VISIBLE ni tabulación, para no
-        // robar el foco; se muestra con SWP_NOACTIVATE.
         let sel_btn = CreateWindowExW(
             WINDOW_EX_STYLE(0), w!("BUTTON"), PCWSTR(sel_w.as_ptr()),
             WINDOW_STYLE(WS_CHILD.0 | BS_OWNERDRAW as u32), 0, 0, 10, 10, hwnd, HMENU(ID_SEL as *mut _), instance(), None,
@@ -592,7 +508,6 @@ pub(super) fn create(owner: HWND, conv: &Conversation) -> Option<HWND> {
         let save_btn = child(w!("BUTTON"), PCWSTR(save_w.as_ptr()), WS_TABSTOP.0 | BS_OWNERDRAW as u32, ID_SAVE).ok()?;
         let save_as_btn = child(w!("BUTTON"), PCWSTR(save_as_w.as_ptr()), WS_TABSTOP.0 | BS_OWNERDRAW as u32, ID_SAVE_AS).ok()?;
         let copy_btn = child(w!("BUTTON"), PCWSTR(copy_w.as_ptr()), WS_TABSTOP.0 | BS_OWNERDRAW as u32, ID_COPY_CAPTURE).ok()?;
-        // Ocultos hasta abrir la vista de texto: sin WS_VISIBLE.
         let text_view = CreateWindowExW(
             WINDOW_EX_STYLE(0), w!("RICHEDIT50W"), w!(""),
             WINDOW_STYLE(WS_CHILD.0 | WS_VSCROLL.0 | (ES_MULTILINE | ES_READONLY) as u32), 0, 0, 10, 10, hwnd, None, instance(), None,
@@ -630,14 +545,11 @@ pub(super) fn create(owner: HWND, conv: &Conversation) -> Option<HWND> {
         let _ = SetWindowSubclass(text_stop_btn, Some(text_button_proc), 1, 0);
         send(view, EM_SETBKGNDCOLOR, 0, BG.0 as isize);
         send(view, EM_EXLIMITTEXT, 0, 16 << 20);
-        // Sin detección automática: los enlaces son solo los campos propios.
         send(view, EM_AUTOURLDETECT, 0, 0);
         send(view, EM_SETEVENTMASK, 0, (ENM_LINK | ENM_SELCHANGE | ENM_SCROLL) as isize);
         send(text_view, EM_SETBKGNDCOLOR, 0, BG.0 as isize);
         send(text_view, EM_EXLIMITTEXT, 0, 16 << 20);
         send(text_view, EM_AUTOURLDETECT, 0, 0);
-        // Formato del tema desde el primer carácter, no el negro por
-        // defecto del RichEdit: `render_text_view` lo reaplica.
         text_view::apply_default_charformat(text_view);
 
         let window_id = CHATS.with(|c| c.borrow_mut().allocate_id());
@@ -684,8 +596,6 @@ pub(super) fn fonts(hwnd: HWND) {
     if old_dpi == dpi && old_dpi != 0 {
         return;
     }
-    // Se adquiere el nuevo par antes de soltar el anterior: si la
-    // escala no cambia de fondo, las dos ventanas comparten el par.
     let pair = SHARED_FONTS.with(|f| f.borrow_mut().acquire(dpi));
     with(hwnd, |c| c.font_dpi = dpi);
     send(input, WM_SETFONT, pair.main.0 as usize, 1);
@@ -695,8 +605,6 @@ pub(super) fn fonts(hwnd: HWND) {
     if old_dpi != 0 {
         SHARED_FONTS.with(|f| f.borrow_mut().release(old_dpi));
     }
-    // Tras un cambio de escala, el formato de la vista se reaplica
-    // (con el texto intacto, `set_segments_preserving` no reescribe).
     if text_active {
         render_text_view(hwnd);
     }

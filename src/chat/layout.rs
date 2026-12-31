@@ -12,7 +12,6 @@ pub(super) fn side_x(r: RECT, a: RECT, w: i32, gap: i32) -> i32 {
     x.clamp(a.left, (a.right - w).max(a.left))
 }
 
-/// A la derecha de la selección si cabe; si no, a la izquierda; si no, en la esquina del monitor.
 pub(super) fn place(hwnd: HWND, r: RECT) {
     unsafe {
         let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
@@ -32,8 +31,6 @@ pub(super) fn place(hwnd: HWND, r: RECT) {
             if h == hwnd {
                 continue;
             }
-            // Solo abiertas: las cerradas no cuentan; las ocultas para
-            // capturar cuentan con la posición guardada en la foto.
             let chat_id = with(h, |c| c.id);
             let saved = chat_id.and_then(|id| {
                 CAPTURE_SNAPSHOT.with(|s| {
@@ -86,8 +83,6 @@ pub(super) fn areas(hwnd: HWND) -> Areas {
     let panel = RECT { left: l, top: c.bottom - s(14) - s(68), right: r, bottom: c.bottom - s(14) };
     let row = RECT { left: l, top: panel.top - s(36), right: r, bottom: panel.top - s(8) };
     let btns = capture_button_rects(l, dpi, r - l);
-    // Una fila: la foto en s(46)–s(166); dos filas: s(82)–s(202).
-    // La vista empieza 8 px tras la foto, en ambos casos.
     let photo_top = if btns[3].top == s(10) { s(46) } else { s(82) };
     let photo_bottom = photo_top + s(120);
     Areas {
@@ -99,7 +94,6 @@ pub(super) fn areas(hwnd: HWND) -> Areas {
         view: RECT { left: l, top: photo_bottom + s(8), right: r, bottom: (row.top - s(6)).max(photo_bottom + s(9)) },
         status: RECT { right: r - s(120), ..row },
         again: RECT { left: r - s(112), ..row },
-        // A la izquierda de «Nueva captura», sin solaparse a ningún DPI.
         translate: RECT { left: r - s(236), right: r - s(124), ..row },
         input: RECT { left: panel.left + s(12), top: panel.top + s(10), right: panel.right - s(96), bottom: panel.bottom - s(8) },
         send: RECT { left: panel.right - s(84), top: panel.bottom - s(42), right: panel.right - s(10), bottom: panel.bottom - s(10) },
@@ -107,17 +101,11 @@ pub(super) fn areas(hwnd: HWND) -> Areas {
     }
 }
 
-/// Ancho de un botón de captura: icono `s(30)` + texto medido con la
-/// fuente real (`make_font(12, dpi)`) + `s(8)` de relleno.
 pub(super) fn capture_button_width(text: &str, dpi: u32) -> i32 {
     theme::text_width_with_font(12, dpi, false, text)
         .map_or_else(|| scale(100, dpi), |w| scale(30, dpi) + w + scale(8, dpi))
 }
 
-/// Botones de captura ENCIMA de la foto, alineados a la izquierda desde
-/// `l` con hueco 8. Si los cuatro caben en `available` (el ancho entre
-/// márgenes), van en una fila `s(10)`–`s(38)`; si no, los tres primeros
-/// en esa fila y «Seleccionar texto» en la siguiente, `s(46)`–`s(74)`.
 pub(super) fn capture_button_rects(l: i32, dpi: u32, available: i32) -> [RECT; 4] {
     let s = |v| scale(v, dpi);
     let gap = s(8);
@@ -141,9 +129,6 @@ pub(super) fn capture_button_rects(l: i32, dpi: u32, available: i32) -> [RECT; 4
     out
 }
 
-/// Rectángulo real de la miniatura dibujada: a la izquierda de la
-/// zona y centrada verticalmente. Solo sobre él se abre el menú de
-/// la captura, no sobre el hueco vacío de la zona.
 pub(super) fn drawn_thumb_rect(area: RECT, w: i32, h: i32) -> RECT {
     let y = area.top + (area.bottom - area.top - h) / 2;
     RECT { left: area.left, top: y, right: area.left + w, bottom: y + h }
@@ -178,8 +163,6 @@ pub(super) fn layout(hwnd: HWND) {
             } else {
                 let _ = ShowWindow(activate, SW_HIDE);
             }
-            // «Parar» en la misma fila, a la izquierda de «Copiar todo»
-            // y solo mientras la lectura de la IA está en curso.
             let dpi = dpi_of(hwnd);
             let stop_w = text_view::stop_button_width(crate::i18n::t_current(crate::i18n::Key::Stop), dpi);
             let right = cp.left - scale(8, dpi);
@@ -202,9 +185,6 @@ pub(super) fn layout(hwnd: HWND) {
     let a = areas(hwnd);
     for (h, r) in kids.into_iter().zip([a.view, a.input, a.send, a.again, a.translate, a.save, a.save_as, a.copy, a.translate, a.select_text]) {
         unsafe {
-            // SW_SHOWWINDOW: sin él, los hijos ocultados por la vista de
-            // texto seguirían ocultos al volver (solo «Traducir» y
-            // «Activar» se muestran aparte, según su estado).
             let _ = SetWindowPos(h, None, r.left, r.top, (r.right - r.left).max(1), (r.bottom - r.top).max(1), SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
         }
     }
@@ -222,7 +202,6 @@ pub(super) fn layout(hwnd: HWND) {
     hide_selection_button(hwnd);
 }
 
-/// La miniatura se reescala una vez, no en cada repintado.
 pub(super) fn make_thumb(hwnd: HWND) {
     with(hwnd, |c| {
         let r = areas(c.hwnd).thumb;

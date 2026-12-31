@@ -7,8 +7,6 @@ license = "MIT"
 
 [features]
 default = []
-# Punto de prueba de HDR en el ejecutable normal: desactivada por
-# defecto, solo se compila con `cargo build --features hdr-probe`.
 hdr-probe = []
 
 [dependencies]
@@ -71,6 +69,5 @@ codegen-units = 1
 panic = "abort"
 strip = true
 
-# Dependencias optimizadas también en dev: PNG y JSON son muy lentos sin optimizar.
 [profile.dev.package."*"]
 opt-level = 2

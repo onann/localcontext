@@ -267,7 +267,7 @@ fn open_impl(owner: HWND, force_dpi: Option<u32>, offscreen: bool) {
         // 128 | 16384 = SS_NOPREFIX | SS_ENDELLIPSIS (SystemServices no
         // está entre las features de `windows` 0.58 activadas).
         let status = mk(w!("STATIC"), w!(""), WINDOW_STYLE(128 | 16384), 0);
-        let list = mk(w!("LISTBOX"), w!(""), WINDOW_STYLE(WS_TABSTOP.0 | WS_VSCROLL.0 | (LBS_OWNERDRAWFIXED | LBS_HASSTRINGS | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT) as u32), ID_LIST);
+        let list = mk(w!("LISTBOX"), w!(""), WINDOW_STYLE(WS_TABSTOP.0 | WS_VSCROLL.0 | (LBS_OWNERDRAWFIXED | LBS_NODATA | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT) as u32), ID_LIST);
         let _ = send(edit, WM_SETFONT, font.0 as usize, 1);
         let _ = send(status, WM_SETFONT, small.0 as usize, 1);
         let _ = send(list, WM_SETFONT, font.0 as usize, 1);
@@ -329,6 +329,9 @@ fn refresh_status() {
 /// Rellena la lista con la consulta actual. Si `preserve` es cierto, la
 /// selección se mantiene por `id`; si no, se elige el primero y se va
 /// arriba. Los mensajes se envían solo tras soltar el préstamo.
+/// La lista es virtual (`LBS_NODATA`): con 500 conversaciones los
+/// `LB_ADDSTRING` costaban 40-200 ms por pulsación y `LB_SETCOUNT`
+/// 0,05 ms; `draw_row` ya pinta cada fila desde el estado por `itemID`.
 fn refill(preserve: bool) {
     let Some((edit, list)) = STATE.with_borrow(|s| s.as_ref().map(|s| (s.edit, s.list))) else { return };
     let text = window_text(edit);
@@ -343,27 +346,22 @@ fn refill(preserve: bool) {
     } else {
         None
     };
-    let (labels, sel_idx) = STATE.with_borrow_mut(|s| {
-        let Some(st) = s.as_mut() else { return (Vec::new(), 0usize) };
+    let (count, sel_idx) = STATE.with_borrow_mut(|s| {
+        let Some(st) = s.as_mut() else { return (0usize, 0usize) };
         let query = Query::parse(&text);
         st.query = query.clone();
         st.results = st.docs.iter().enumerate().filter(|(_, d)| d.matches(&query)).map(|(i, _)| i).collect();
         st.status_override = None;
-        let labels: Vec<String> = st.results.iter().filter_map(|&di| st.docs.get(di)).map(|d| format!("{}, {}", d.title, crate::main_time(d.updated))).collect();
         let sel_idx = selected_id
             .as_deref()
             .and_then(|id| st.results.iter().position(|&di| st.docs.get(di).is_some_and(|d| d.id == id)))
             .unwrap_or(0);
-        (labels, sel_idx)
+        (st.results.len(), sel_idx)
     });
     unsafe {
         let _ = send(list, WM_SETREDRAW, 0, 0);
-        let _ = send(list, LB_RESETCONTENT, 0, 0);
-        for label in &labels {
-            let t = wide(label);
-            let _ = send(list, LB_ADDSTRING, 0, t.as_ptr() as isize);
-        }
-        if !labels.is_empty() {
+        let _ = send(list, LB_SETCOUNT, count, 0);
+        if count > 0 {
             let _ = send(list, LB_SETCURSEL, sel_idx, 0);
         }
         if !preserve {
@@ -1371,6 +1369,34 @@ mod tests {
         let (mediana, maximo, filas) = medir("factura");
         println!("«factura»: mediana {:?}, máximo {:?}, filas={}", mediana, maximo, filas);
         assert_eq!(filas, 500);
+        // La ventana está fuera de pantalla y Windows no la pinta: se
+        // mide aparte dibujar 8 filas con `draw_row` en un DC de
+        // memoria, tras buscar «factura», 20 veces.
+        set_query(edit, "factura");
+        assert_eq!(list_count(), 500);
+        let (w, h) = (400, scale(ROW_H, 96));
+        let (bmp, dc, _ptr) = row_surface(w, h * 8);
+        let mut times = Vec::new();
+        for _ in 0..20 {
+            let t = Instant::now();
+            for item in 0..8u32 {
+                let dis = DRAWITEMSTRUCT {
+                    CtlType: ODT_LISTBOX,
+                    hwndItem: list,
+                    hDC: dc,
+                    rcItem: RECT { left: 0, top: item as i32 * h, right: w, bottom: (item as i32 + 1) * h },
+                    itemID: item,
+                    itemAction: ODA_DRAWENTIRE,
+                    itemState: ODS_FLAGS(0),
+                    ..Default::default()
+                };
+                draw_row(&dis);
+            }
+            times.push(t.elapsed());
+        }
+        unsafe { let _ = DeleteObject(bmp); let _ = DeleteDC(dc); }
+        times.sort();
+        println!("dibujar 8 filas tras «factura»: mediana {:?}, máximo {:?} (20 iteraciones)", times[times.len() / 2], times.last().unwrap());
         let (mediana, maximo, filas) = medir("palabranadie");
         println!("«palabranadie»: mediana {:?}, máximo {:?}, filas={}", mediana, maximo, filas);
         assert_eq!(filas, 0);

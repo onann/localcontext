@@ -17,8 +17,19 @@ pub(super) fn update_window_title(hwnd: HWND) {
 }
 
 pub(super) fn is_reusable_hidden(hwnd: HWND) -> bool {
-    !unsafe { IsWindowVisible(hwnd).as_bool() }
-        && with(hwnd, |c| c.window_state == WindowState::Closed && c.cancel.is_none() && window_text(c.input).is_empty()).unwrap_or(false)
+    if unsafe { IsWindowVisible(hwnd).as_bool() } {
+        return false;
+    }
+    // Fuera del préstamo: `window_text` envía `WM_GETTEXT`. Solo se lee
+    // el texto si ya cumplieron las demás condiciones; sin ventana
+    // registrada o si alguna falla, se devuelve `false` sin leerlo.
+    let Some(input) = with(hwnd, |c| {
+        (c.window_state == WindowState::Closed && c.cancel.is_none()).then_some(c.input)
+    })
+    .flatten() else {
+        return false;
+    };
+    window_text(input).is_empty()
 }
 
 pub(super) fn reusable_hidden() -> Option<HWND> {

@@ -643,7 +643,7 @@ def menu_windows():return find_top('#32768')
 def card_title(st):
     c=vision_card(st);return txt(c) if c else ''
 def read_cfg():
-    # `Config::save` pasa por `write_atomic` (renombre), así que el
+    # La escritura de `config.json` pasa por `write_atomic` (renombre), así que el
     # JSON nunca queda a medias, pero la lectura puede coincidir con
     # el reemplazo o un bloqueo transitorio: se reintenta y, si al
     # final no se pudo leer, se devuelve {} para que los `check` que

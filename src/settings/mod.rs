@@ -162,11 +162,15 @@ pub fn window() -> HWND {
 /// (claves y direcciones tecleadas, orden y activación del borrador),
 /// para consultar estados sin guardar nada.
 fn draft_provider_config() -> Config {
-    let snapshot: Vec<(String, bool, Vec<String>)> = PROVIDERS.with_borrow(|v| {
-        v.iter()
-            .map(|p| (p.id.clone(), p.enabled, p.fields.iter().map(|h| window_text(*h).trim().to_string()).collect()))
-            .collect()
+    // Fuera del préstamo: `window_text` envía `WM_GETTEXT`. Se extraen
+    // primero los `HWND` y solo después se lee el texto de los campos.
+    let providers: Vec<(String, bool, Vec<HWND>)> = PROVIDERS.with_borrow(|v| {
+        v.iter().map(|p| (p.id.clone(), p.enabled, p.fields.clone())).collect()
     });
+    let snapshot: Vec<(String, bool, Vec<String>)> = providers
+        .into_iter()
+        .map(|(id, enabled, fields)| (id, enabled, fields.iter().map(|h| window_text(*h).trim().to_string()).collect()))
+        .collect();
     let mut c = Config::load();
     for (id, enabled, texts) in &snapshot {
         match id.as_str() {
@@ -1186,11 +1190,15 @@ fn collect(u: &Ui) -> Result<SettingsDraft, (&'static str, usize, HWND)> {
         return Err((crate::i18n::t_current(crate::i18n::Key::EncryptApiKeyFailed), SECTION_MODELO, u.key));
     }
     // Claves y direcciones de las tarjetas, en el borrador actual.
-    let snapshot: Vec<(String, bool, Vec<String>)> = PROVIDERS.with_borrow(|v| {
-        v.iter()
-            .map(|p| (p.id.clone(), p.enabled, p.fields.iter().map(|h| window_text(*h).trim().to_string()).collect()))
-            .collect()
+    // Fuera del préstamo: `window_text` envía `WM_GETTEXT`. Se extraen
+    // primero los `HWND` y solo después se lee el texto de los campos.
+    let provider_handles: Vec<(String, bool, Vec<HWND>)> = PROVIDERS.with_borrow(|v| {
+        v.iter().map(|p| (p.id.clone(), p.enabled, p.fields.clone())).collect()
     });
+    let snapshot: Vec<(String, bool, Vec<String>)> = provider_handles
+        .into_iter()
+        .map(|(id, enabled, fields)| (id, enabled, fields.iter().map(|h| window_text(*h).trim().to_string()).collect()))
+        .collect();
     let mut providers = Vec::with_capacity(snapshot.len());
     for (id, enabled, texts) in &snapshot {
         let first = texts.first().map(String::as_str).unwrap_or("");

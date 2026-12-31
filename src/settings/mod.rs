@@ -1151,20 +1151,38 @@ fn is_hot(h: HWND) -> bool {
     HOVER.with_borrow(|m| m.get(&(h.0 as isize)).copied().unwrap_or(false))
 }
 
-fn read(u: &Ui) -> Result<Config, (&'static str, usize, HWND)> {
-    // `Config::load()` fresco: al guardar se conserva el `save_dir` que
-    // haya en disco en ese momento (p. ej. el fijado desde el chat
-    // mientras Ajustes está abierto). No se asigna nunca aquí.
-    let mut c = Config::load();
-    c.endpoint = window_text(u.endpoint).trim().into();
-    c.model = window_text(u.model).trim().into();
-    c.hotkey = window_text(u.hotkey).trim().into();
-    c.use_vision = u.vision_state;
-    c.web_search = u.web_state;
-    c.diagnostics_log = u.diag_state;
-    c.browser_search_url = window_text(u.browser_search).trim().into();
-    c.ui_language = language_value(send(u.language, CB_GETCURSEL, 0, 0)).into();
-    if !c.set_api_key(window_text(u.key).trim()) {
+struct ProviderDraft {
+    id: String,
+    enabled: bool,
+    /// Primer campo de la tarjeta: clave de Tavily, dirección de
+    /// Firecrawl o de Camofox.
+    first: String,
+    /// Clave cifrada cuando el campo es una clave; vacío si es una URL.
+    first_protected: String,
+    second_protected: String,
+}
+
+struct SettingsDraft {
+    endpoint: String,
+    model: String,
+    hotkey: String,
+    use_vision: bool,
+    web_search: bool,
+    diagnostics_log: bool,
+    browser_search_url: String,
+    ui_language: String,
+    api_key_protected: String,
+    providers: Vec<ProviderDraft>,
+}
+
+/// Lee los controles y cifra las claves, sin releer el disco. El
+/// guardado aplica este borrador con `Config::update`, que relee el
+/// disco dentro del cerrojo: un guardado parcial intercalado (la
+/// sonda de visión o el chat fijando `save_dir`) no se pierde, porque
+/// el borrador no lleva esos campos.
+fn collect(u: &Ui) -> Result<SettingsDraft, (&'static str, usize, HWND)> {
+    let mut scratch = Config::default();
+    if !scratch.set_api_key(window_text(u.key).trim()) {
         return Err((crate::i18n::t_current(crate::i18n::Key::EncryptApiKeyFailed), SECTION_MODELO, u.key));
     }
     // Claves y direcciones de las tarjetas, en el borrador actual.
@@ -1173,34 +1191,106 @@ fn read(u: &Ui) -> Result<Config, (&'static str, usize, HWND)> {
             .map(|p| (p.id.clone(), p.enabled, p.fields.iter().map(|h| window_text(*h).trim().to_string()).collect()))
             .collect()
     });
+    let mut providers = Vec::with_capacity(snapshot.len());
     for (id, enabled, texts) in &snapshot {
         let first = texts.first().map(String::as_str).unwrap_or("");
         let second = texts.get(1).map(String::as_str).unwrap_or("");
-        let ok = match id.as_str() {
-            "tavily" => c.set_tavily_key(first),
-            "firecrawl" => { c.firecrawl_url = first.into(); c.set_firecrawl_key(second) }
-            "camofox" => { c.camofox_url = first.into(); c.set_camofox_key(second) }
-            _ => true,
+        // Solo las claves se cifran; las direcciones se guardan en claro.
+        let (first_protected, second_protected) = match id.as_str() {
+            "tavily" => {
+                if !scratch.set_tavily_key(first) {
+                    return Err((crate::i18n::t_current(crate::i18n::Key::EncryptSearchKeyFailed), SECTION_BUSQUEDA, first_provider_field().unwrap_or(u.web_on)));
+                }
+                (scratch.tavily_key_protected.clone(), String::new())
+            }
+            "firecrawl" => {
+                if !scratch.set_firecrawl_key(second) {
+                    return Err((crate::i18n::t_current(crate::i18n::Key::EncryptSearchKeyFailed), SECTION_BUSQUEDA, first_provider_field().unwrap_or(u.web_on)));
+                }
+                (String::new(), scratch.firecrawl_key_protected.clone())
+            }
+            "camofox" => {
+                if !scratch.set_camofox_key(second) {
+                    return Err((crate::i18n::t_current(crate::i18n::Key::EncryptSearchKeyFailed), SECTION_BUSQUEDA, first_provider_field().unwrap_or(u.web_on)));
+                }
+                (String::new(), scratch.camofox_key_protected.clone())
+            }
+            _ => (String::new(), String::new()),
         };
-        if !ok {
-            return Err((crate::i18n::t_current(crate::i18n::Key::EncryptSearchKeyFailed), SECTION_BUSQUEDA, first_provider_field().unwrap_or(u.web_on)));
-        }
-        let _ = enabled;
+        providers.push(ProviderDraft {
+            id: id.clone(),
+            enabled: *enabled,
+            first: first.into(),
+            first_protected,
+            second_protected,
+        });
     }
-    // Orden y activación del borrador, con la API de `config`: sube cada
-    // proveedor hasta su posición y fija su interruptor.
-    for (pos, (id, enabled, _)) in snapshot.iter().enumerate() {
-        while c.search_providers.get(pos).map(|p| p.id.as_str()) != Some(id.as_str()) {
-            if !c.move_search_provider(id, true) { break; }
+    Ok(SettingsDraft {
+        endpoint: window_text(u.endpoint).trim().into(),
+        model: window_text(u.model).trim().into(),
+        hotkey: window_text(u.hotkey).trim().into(),
+        use_vision: u.vision_state,
+        web_search: u.web_state,
+        diagnostics_log: u.diag_state,
+        browser_search_url: window_text(u.browser_search).trim().into(),
+        ui_language: language_value(send(u.language, CB_GETCURSEL, 0, 0)).into(),
+        api_key_protected: scratch.api_key_protected.clone(),
+        providers,
+    })
+}
+
+/// Aplica solo los campos de los controles; los demás quedan como los
+/// haya releído `Config::update` dentro del cerrojo.
+fn apply_draft(c: &mut Config, draft: &SettingsDraft) {
+    c.endpoint = draft.endpoint.clone();
+    c.model = draft.model.clone();
+    c.hotkey = draft.hotkey.clone();
+    c.use_vision = draft.use_vision;
+    c.web_search = draft.web_search;
+    c.diagnostics_log = draft.diagnostics_log;
+    c.browser_search_url = draft.browser_search_url.clone();
+    c.ui_language = draft.ui_language.clone();
+    c.api_key_protected = draft.api_key_protected.clone();
+    for p in &draft.providers {
+        match p.id.as_str() {
+            "tavily" => c.tavily_key_protected = p.first_protected.clone(),
+            "firecrawl" => {
+                c.firecrawl_url = p.first.clone();
+                c.firecrawl_key_protected = p.second_protected.clone();
+            }
+            "camofox" => {
+                c.camofox_url = p.first.clone();
+                c.camofox_key_protected = p.second_protected.clone();
+            }
+            _ => {}
         }
-        let _ = c.set_search_provider_enabled(id, *enabled);
     }
+    // Orden y activación del borrador, con la API de `config`: sube
+    // cada proveedor hasta su posición y fija su interruptor.
+    for (pos, p) in draft.providers.iter().enumerate() {
+        while c.search_providers.get(pos).map(|q| q.id.as_str()) != Some(p.id.as_str()) {
+            if !c.move_search_provider(&p.id, true) { break; }
+        }
+        let _ = c.set_search_provider_enabled(&p.id, p.enabled);
+    }
+}
+
+/// Guarda el borrador releiendo el disco dentro del cerrojo, sin
+/// mensajes a ventanas: solo escribe `config.json`.
+fn persist_draft(draft: &SettingsDraft) -> std::io::Result<()> {
+    Config::update(|c| apply_draft(c, draft))
+}
+
+fn read(u: &Ui) -> Result<Config, (&'static str, usize, HWND)> {
+    let draft = collect(u)?;
+    let mut c = Config::load();
+    apply_draft(&mut c, &draft);
     Ok(c)
 }
 
 fn save(u: Ui) {
-    let cfg = match read(&u) {
-        Ok(c) => c,
+    let draft = match collect(&u) {
+        Ok(d) => d,
         Err((msg, sec, field)) => {
             show_section(sec);
             set_note(&u, msg, true);
@@ -1210,6 +1300,10 @@ fn save(u: Ui) {
             return;
         }
     };
+    // Validación sobre una copia aplicada solo con el borrador: no
+    // depende del disco, así que puede hacerse antes del cerrojo.
+    let mut cfg = Config::default();
+    apply_draft(&mut cfg, &draft);
     if cfg.web_search && !cfg.any_search_provider() {
         show_section(SECTION_BUSQUEDA);
         let msg = if cfg.search_providers.iter().all(|p| !p.enabled) {
@@ -1241,7 +1335,9 @@ fn save(u: Ui) {
         }
         return;
     }
-    if let Err(e) = cfg.save() {
+    // Sin mensajes a ventanas dentro del cerrojo: `persist_draft`
+    // solo relee, aplica los campos de los controles y escribe.
+    if let Err(e) = persist_draft(&draft) {
         set_note(&u, &crate::i18n::t_current(crate::i18n::Key::SaveFailedGeneric).replace("{}", &e.to_string()), true);
         unsafe {
             let _ = SetFocus(u.endpoint);
@@ -1250,7 +1346,7 @@ fn save(u: Ui) {
     }
     // El idioma nuevo aplica de inmediato: el chat lo relee por
     // `config_changed` y el menú/tray en la próxima apertura.
-    crate::i18n::set_from_config_value(&cfg.ui_language);
+    crate::i18n::set_from_config_value(&draft.ui_language);
     unsafe {
         let _ = PostMessageW(u.owner, WM_APP_CONFIG, WPARAM(0), LPARAM(0));
         let _ = DestroyWindow(u.hwnd);
@@ -2617,6 +2713,31 @@ mod tests {
         save(ui().unwrap());
         assert!(ui().is_none(), "Guardar cierra la ventana");
         assert_eq!(Config::load().save_dir, "C:\\Guardados\\desde-el-chat");
+    }
+
+    #[test]
+    fn guardado_parcial_entre_recolectar_y_persistir_no_se_pierde() {
+        let _guard = test_guard();
+        write_fictional_config(None);
+        open_impl(HWND::default(), Some(96), true);
+        let u = ui().unwrap();
+        set_text(u.model, "modelo-nuevo");
+        // El borrador de controles se recolecta antes de los
+        // guardados parciales: no lleva `vision_checked` ni `save_dir`.
+        let draft = collect(&u).unwrap();
+        Config::update(|c| {
+            c.vision_checked.insert("http://127.0.0.1:9931/v1|modelo-nuevo".into(), true);
+            c.save_dir = "C:\\Guardados\\desde-el-chat".into();
+        })
+        .unwrap();
+        persist_draft(&draft).unwrap();
+        let cfg = Config::load();
+        assert_eq!(cfg.model, "modelo-nuevo");
+        assert_eq!(cfg.vision_checked.get("http://127.0.0.1:9931/v1|modelo-nuevo"), Some(&true));
+        assert_eq!(cfg.save_dir, "C:\\Guardados\\desde-el-chat");
+        unsafe {
+            let _ = DestroyWindow(u.hwnd);
+        }
     }
 
     #[test]

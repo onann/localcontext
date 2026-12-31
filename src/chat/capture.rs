@@ -44,9 +44,10 @@ pub(super) fn on_save_as_click(hwnd: HWND) {
             }
         }
         capture_io::SaveAsOutcome::Chosen(choice) => {
-            // Siempre: `read()` de Ajustes carga `Config::load()` fresco
-            // y no toca `save_dir`, así que al guardar conserva el que
-            // haya en disco en ese momento (esta elección incluida).
+            // Siempre: el guardado de Ajustes aplica solo los campos
+            // de los controles con `Config::update` y no toca
+            // `save_dir`, así que al guardar conserva el que haya en
+            // disco en ese momento (esta elección incluida).
             let persist_default = choice.use_as_default
                 && choice.path.parent().is_some_and(|p| !p.as_os_str().is_empty());
             let target = hwnd.0 as isize;

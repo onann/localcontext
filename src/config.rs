@@ -257,8 +257,9 @@ impl Config {
 
     pub fn save(&self) -> io::Result<()> {
         // Mismo cerrojo que `update`: dos guardados no se pisan entre
-        // sí. El guardado completo de Ajustes relee en `read()` y luego
-        // guarda; este cerrojo serializa la escritura, no esa lectura.
+        // sí. El guardado de Ajustes ya no usa esto: aplica solo los
+        // campos de los controles con `update`, releiendo el disco
+        // dentro del cerrojo.
         let _guard = CONFIG_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         self.save_inner()
     }
@@ -271,10 +272,10 @@ impl Config {
     /// unos pocos cambios y guarda, todo bajo el cerrojo de escritura,
     /// para que dos hilos no se pisen entre la lectura y la escritura
     /// y no se pierdan campos. La usan la visión (`enable_vision`,
-    /// `save_checked`) y `save_dir` desde el chat. No se usa para el
-    /// guardado completo de Ajustes, que parte de los controles, y el
-    /// cierre debe guardar solo cambios de `Config` (sin releer ni
-    /// guardar dentro). Sin caché: cada llamada relee el disco.
+    /// `save_checked`), `save_dir` desde el chat y Ajustes: este
+    /// aplica solo los campos de los controles y deja el resto
+    /// (`vision_checked`, `save_dir`, …) como está en el disco.
+    /// Sin caché: cada llamada relee el disco.
     pub(crate) fn update(mutate: impl FnOnce(&mut Self)) -> io::Result<()> {
         let _guard = CONFIG_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut cfg = Self::load();

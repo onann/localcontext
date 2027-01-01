@@ -135,7 +135,7 @@ The **Translate** button translates the text in the capture, read with OCR.
 ### Ask
 
 - Each capture opens its own chat window. Ask follow-up questions in the same window.
-- The first question can be automatic. Change it in Settings.
+- Each capture starts with an automatic question. Change or clear it with `auto_prompt` in [config.json](docs/CONFIGURACION.md).
 - The **Translate** button translates the text in the capture.
 - Up to 20 consultations can be open at once.
 - **Stop** stops only the window where you press it, and keeps what was already written.
@@ -192,13 +192,13 @@ The **Translate** button translates the text in the capture, read with OCR.
   </tr>
   <tr>
     <td align="center"><img src="docs/img/settings-model.png" width="320" alt="Settings: endpoint, API key, model list and vision check"></td>
-    <td align="center"><img src="docs/img/settings-capture.png" width="320" alt="Settings: shortcut, first question, image sending and diagnostics log"></td>
+    <td align="center"><img src="docs/img/settings-capture.png" width="320" alt="Settings: shortcut, image sending, search engine for links, language and diagnostics log"></td>
     <td align="center"><img src="docs/img/settings-search.png" width="320" alt="Settings: web search providers, order and keys"></td>
   </tr>
 </table>
 
 - **Model:** endpoint, API key, model list and the vision check.
-- **Capture and chat:** shortcut, first automatic question, whether to send the image when the model supports it, and the diagnostics log (off by default).
+- **Capture and chat:** shortcut, whether to send the image when the model supports it, search engine for links, language, and the diagnostics log (off by default).
 - **Web search:** providers, their order and their keys or addresses.
 
 Full reference: [docs/CONFIGURACION.md](docs/CONFIGURACION.md). Harness details: [docs/ARNES.md](docs/ARNES.md).

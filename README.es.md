@@ -135,7 +135,7 @@ El botón «Traducir» traduce el texto de la captura, leído con OCR.
 ### Preguntar
 
 - Cada captura abre su propia ventana de chat. Haz preguntas de seguimiento en la misma ventana.
-- La primera pregunta puede ser automática. Cámbiala en Ajustes.
+- Cada captura empieza con una pregunta automática. Cámbiala o quítala con `auto_prompt` en [config.json](docs/CONFIGURACION.md).
 - El botón «Traducir» traduce el texto de la captura.
 - Pueden estar abiertas hasta 20 consultas a la vez.
 - «Parar» detiene solo la ventana en la que se pulsa, y conserva lo ya escrito.
@@ -192,13 +192,13 @@ El botón «Traducir» traduce el texto de la captura, leído con OCR.
   </tr>
   <tr>
     <td align="center"><img src="docs/img/settings-model.png" width="320" alt="Ajustes: endpoint, clave de API, lista de modelos y comprobación de visión"></td>
-    <td align="center"><img src="docs/img/settings-capture.png" width="320" alt="Ajustes: atajo, primera pregunta, envío de la imagen y registro de diagnóstico"></td>
+    <td align="center"><img src="docs/img/settings-capture.png" width="320" alt="Ajustes: atajo, envío de la imagen, buscador para los enlaces, idioma y registro de diagnóstico"></td>
     <td align="center"><img src="docs/img/settings-search.png" width="320" alt="Ajustes: proveedores de búsqueda web, orden y claves"></td>
   </tr>
 </table>
 
 - **Modelo:** endpoint, clave de API, lista de modelos y comprobación de visión.
-- **Captura y chat:** atajo, primera pregunta automática, si enviar la imagen cuando el modelo la admite, y el registro de diagnóstico (apagado por defecto).
+- **Captura y chat:** atajo, si enviar la imagen cuando el modelo la admite, buscador para los enlaces, idioma y registro de diagnóstico (apagado por defecto).
 - **Búsqueda web:** proveedores, su orden y sus claves o direcciones.
 
 Referencia completa: [docs/CONFIGURACION.md](docs/CONFIGURACION.md). Detalle del arnés: [docs/ARNES.md](docs/ARNES.md).

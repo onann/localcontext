@@ -42,6 +42,7 @@ Rust y Win32 nativo (crate `windows` 0.58).
 - `tools/icono.py`: genera `assets/icon.ico` desde el diseño del logo (lienzo de 64, sin leer el SVG) por supermuestreo 8x8, con las 6 entradas 16, 20, 24, 32, 48 y 256 px como PNG RGBA; si el diseño cambia, regenerar después las imágenes con `python tools\demo.py --todo`.
 - `docs/EMPAQUETAR.md`: requisitos, comando de empaquetado, cómo subir la versión y pruebas manuales de instalación.
 - `THIRD-PARTY-NOTICES.txt`: avisos de licencia de las dependencias que quedan en el binario de Windows, de Rust y de MinGW-w64 (se regenera al cambiar dependencias; ver `docs/EMPAQUETAR.md`).
+- `tools/demo.py`: genera el conjunto de imágenes del README solo en inglés (`python tools\demo.py --todo`): primero las capturas de tres idiomas para `target/ui` y después las pruebas inglesas a 144 ppp en `docs/img`, montando `demo.gif` (1000×680) con `ffmpeg`.
 
 ## Compilar y probar
 

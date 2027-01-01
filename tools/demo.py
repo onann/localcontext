@@ -1,32 +1,34 @@
 #!/usr/bin/env python3
-"""Genera todas las imágenes de demo y README en los dos idiomas.
+r"""Genera todas las imágenes del README en inglés.
 
 Comando único (documentado en docs/IMAGENES.md):
 
-    python tools\\demo.py --todo
+    python tools\demo.py --todo
 
-Regenera, para `es` y para `en`: fotogramas de escritorio y de chat,
-portada, galería de casos de uso y social preview, y luego monta el
-`demo.gif` de cada idioma (`docs/img/demo.gif` y
-`docs/img/demo-en.gif`, 1000x680 a 10 fps) con 6 fotogramas clave en
-`target/ui/`. Las capturas de Ajustes y de la bandeja las generan dos
-tests que recorren los tres idiomas una sola vez; `demo.py` copia a
-`docs/img` las de 144 dpi de `es` y `en` con sufijo de idioma, para
-que cada README solo use imágenes de su idioma. El `ui_language` de
-las configuraciones ficticias es el del idioma que se está generando
-(`es` o `en`), no el del sistema. Los fotogramas se dibujan con el
-código real de la app, sin ventanas visibles ni red. El chat va a 520 px de ancho, centrado
-verticalmente sobre el escritorio limpio de tras soltar (`desk-5`):
-todo el chat dentro del lienzo y con margen, y por encima de la barra
-de tareas para que se vea el icono de la bandeja. El GIF se codifica
-con paleta en dos pasadas (palettegen y paletteuse); la duración total
-se calcula de la línea de tiempo, sin un `-t` fijo. Sin dependencias
-de Python más allá de la biblioteca estándar.
+Regenera, solo en inglés: fotogramas de escritorio y de chat, portada,
+galería de casos de uso, vista «Select text», social preview, las tres
+páginas de Ajustes, el menú de bandeja con su submenú de historial y la
+ventana de búsqueda en el historial, y luego monta el `demo.gif`
+(`docs/img/demo.gif`, 1000x680 a 10 fps) con 6 fotogramas clave en
+`target/ui/`. Las capturas de Ajustes, bandeja y búsqueda de los tres
+idiomas las generan tres tests que recorren `es`, `en` y `gl` una sola
+vez para `target/ui/`; las imágenes del README salen de las pruebas
+inglesas dedicadas a 144 dpi. La configuración ficticia de las
+capturas del README fija `ui_language` a `en`, el modelo de ejemplo
+`qwen3-vl-8b` y el endpoint `http://127.0.0.1:11434/v1`, así que los
+botones y las etiquetas salen en inglés y no en el idioma del sistema.
+Los fotogramas se dibujan con el código real de la app, sin ventanas
+visibles ni red. El chat va a 520 px de ancho, centrado verticalmente
+sobre el escritorio limpio de tras soltar (`desk-5`): todo el chat
+dentro del lienzo y con margen, y por encima de la barra de tareas
+para que se vea el icono de la bandeja. El GIF se codifica con paleta
+en dos pasadas (palettegen y paletteuse); la duración total se calcula
+de la línea de tiempo, sin un `-t` fijo. Sin dependencias de Python
+más allá de la biblioteca estándar.
 
-También: `--lang=es|en` genera un solo idioma y `--sin-generar` salta
-los tests `#[ignore]` y solo monta el GIF desde `target/ui/`.
+También: `--sin-generar` salta los tests `#[ignore]` y solo monta el
+GIF desde `target/ui/`.
 """
-import os
 import shutil
 import struct
 import subprocess
@@ -36,28 +38,30 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 CANVAS_W, CANVAS_H = 1000, 680
 CHAT_W, CHAT_X = 520, 1000 - 520 - 24
+# La portada va antes de la social preview, que la lee de
+# `target/ui/readme-chat.png`.
 GENERATION_TESTS = (
     "overlay::tests::demo_desktop_frames",
     "chat::tests::demo_chat_frames",
     "chat::tests::readme_chat_screenshot",
     "chat::tests::gallery_screenshots",
+    "chat::tests::select_text_readme_screenshot",
     "chat::tests::social_preview",
+    "settings::tests::settings_readme_screenshots",
+    "menu::tests::tray_history_screenshot",
+    "find_window::tests::search_history_readme_screenshot",
 )
 UI_TESTS = (
     "settings::tests::settings_screenshots",
     "menu::tests::menu_screenshots",
+    "find_window::tests::find_screenshots",
 )
-UI_IMAGES = ("ajustes-modelo-vision", "ajustes-busqueda", "menu-resaltado")
 
 
 def generate_ui():
-    """Capturas de Ajustes y bandeja en los tres idiomas (una vez)."""
+    """Capturas de Ajustes, bandeja y búsqueda en los tres idiomas (una vez)."""
     for test in UI_TESTS:
         run(["cargo", "test", "--", "--ignored", "--exact", test])
-    for lang in ("es", "en"):
-        for base in UI_IMAGES:
-            src = ROOT / "target" / "ui" / lang / f"{base}-144dpi.png"
-            shutil.copyfile(src, ROOT / "docs" / "img" / f"{base}-{lang}-144dpi.png")
 
 
 def run(cmd, env=None):
@@ -70,20 +74,13 @@ def png_size(path):
         return struct.unpack(">II", f.read(24)[16:24])
 
 
-def generate(lang, skip=False):
-    """Genera todo el material de un idioma y monta su demo.gif."""
-    demo_dir = ROOT / "target" / "ui" / (f"demo-{lang}" if lang != "es" else "demo")
-    out = ROOT / "docs" / "img" / ("demo.gif" if lang == "es" else "demo-en.gif")
+def generate(skip=False):
+    """Genera todo el material en inglés y monta el demo.gif."""
+    demo_dir = ROOT / "target" / "ui" / "demo"
+    out = ROOT / "docs" / "img" / "demo.gif"
     if not skip:
-        env = dict(os.environ, LC_DEMO_LANG=lang)
         for test in GENERATION_TESTS:
-            run(["cargo", "test", "--", "--ignored", "--exact", test], env=env)
-        if lang == "es":
-            shutil.copyfile(demo_dir.parent / "readme-chat.png",
-                            ROOT / "docs" / "img" / "readme-chat.png")
-        else:
-            shutil.copyfile(demo_dir.parent / "readme-chat-en.png",
-                            ROOT / "docs" / "img" / "readme-chat-en.png")
+            run(["cargo", "test", "--", "--ignored", "--exact", test])
     comps = [composite_chat(demo_dir, i) for i in range(8)]
     timeline = [
         ("desk-0.png", 1.0), ("desk-1.png", 0.7), ("desk-2.png", 0.5),
@@ -109,14 +106,13 @@ def generate(lang, skip=False):
          "-filter_complex",
          f"[0:v]fps=10,scale={CANVAS_W}:{CANVAS_H}[v];[v][1:v]paletteuse=dither=bayer:bayer_scale=5",
          "-t", str(total), "-loop", "0", str(out)])
-    suffix = "" if lang == "es" else f"-{lang}"
     keyframes = [
-        (demo_dir / "desk-0.png", ROOT / "target" / "ui" / f"demo-1-escritorio{suffix}.png"),
-        (demo_dir / "desk-1.png", ROOT / "target" / "ui" / f"demo-2-oscurecido{suffix}.png"),
-        (demo_dir / "desk-3.png", ROOT / "target" / "ui" / f"demo-3-arrastre{suffix}.png"),
-        (comps[0], ROOT / "target" / "ui" / f"demo-4-chat{suffix}.png"),
-        (comps[3], ROOT / "target" / "ui" / f"demo-5-respuesta-parcial{suffix}.png"),
-        (comps[7], ROOT / "target" / "ui" / f"demo-6-final{suffix}.png"),
+        (demo_dir / "desk-0.png", ROOT / "target" / "ui" / "demo-1-desktop.png"),
+        (demo_dir / "desk-1.png", ROOT / "target" / "ui" / "demo-2-dimmed.png"),
+        (demo_dir / "desk-3.png", ROOT / "target" / "ui" / "demo-3-drag.png"),
+        (comps[0], ROOT / "target" / "ui" / "demo-4-chat.png"),
+        (comps[3], ROOT / "target" / "ui" / "demo-5-partial.png"),
+        (comps[7], ROOT / "target" / "ui" / "demo-6-final.png"),
     ]
     for src, dst in keyframes:
         shutil.copyfile(src, dst)
@@ -151,13 +147,11 @@ def composite_chat(demo_dir, index):
 def main():
     if "--todo" in sys.argv:
         generate_ui()
-        for lang in ("es", "en"):
-            generate(lang)
+        generate()
         return
-    lang = "en" if "--lang=en" in sys.argv else "es"
     if "--sin-generar" not in sys.argv:
         generate_ui()
-    generate(lang, skip="--sin-generar" in sys.argv)
+    generate(skip="--sin-generar" in sys.argv)
 
 
 if __name__ == "__main__":

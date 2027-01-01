@@ -754,7 +754,7 @@ mod tests {
         }
     }
 
-    fn desktop_image(w: i32, h: i32, lang: &str) -> Image {
+    fn desktop_image(w: i32, h: i32) -> Image {
         unsafe {
             let info = bitmap_info(w, h);
             let mut bits_ptr: *mut c_void = std::ptr::null_mut();
@@ -762,13 +762,52 @@ mod tests {
                 .expect("sección DIB del escritorio");
             let dc = CreateCompatibleDC(HDC::default());
             let old_bmp = SelectObject(dc, bmp);
+            // Degradado azul verdoso diagonal, de arriba a la izquierda
+            // (ligero) a abajo a la derecha (más oscuro).
             for y in 0..h {
-                let t = y as f32 / (h - 1).max(1) as f32;
-                let (r, g, b) = (43.0 + (28.0 - 43.0) * t, 52.0 + (34.0 - 52.0) * t, 64.0 + (43.0 - 64.0) * t);
-                let brush = CreateSolidBrush(COLORREF(((b as u32) << 16) | ((g as u32) << 8) | (r as u32)));
-                let _ = FillRect(dc, &RECT { left: 0, top: y, right: w, bottom: y + 1 }, brush);
-                let _ = DeleteObject(brush);
+                for x in (0..w).step_by(8) {
+                    let t = ((x as f32 + y as f32) / (w + h - 2).max(1) as f32).clamp(0.0, 1.0);
+                    let (r, g, b) = (52.0 + (24.0 - 52.0) * t, 88.0 + (46.0 - 88.0) * t, 124.0 + (74.0 - 124.0) * t);
+                    let brush = CreateSolidBrush(COLORREF(((b as u32) << 16) | ((g as u32) << 8) | (r as u32)));
+                    let _ = FillRect(dc, &RECT { left: x, top: y, right: (x + 8).min(w), bottom: y + 1 }, brush);
+                    let _ = DeleteObject(brush);
+                }
             }
+            // Ventana ficticia de editor tras la terminal: sombra, cuerpo,
+            // barra de pestañas y líneas de código genéricas.
+            let shadow = CreateSolidBrush(COLORREF(0x001c1614));
+            let _ = FillRect(dc, &RECT { left: 616, top: 44, right: 986, bottom: 346 }, shadow);
+            let _ = DeleteObject(shadow);
+            let back = CreateSolidBrush(COLORREF(0x2e2a24));
+            let _ = FillRect(dc, &RECT { left: 610, top: 38, right: 980, bottom: 340 }, back);
+            let _ = DeleteObject(back);
+            let header = CreateSolidBrush(COLORREF(0x3a342c));
+            let _ = FillRect(dc, &RECT { left: 610, top: 38, right: 980, bottom: 74 }, header);
+            let _ = DeleteObject(header);
+            for (i, (x0, bw, col)) in [(622i32, 96i32, COLORREF(0x2e2a24)), (726, 84, COLORREF(0x3a342c)), (818, 84, COLORREF(0x2e2a24))].iter().enumerate() {
+                let tab = CreateSolidBrush(*col);
+                let _ = FillRect(dc, &RECT { left: *x0, top: 46, right: x0 + *bw, bottom: 70 }, tab);
+                let _ = DeleteObject(tab);
+                let font = CreateFontW(-16, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, w!("Segoe UI"));
+                let old_font = SelectObject(dc, font);
+                let _ = SetBkMode(dc, TRANSPARENT);
+                let _ = SetTextColor(dc, COLORREF(0x00d8c9b0));
+                let mut t = wide(["main.rs", "capture.rs", "notes.md"][i]);
+                t.pop();
+                let _ = DrawTextW(dc, &mut t, &mut RECT { left: x0 + 10, top: 48, right: x0 + bw - 6, bottom: 70 }, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
+                SelectObject(dc, old_font);
+                let _ = DeleteObject(font);
+            }
+            let code_cols = [COLORREF(0x00b0a5a5), COLORREF(0x008ec86e), COLORREF(0x00ece8e8), COLORREF(0x009a9ba5), COLORREF(0x00ff8080)];
+            for (i, (x0, len)) in [(632i32, 180i32), (632, 260), (632, 140), (632, 220), (632, 190), (632, 250), (632, 120)].iter().enumerate() {
+                let bar = CreateSolidBrush(code_cols[i % code_cols.len()]);
+                let _ = FillRect(dc, &RECT { left: *x0, top: 94 + i as i32 * 32, right: x0 + *len, bottom: 100 + i as i32 * 32 }, bar);
+                let _ = DeleteObject(bar);
+            }
+            // Terminal frontal con su sombra.
+            let shadow = CreateSolidBrush(COLORREF(0x00141412));
+            let _ = FillRect(dc, &RECT { left: 78, top: 78, right: 938, bottom: 448 }, shadow);
+            let _ = DeleteObject(shadow);
             let term = RECT { left: 70, top: 70, right: 930, bottom: 440 };
             let fill = CreateSolidBrush(COLORREF(0x1a1a1a));
             let _ = FillRect(dc, &term, fill);
@@ -784,36 +823,23 @@ mod tests {
             let old_font = SelectObject(dc, title_font);
             let _ = SetBkMode(dc, TRANSPARENT);
             let _ = SetTextColor(dc, COLORREF(0x00b0a5a5));
-            let mut t = wide("Windows PowerShell");
+            let mut t = wide("Terminal");
             t.pop();
             let _ = DrawTextW(dc, &mut t, &mut RECT { left: 92, top: 82, right: 900, bottom: 110 }, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
             SelectObject(dc, old_font);
             let _ = DeleteObject(title_font);
             let font = CreateFontW(-26, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, w!("Consolas"));
             let old_font = SelectObject(dc, font);
-            let lines: &[(&str, COLORREF)] = if lang == "en" {
-                &[
-                    ("PS C:\\demo> cargo build", GREEN_TERM),
-                    ("   Compiling demo v0.1.0 (C:\\demo)", MUTED_TERM),
-                    ("error[E0599]: no method named `save`", ERROR_TERM),
-                    (" --> src\\capture.rs:42:14", FG_TERM),
-                    ("42 |     capture.save(path);", FG_TERM),
-                    ("  |            ^^^^ method not found", ERROR_TERM),
-                    ("error: could not compile `demo` due to", ERROR_TERM),
-                    ("1 previous error", ERROR_TERM),
-                ]
-            } else {
-                &[
-                    ("PS C:\\demo> cargo build", GREEN_TERM),
-                    ("   Compiling demo v0.1.0 (C:\\demo)", MUTED_TERM),
-                    ("error[E0599]: no method named `guardar`", ERROR_TERM),
-                    (" --> src\\captura.rs:42:14", FG_TERM),
-                    ("42 |     captura.guardar(ruta);", FG_TERM),
-                    ("  |            ^^^^^^^ method not found", ERROR_TERM),
-                    ("error: could not compile `demo` due to", ERROR_TERM),
-                    ("1 previous error", ERROR_TERM),
-                ]
-            };
+            let lines: &[(&str, COLORREF)] = &[
+                ("PS C:\\demo> cargo build", GREEN_TERM),
+                ("   Compiling demo v0.1.0 (C:\\demo)", MUTED_TERM),
+                ("error[E0599]: no method named `save`", ERROR_TERM),
+                (" --> src\\capture.rs:42:14", FG_TERM),
+                ("42 |     capture.save(path);", FG_TERM),
+                ("  |            ^^^^ method not found", ERROR_TERM),
+                ("error: could not compile `demo` due to", ERROR_TERM),
+                ("1 previous error", ERROR_TERM),
+            ];
             for (i, (line, color)) in lines.iter().enumerate() {
                 let _ = SetTextColor(dc, *color);
                 let mut r = RECT {
@@ -828,12 +854,28 @@ mod tests {
             }
             SelectObject(dc, old_font);
             let _ = DeleteObject(font);
-            let taskbar = CreateSolidBrush(COLORREF(0x004c4238));
+            // Barra de tareas: botón de inicio genérico, iconos de
+            // aplicaciones genéricos, reloj y icono de la bandeja.
+            let taskbar = CreateSolidBrush(COLORREF(0x5a4c38));
             let _ = FillRect(dc, &RECT { left: 0, top: h - 40, right: w, bottom: h }, taskbar);
             let _ = DeleteObject(taskbar);
-            let btn = CreateSolidBrush(COLORREF(0x0060564c));
+            let btn = CreateSolidBrush(COLORREF(0x7a6e54));
             let _ = FillRect(dc, &RECT { left: 10, top: h - 32, right: 46, bottom: h - 8 }, btn);
             let _ = DeleteObject(btn);
+            for (i, col) in [COLORREF(0x00b0a5a5), COLORREF(0x008ec86e), COLORREF(0x00ff8080), COLORREF(0x00ece8e8)].iter().enumerate() {
+                let sq = CreateSolidBrush(*col);
+                let _ = FillRect(dc, &RECT { left: 60 + i as i32 * 38, top: h - 30, right: 84 + i as i32 * 38, bottom: h - 6 }, sq);
+                let _ = DeleteObject(sq);
+            }
+            let clock_font = CreateFontW(-18, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, w!("Segoe UI"));
+            let old_font = SelectObject(dc, clock_font);
+            let _ = SetBkMode(dc, TRANSPARENT);
+            let _ = SetTextColor(dc, COLORREF(0x00ece8e8));
+            let mut t = wide("10:24 AM");
+            t.pop();
+            let _ = DrawTextW(dc, &mut t, &mut RECT { left: w - 170, top: h - 30, right: w - 60, bottom: h - 6 }, DT_RIGHT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
+            SelectObject(dc, old_font);
+            let _ = DeleteObject(clock_font);
             blit_icon(dc, &real_icon(28, [56, 66, 76]), w - 48, h - 34);
             let px = std::slice::from_raw_parts(bits_ptr as *const u8, (w * h * 4) as usize).to_vec();
             SelectObject(dc, old_bmp);
@@ -905,44 +947,28 @@ mod tests {
     #[ignore = "genera los fotogramas de escritorio de demo.gif en target/ui/demo"]
     #[test]
     fn demo_desktop_frames() {
-        let (dir, hint, lang) = match std::env::var("LC_DEMO_LANG").as_deref().unwrap_or("es") {
-            "en" => ("target/ui/demo-en", "Drag to select   ·   Esc to cancel", "en"),
-            other => {
-                assert_eq!(other, "es", "LC_DEMO_LANG solo admite es|en");
-                ("target/ui/demo", HINT_ES, "es")
-            }
-        };
-        let dir = std::path::Path::new(dir);
+        let dir = std::path::Path::new("target/ui/demo");
         let _ = std::fs::create_dir_all(dir);
-        let bright = desktop_image(1000, 680, lang);
+        let bright = desktop_image(1000, 680);
         assert_eq!(&pixel(&bright, 880, 120)[..3], [0x1a, 0x1a, 0x1a]);
         let taskbar_px = pixel(&bright, 500, 660);
-        assert_eq!(&taskbar_px[..3], [0x4c, 0x42, 0x38]);
+        assert_eq!(&taskbar_px[..3], [0x5a, 0x4c, 0x38]);
         assert!(taskbar_px[0] > taskbar_px[2], "la barra de tareas no es azulada: {taskbar_px:?}");
         let btn_px = pixel(&bright, 28, 660);
-        assert_eq!(&btn_px[..3], [0x60, 0x56, 0x4c]);
+        assert_eq!(&btn_px[..3], [0x7a, 0x6e, 0x54]);
         assert!(btn_px[0] > btn_px[2], "el botón de la barra no es azulado: {btn_px:?}");
         for (x, y) in [(952i32, 646i32), (979, 646), (952, 673), (979, 673)] {
-            assert_eq!(&pixel(&bright, x, y)[..3], [0x4c, 0x42, 0x38], "esquina ({x},{y}) del icono de la bandeja no es la barra");
+            assert_eq!(&pixel(&bright, x, y)[..3], [0x4c, 0x42, 0x38], "esquina ({x},{y}) del icono de la bandeja no es su fondo");
         }
         for c in [FG_TERM, ERROR_TERM, GREEN_TERM, MUTED_TERM] {
             assert!(contrast_vs_terminal(c) >= 4.5, "contraste de {c:?} sobre #1a1a1a");
         }
-        let lines: [&str; 4] = if lang == "en" {
-            [
-                "error[E0599]: no method named `save`",
-                " --> src\\capture.rs:42:14",
-                "42 |     capture.save(path);",
-                "  |            ^^^^ method not found",
-            ]
-        } else {
-            [
-                "error[E0599]: no method named `guardar`",
-                " --> src\\captura.rs:42:14",
-                "42 |     captura.guardar(ruta);",
-                "  |            ^^^^^^^ method not found",
-            ]
-        };
+        let lines: [&str; 4] = [
+            "error[E0599]: no method named `save`",
+            " --> src\\capture.rs:42:14",
+            "42 |     capture.save(path);",
+            "  |            ^^^^ method not found",
+        ];
         for line in lines {
             assert!(100 + term_line_width(line) <= DEMO_SEL.right - 12, "línea {line:?} cortada por la selección");
         }
@@ -959,7 +985,7 @@ mod tests {
         ];
         let mut frames = Vec::new();
         for (i, (sel, cursor, dim)) in stages.into_iter().enumerate() {
-            let frame = render_demo_stage(&bright.px, sel, cursor, hint, dim);
+            let frame = render_demo_stage(&bright.px, sel, cursor, "Drag to select   ·   Esc to cancel", dim);
             std::fs::write(dir.join(format!("desk-{i}.png")), frame.to_png()).expect("fotograma del demo");
             frames.push(frame);
         }

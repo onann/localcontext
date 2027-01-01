@@ -830,8 +830,12 @@ fn open_impl(owner: HWND, force_dpi: Option<u32>, offscreen: bool) {
         let _ = send(language, CB_SETCURSEL, language_index(&cfg.ui_language), 0);
         let diag_on = child(w!("BUTTON"), crate::i18n::t_current(crate::i18n::Key::DiagLogOn), tab | BS_OWNERDRAW as u32, 0, ID_DIAG_ON, 200, 410, 500, 32);
         c.push(diag_on);
-        help(c, crate::i18n::t_current(crate::i18n::Key::DiagLogHelp), 450, 500);
-        let diag_open = child(w!("BUTTON"), crate::i18n::t_current(crate::i18n::Key::DiagOpenLog), tab | BS_OWNERDRAW as u32, 0, ID_DIAG_OPEN, 200, 480, 160, 32);
+        // Dos líneas: el texto no cabe en una en ningún idioma.
+        let diag_help = child(w!("STATIC"), crate::i18n::t_current(crate::i18n::Key::DiagLogHelp), 0, 0, 0, 200, 450, 500, 40);
+        set_font(diag_help, small);
+        HELP.with_borrow_mut(|v| v.push(diag_help));
+        c.push(diag_help);
+        let diag_open = child(w!("BUTTON"), crate::i18n::t_current(crate::i18n::Key::DiagOpenLog), tab | BS_OWNERDRAW as u32, 0, ID_DIAG_OPEN, 200, 498, 160, 32);
         c.push(diag_open);
         let b = &mut secs[SECTION_BUSQUEDA];
         section_title(b, crate::i18n::t_current(crate::i18n::Key::NavSearch), 16);
@@ -1508,6 +1512,33 @@ mod tests {
         write_fictional_config_lang(vision, "es")
     }
 
+    /// Configuración ficticia solo para las capturas del README:
+    /// modelo y endpoint de ejemplo, en inglés, con visión comprobada.
+    fn write_readme_config() {
+        let dir = unique_data_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        std::env::set_var("LOCALCONTEXT_DATA", &dir);
+        let mut cfg = Config {
+            endpoint: "http://127.0.0.1:11434/v1".into(),
+            model: "qwen3-vl-8b".into(),
+            ui_language: "en".into(),
+            hotkey: "Ctrl+Shift+Space".into(),
+            use_vision: true,
+            web_search: true,
+            firecrawl_url: "https://api.firecrawl.dev".into(),
+            camofox_url: "http://127.0.0.1:4444".into(),
+            ..Default::default()
+        };
+        let _ = cfg.set_api_key("clave-ficticia");
+        let _ = cfg.set_tavily_key("tv-ficticia");
+        let _ = cfg.set_firecrawl_key("fc-ficticia");
+        let _ = cfg.set_camofox_key("cx-ficticia");
+        cfg.vision_checked.clear();
+        cfg.vision_checked.insert("http://127.0.0.1:11434/v1|qwen3-vl-8b".into(), true);
+        let _ = cfg.save();
+        UI.set(None);
+    }
+
     fn write_fictional_config_lang(vision: Option<bool>, ui_language: &str) {
         let dir = unique_data_dir();
         let _ = std::fs::create_dir_all(&dir);
@@ -1851,6 +1882,24 @@ mod tests {
             unsafe { let _ = DestroyWindow(hwnd); };
             }
         }
+    }
+
+    #[ignore = "genera docs/img/settings-*.png en inglés a 144 ppp"]
+    #[test]
+    fn settings_readme_screenshots() {
+        let _guard = test_guard();
+        write_readme_config();
+        open_impl(HWND::default(), Some(144), true);
+        let hwnd = window();
+        unsafe { let _ = UpdateWindow(hwnd); };
+        capture_png(hwnd, std::path::Path::new("docs/img/settings-model.png"));
+        show_section(SECTION_CAPTURA);
+        unsafe { let _ = UpdateWindow(hwnd); };
+        capture_png(hwnd, std::path::Path::new("docs/img/settings-capture.png"));
+        show_section(SECTION_BUSQUEDA);
+        unsafe { let _ = UpdateWindow(hwnd); };
+        capture_png(hwnd, std::path::Path::new("docs/img/settings-search.png"));
+        unsafe { let _ = DestroyWindow(hwnd); };
     }
 
     #[test]

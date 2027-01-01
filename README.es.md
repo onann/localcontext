@@ -4,12 +4,12 @@
 
 <h1 align="center">LocalContext</h1>
 
-<h3 align="center">Señala cualquier cosa de tu pantalla. Tu IA local te dice qué es.</h3>
+<h3 align="center">Selecciona cualquier cosa de tu pantalla. Pregúntale a tu IA local.</h3>
 
 <p align="center">
   <img src="assets/badges/windows-10-plus.svg" alt="Windows 10 o posterior">
-  <img src="assets/badges/rust-nativo.svg" alt="Rust nativo">
-  <img src="assets/badges/sin-webview.svg" alt="Sin webview">
+  <img src="assets/badges/rust-native.svg" alt="Rust nativo">
+  <img src="assets/badges/no-webview.svg" alt="Sin webview">
   <img src="assets/badges/mit.svg" alt="Licencia MIT">
 </p>
 
@@ -17,151 +17,247 @@
   <a href="README.md">English</a> · <strong>Español</strong>
 </p>
 
+<p align="center">Disponible en inglés, español y gallego.</p>
+
 <p align="center">
-  Interfaz en inglés, español y galego — sigue el sistema por defecto; cámbiala en Ajustes sin reiniciar.
+  <a href="https://github.com/onann/localcontext/releases/latest">Descargar para Windows</a>
 </p>
 
 <p align="center">
-  <a href="#inicio-rápido">Inicio rápido</a> · <a href="#casos-de-uso">Casos de uso</a> · <a href="#privacidad">Privacidad</a> · <a href="#configuración">Configuración</a>
+  <a href="#inicio-rápido">Inicio rápido</a> · <a href="#descarga-y-verificación">Descarga y verificación</a> · <a href="#funciones">Funciones</a> · <a href="#privacidad">Privacidad</a> · <a href="#licencia">Licencia</a>
 </p>
 
-![Demostración: se selecciona un error de terminal y se pregunta por él](docs/img/demo.gif)
+![Demostración: se selecciona una zona de la pantalla y se pregunta por ella](docs/img/demo.gif)
 
-*Demostración con datos ficticios y un modelo ficticio.*
+*Los datos de la demostración son ficticios.*
 
-- **Tus capturas van solo al servidor que tú configures.** Si está en tu equipo, no salen de él. La búsqueda web es opcional y está desactivada por defecto; cuando se activa, solo envía la consulta.
-- **Ligera**: unos 1,13 MB de ejecutable en esta compilación de lanzamiento.
-- **Conversa, no solo describe**: haz una pregunta de seguimiento en la misma conversación.
-- **Buscar en el historial**: encuentra cualquier conversación guardada por una palabra de sus respuestas, de su imagen o de tus preguntas, y vuelve a abrirla.
-- **Funciona sin visión**: los modelos de solo texto reciben el texto extraído con el OCR de Windows, en local. La primera captura comprueba por sí sola si el modelo ve imágenes y recuerda el resultado para ese endpoint y modelo, en lugar de fiarse de lo que declara el servidor; si no ve, se usa el OCR.
-- **Seleccionar texto**: con una captura abierta, el botón «Seleccionar texto» muestra el texto leído en local con el OCR de Windows primero, y debajo la lectura de la IA cuando el modelo ve imágenes. Es de solo lectura, con «Copiar todo» y «Volver»; nada entra en el chat ni en el historial.
-- **Capturas HDR**: en un monitor con HDR activado, la captura fusiona imágenes de un proceso auxiliar para que el contenido scRGB conserve sus tonos. Si el proceso auxiliar no arranca o falla, si el selector no se puede excluir de la captura o si se agota el plazo, se usa una captura `BitBlt` sencilla. Sin un monitor HDR, `BitBlt` se usa directamente.
+- **Privado.** Con un modelo local, tus capturas no salen de tu PC. Sin cuenta, sin telemetría.
+- **Ligero.** Una app de unos 1,5 MB que en reposo usa unos 3 MB de RAM. Sin Electron, sin webview. (El servidor del modelo corre aparte.)
+- **Simple.** Pulsa Ctrl+Shift+Space, arrastra y pregunta.
 
 ## Inicio rápido
 
-Aún no hay binario compilado listo: se compila desde el código.
+1. **Descargar.** Instala `LocalContext-Setup-<version>.exe`: solo se instala para tu usuario, sin derechos de administrador. O descomprime el ZIP portable. Los dos están en [la última versión](https://github.com/onann/localcontext/releases/latest).
 
-1. **Compilar y ejecutar.** Requiere Windows 10 o posterior y `rustup` con el target `x86_64-pc-windows-gnu` (no hace falta el SDK de Windows).
+2. **Conectar un modelo.** LocalContext habla con cualquier servidor con una API compatible con OpenAI. Elige el servidor que uses:
 
-   ```powershell
-   cargo build --release
-   .\target\release\localcontext.exe
-   ```
+   <details>
+   <summary>Ollama</summary>
 
-2. **Arrancar un servidor de modelo.** Vale cualquier servidor compatible con OpenAI, por ejemplo `llama-server` con visión:
+   Endpoint: `http://localhost:11434/v1`
+
+   </details>
+
+   <details>
+   <summary>LM Studio</summary>
+
+   Endpoint: `http://localhost:1234/v1`
+
+   </details>
+
+   <details>
+   <summary>llama.cpp</summary>
+
+   Arranca el servidor con visión:
 
    ```powershell
    llama-server -m model.gguf --mmproj mmproj.gguf --port 9931
    ```
 
-   Sin `--mmproj`, el modelo es de solo texto y se usa el OCR. En Ajustes → Modelo, indica la dirección (por defecto `http://127.0.0.1:9931/v1`) y el nombre del modelo. La visión no se da por hecha según lo que declare el servidor: la primera captura la comprueba y recuerda el resultado, y si el modelo no ve imágenes se usa el OCR.
+   Endpoint: `http://127.0.0.1:9931/v1`
 
-3. **Capturar.** Pulsa `Ctrl+Shift+Space`, arrastra un rectángulo y suelta. La app aparece en la bandeja de Windows. Desde el menú de la bandeja, «Capturar pantalla completa» captura una pantalla entera sin arrastrar: elige una pantalla, o todas cuando hay varias.
+   </details>
 
-## Varias consultas
+   <details>
+   <summary>Unsloth</summary>
 
-Cada captura abre su propia ventana, desplazada en diagonal para no tapar la barra de título de la anterior. Mientras seleccionas la siguiente zona, las ventanas abiertas (y Ajustes) se ocultan para que no salgan en la captura; si la captura es correcta vuelven detrás de la nueva, en el orden que tenían y sin tomar el foco, y si cancelas vuelven como estaban. Pueden estar abiertas como máximo **20 consultas**: con 20 abiertas, una captura nueva se rechaza hasta que cierres una.
+   Copia la dirección y la clave desde la interfaz de Unsloth, en Ajustes → API. Usa la dirección que termina en `/v1`.
 
-En el menú de la bandeja, «Consultas abiertas» lista las abiertas para traer cualquiera al frente, y «Cerrar todas» cierra todas; el historial se conserva y como mucho queda una ventana oculta reutilizable. Un clic izquierdo en el icono de la bandeja siempre empieza una captura nueva, haya o no consultas abiertas; un clic derecho abre el menú. «Parar» detiene solo la respuesta (o la lectura de texto) de la ventana en la que se pulsa, conservando lo ya escrito; las demás consultas siguen.
+   </details>
 
-## Buscar en el historial
+   <details>
+   <summary>Otros servidores compatibles con OpenAI</summary>
 
-En el submenú «Historial» del menú de la bandeja, «Buscar en el historial…», justo encima de «Borrar historial…», abre una búsqueda en todas las conversaciones guardadas de los últimos 7 días. Mira en las respuestas de la IA, en el texto leído de la imagen y en tus preguntas escritas. No importan mayúsculas ni tildes, `ñ` vale por `n`, y con varias palabras tienen que estar todas, en cualquier orden. Las flechas mueven la selección sin salir de la caja, Intro (o doble clic) abre la conversación, Tab pasa entre la caja y la lista, y Esc cierra la búsqueda.
+   Vale cualquier servidor que responda a `/chat/completions`. La clave de API es opcional: déjala vacía si el servidor no pide una.
+
+   </details>
+
+   Estos servidores son compatibles por su API; este proyecto no afirma que estén probados. En Ajustes → Modelo, indica el endpoint y la clave de API si hace falta, y elige un modelo de la lista. La app lee la lista de modelos del servidor. Si el modelo no ve imágenes, LocalContext usa OCR.
+
+3. **Capturar.** Pulsa `Ctrl+Shift+Space`, arrastra un rectángulo y suelta. La app vive en la bandeja de Windows. Desde el menú de la bandeja, «Capturar pantalla completa» captura una pantalla entera sin arrastrar: elige una pantalla, o todas.
+
+## Descarga y verificación
+
+Descarga solo desde la página oficial de GitHub Releases: [github.com/onann/localcontext/releases](https://github.com/onann/localcontext/releases). Cada versión incluye el instalador, el ZIP portable y SHA256SUMS.txt.
+
+Antes de instalar, comprueba el hash SHA-256:
+
+```powershell
+Get-FileHash .\LocalContext-Setup-<version>.exe -Algorithm SHA256
+```
+
+El resultado debe coincidir con la entrada de ese archivo en SHA256SUMS.txt.
+
+## Aviso de SmartScreen
+
+La versión v0.1.0 no está firmada, por lo que Windows puede mostrar un aviso de SmartScreen al ejecutarla por primera vez. El aviso no significa por sí solo que el archivo sea inseguro, pero no desactives la protección de Windows para evitarlo. Comprueba primero el hash y continúa solo si descargaste el archivo desde la página oficial de GitHub Releases y el hash coincide.
 
 ## Casos de uso
 
-El chat de abajo usa capturas ficticias dibujadas por código, con respuestas cortas. Para traducir, el botón «Traducir» traduce el texto de la captura, leído con OCR.
+Las imágenes de abajo usan datos ficticios.
 
 <table>
   <tr>
-    <th align="center">Error de compilación</th>
-    <th align="center">Cartel en otro idioma</th>
-    <th align="center">Gráfico</th>
+    <th align="center">Un error de compilación</th>
+    <th align="center">Un cartel en otro idioma</th>
+    <th align="center">Un gráfico</th>
   </tr>
   <tr>
-    <td align="center"><img src="docs/img/caso-error.png" width="280" alt="Chat respondiendo sobre un error de terminal: E0599, falta el método guardar"></td>
-    <td align="center"><img src="docs/img/caso-traduccion.png" width="280" alt="Chat traduciendo un cartel en francés"></td>
-    <td align="center"><img src="docs/img/caso-grafico.png" width="280" alt="Chat leyendo un gráfico de barras: enero 42, febrero 58, marzo 51"></td>
-  </tr>
-  <tr>
-    <td align="center">Nombra el método que falta y la corrección.</td>
-    <td align="center">Traduce el cartel: abierto, de lunes a domingo, de 9:00 a 18:00.</td>
-    <td align="center">Lee los valores y dice que febrero es el mayor, con 58.</td>
+    <td align="center"><img src="docs/img/case-error.png" width="280" alt="Chat respondiendo a una pregunta sobre un error de compilación en una terminal"></td>
+    <td align="center"><img src="docs/img/case-translate.png" width="280" alt="Chat traduciendo un cartel que aparece en la captura"></td>
+    <td align="center"><img src="docs/img/case-chart.png" width="280" alt="Chat leyendo los valores de un gráfico"></td>
   </tr>
 </table>
 
-## Capturas
+El botón «Traducir» traduce el texto de la captura, leído con OCR.
+
+## Funciones
+
+### Capturar
+
+- Arrastra un rectángulo, o captura una pantalla completa: una pantalla, o todas cuando hay varias.
+- Cambia el atajo en Ajustes. El predeterminado es `Ctrl+Shift+Space`.
+- Monitores HDR: la captura conserva los tonos HDR y vuelve a una captura sencilla cuando la vía HDR no está disponible. Sin HDR, se usa directamente la vía sencilla.
+- Las ventanas abiertas se ocultan mientras arrastras, para que no salgan en la captura. Detalle en [docs/CONFIGURACION.md](docs/CONFIGURACION.md).
+
+### Preguntar
+
+- Cada captura abre su propia ventana de chat. Haz preguntas de seguimiento en la misma ventana.
+- La primera pregunta puede ser automática. Cambiala en Ajustes.
+- El botón «Traducir» traduce el texto de la captura.
+- Pueden estar abiertas hasta 20 consultas a la vez.
+- «Parar» detiene solo la ventana en la que se pulsa, y conserva lo ya escrito.
+- Selecciona un término en una respuesta y búscalo en tu navegador.
+
+### Leer texto sin visión
+
+- «Seleccionar texto» muestra primero el texto leído en local con el OCR de Windows, y debajo la lectura de la IA cuando el modelo ve imágenes. Es de solo lectura, con «Copiar todo» y «Volver». Nada se guarda en disco.
+- La visión se comprueba, no se da por supuesta: Ajustes tiene un botón «Comprobar», y la primera captura comprueba el modelo y recuerda el resultado para ese endpoint y modelo. Si el modelo no ve imágenes, se envía el texto de OCR.
+
+![Seleccionar texto: primero el OCR local, debajo la lectura de la IA](docs/img/select-text.png)
+
+### Guardar y copiar
+
+- «Guardar», «Guardar como…» y «Copiar» usan el tamaño original, no la versión reducida para el modelo. La versión que se envía al modelo se reduce a un máximo de 1568 px de lado.
+- «Guardar» escribe en tu carpeta de Imágenes, dentro de `LocalContext`, salvo que fijes otra carpeta predeterminada en «Guardar como…».
+
+### Historial y búsqueda
+
+- Las conversaciones se conservan 7 días y luego se borran.
+- El menú de la bandeja muestra las conversaciones recientes y tiene «Borrar historial…» y «Buscar en el historial…».
+- La búsqueda en el historial mira en las respuestas, en el texto leído de la imagen y en tus preguntas. No importan mayúsculas ni tildes, `ñ` vale por `n`, y con varias palabras tienen que estar todas, en cualquier orden.
 
 <table>
   <tr>
-    <th align="center">Ajustes: modelo y visión</th>
-    <th align="center">Ajustes: búsqueda web</th>
-    <th align="center">Menú de la bandeja</th>
+    <th align="center">Historial en el menú de la bandeja</th>
+    <th align="center">Búsqueda en el historial</th>
   </tr>
   <tr>
-    <td align="center"><img src="docs/img/ajustes-modelo-vision-es-144dpi.png" width="320" alt="Ajustes: modelo y visión"></td>
-    <td align="center"><img src="docs/img/ajustes-busqueda-es-144dpi.png" width="320" alt="Ajustes: búsqueda web"></td>
-    <td align="center"><img src="docs/img/menu-resaltado-es-144dpi.png" width="320" alt="Menú de la bandeja con una entrada resaltada"></td>
+    <td align="center"><img src="docs/img/tray-history.png" width="320" alt="Menú de la bandeja con el submenú de Historial abierto"></td>
+    <td align="center"><img src="docs/img/search-history.png" width="320" alt="Ventana de búsqueda en el historial con resultados"></td>
   </tr>
 </table>
 
-<p align="center"><em>Capturas reales de la interfaz. La galería y la conversación de la demostración usan datos ficticios.</em></p>
+### Búsqueda web
+
+- Apagada por defecto. Cuando la activas, el modelo puede buscar con Tavily, Firecrawl o Camofox, en el orden que elijas. Si un proveedor falla, se prueba el siguiente.
+- Solo sale la consulta, de un máximo de 300 caracteres. Nunca la imagen, nunca el texto OCR completo.
+- La búsqueda web necesita al menos un proveedor configurado.
+
+### Inicio con Windows e idiomas
+
+- «Iniciar con Windows», en el menú de la bandeja, arranca la app al iniciar sesión.
+- Interfaz en inglés, español y gallego. Sigue el idioma de Windows por defecto; cámbiala en Ajustes sin reiniciar.
+
+<details>
+<summary>Ajustes</summary>
+
+<table>
+  <tr>
+    <th align="center">Modelo</th>
+    <th align="center">Captura y chat</th>
+    <th align="center">Búsqueda web</th>
+  </tr>
+  <tr>
+    <td align="center"><img src="docs/img/settings-model.png" width="320" alt="Ajustes: endpoint, clave de API, lista de modelos y comprobación de visión"></td>
+    <td align="center"><img src="docs/img/settings-capture.png" width="320" alt="Ajustes: atajo, primera pregunta, envío de la imagen y registro de diagnóstico"></td>
+    <td align="center"><img src="docs/img/settings-search.png" width="320" alt="Ajustes: proveedores de búsqueda web, orden y claves"></td>
+  </tr>
+</table>
+
+- **Modelo:** endpoint, clave de API, lista de modelos y comprobación de visión.
+- **Captura y chat:** atajo, primera pregunta automática, si enviar la imagen cuando el modelo la admite, y el registro de diagnóstico (apagado por defecto).
+- **Búsqueda web:** proveedores, su orden y sus claves o direcciones.
+
+Referencia completa: [docs/CONFIGURACION.md](docs/CONFIGURACION.md). Detalle del arnés: [docs/ARNES.md](docs/ARNES.md).
+
+</details>
 
 ## Privacidad
 
 | Qué | Dónde va | Cuándo |
 | --- | --- | --- |
-| Pregunta y captura | El endpoint que configures (imagen o texto de OCR) | Al enviar |
+| Pregunta y captura | El endpoint que configures (imagen o texto de OCR) | Al enviar. Si el endpoint es remoto, la captura va a ese servidor |
 | Consulta de búsqueda web (máx. 300 caracteres) | El proveedor de búsqueda elegido | Solo si la búsqueda web está activada y el modelo llama a `buscar_web` |
-| Texto buscado en el historial | Nunca sale del equipo ni se guarda | — |
+| Texto buscado en el historial | Nunca sale del equipo, y no se guarda | — |
 | Imagen o texto OCR completo | Nunca a un proveedor de búsqueda | — |
 | Enlaces del modelo | Tu navegador predeterminado | Solo al pulsar |
-| Historial y capturas | Localmente, en `%LOCALAPPDATA%\LocalContext` (o `LOCALCONTEXT_DATA`) | Se borran a los 7 días |
+| Historial y capturas | Localmente, en `%LOCALAPPDATA%\LocalContext`, sin cifrar | Se borran a los 7 días |
 | Claves de API | Guardadas cifradas con DPAPI, solo descifrables por tu usuario de Windows | — |
-| Registro de diagnóstico (`diagnostics_log`, Ajustes > Captura, apagado por defecto) | Localmente, en la carpeta de datos (`diagnostico.log`): una línea JSON por turno con metadatos — modelo, si se envió imagen y su tamaño, método de captura, código HTTP y tiempos. Nunca capturas, textos reconocidos, preguntas, respuestas, consultas, títulos de ventana, claves ni cabeceras. Rota a 1 MB, caduca a los 7 días y se borra con el historial | Solo si está activado |
+| Registro de diagnóstico | Localmente, en la carpeta de datos (`diagnostico.log`), solo metadatos | Solo si está activado en Ajustes |
 
-Guardar y copiar siempre usan el tamaño original, no la versión reducida para el modelo. La imagen que se envía al modelo se reduce a un máximo de 1568 px de lado.
+La app no envía telemetría. Las únicas peticiones que hace van al endpoint que configures, a un proveedor de búsqueda cuando la búsqueda web está activada, o a tu navegador cuando pulsas un enlace. Detalle del registro de diagnóstico, las capturas HDR y el comportamiento de las ventanas: [docs/CONFIGURACION.md](docs/CONFIGURACION.md).
 
-## Configuración
+## Consumo
 
-Referencia completa: [`docs/CONFIGURACION.md`](docs/CONFIGURACION.md). Detalle del arnés: [`docs/ARNES.md`](docs/ARNES.md).
+Medido en Windows 11, en reposo en la bandeja: unos 3 MB residentes, 5 MB privados y 0 % de CPU. El ejecutable tiene unos 1,5 MB.
 
-<details>
-<summary>Arnés</summary>
+El consumo sube mientras captura y mientras el modelo responde. Estas cifras no incluyen tu servidor del modelo, que corre aparte.
 
-El arnés decide lo que el modelo no debe decidir: el modo de respuesta, cuántas veces puede buscar y cómo se citan las fuentes.
+## Preguntas frecuentes
 
-| Modo | Búsquedas máx. | Rondas máx. |
-| --- | --- | --- |
-| Rápido | 1 | 2 |
-| Contrastado | 3 | 4 |
-| Acción directa (traducción) | 0 | 1 |
+- **¿Funciona sin conexión?** Sí, con un servidor de modelo local. La búsqueda web necesita conexión, y solo cuando la activas.
+- **¿Necesito GPU?** No. La app en sí no necesita GPU; tu servidor del modelo decide lo que necesita.
+- **¿Puedo usar una API en la nube?** Sí, con cualquier endpoint que responda a `/chat/completions` y una clave de API. Una suscripción de chat no es lo mismo que una clave de API.
+- **¿Funciona en Mac o Linux?** No. Solo Windows 10 o posterior.
 
-</details>
+## Limitaciones
 
-<details>
-<summary>Desarrollo</summary>
+- Solo Windows 10 o posterior.
+- El OCR lee texto. No identifica objetos ni entiende imágenes.
+- Sin endpoint y modelo configurados no hay respuesta. La búsqueda web necesita al menos un proveedor configurado.
+
+## Compilar desde el código
+
+Requiere `rustup` con el target `x86_64-pc-windows-gnu`. No hace falta el SDK de Windows.
 
 ```powershell
 cargo test
 cargo clippy --all-targets
 cargo build --release
+.\target\release\localcontext.exe
 ```
 
-`Cargo.lock` se versiona. El target es `x86_64-pc-windows-gnu` y `windows` 0.58 trae las import libs precompiladas.
-
-La prueba de interfaz `python tools\e2e.py target\release\localcontext.exe` abre ventanas y toma el foco: solo con permiso explícito. Las capturas de esta página se generan con tests `#[ignore]` que no abren ventanas visibles.
-
-Para regenerar todas las imágenes de demo y del README en los dos idiomas con un solo comando, ver [`docs/IMAGENES.md`](docs/IMAGENES.md): `python tools\demo.py --todo`.
-
-</details>
-
-## Limitaciones
-
-- Solo Windows.
-- El OCR de solo texto lee texto; no identifica objetos ni entiende imágenes.
-- Sin endpoint ni modelo configurado no hay respuesta; la búsqueda web necesita al menos un proveedor configurado.
+`Cargo.lock` se versiona. El crate `windows` 0.58 trae las import libs precompiladas.
 
 ## Contribuir
 
 Abre un issue o un pull request. Ejecuta `cargo test` y `cargo clippy --all-targets` antes de enviarlo, y mantén los cambios en consonancia con el código de alrededor.
+
+## Licencia
+
+MIT. Consulta [LICENSE](LICENSE) y [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt).
+
+El nombre y el logo de LocalContext identifican este proyecto. Los forks deben usar otro nombre y otro logo.
+
+Ollama, LM Studio, llama.cpp y Unsloth son marcas de sus respectivos titulares. LocalContext no tiene afiliación con ellos.

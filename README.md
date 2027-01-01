@@ -4,7 +4,7 @@
 
 <h1 align="center">LocalContext</h1>
 
-<h3 align="center">Point at anything on your screen. Your local AI tells you what it is.</h3>
+<h3 align="center">Select anything on your screen. Ask your local AI.</h3>
 
 <p align="center">
   <img src="assets/badges/windows-10-plus.svg" alt="Windows 10 or later">
@@ -17,151 +17,247 @@
   <strong>English</strong> · <a href="README.es.md">Español</a>
 </p>
 
+<p align="center">Available in English, Spanish and Galician.</p>
+
 <p align="center">
-  Interface in English, Spanish and Galician — follows the system by default; change it in Settings without restarting.
+  <a href="https://github.com/onann/localcontext/releases/latest">Download for Windows</a>
 </p>
 
 <p align="center">
-  <a href="#quick-start">Quick start</a> · <a href="#use-cases">Use cases</a> · <a href="#privacy">Privacy</a> · <a href="#configuration">Configuration</a>
+  <a href="#quick-start">Quick start</a> · <a href="#download-and-verification">Download and verification</a> · <a href="#features">Features</a> · <a href="#privacy">Privacy</a> · <a href="#license">License</a>
 </p>
 
-![Demo: selecting a terminal error and asking about it](docs/img/demo-en.gif)
+![Demo: selecting an area of the screen and asking about it](docs/img/demo.gif)
 
-*Demo with fictional data and a fictional model.*
+*The data in the demo is fictional.*
 
-- **Your captures go only to the server you configure.** If it is on your machine, they never leave it. Web search is optional and off by default; when enabled, it only sends the query.
-- **Lightweight**: about 1.13 MB executable in this release build.
-- **It converses, not just describes**: ask a follow-up in the same chat.
-- **Search history**: find any saved conversation by a word from its answers, its image text or your questions, and reopen it.
-- **Works without vision**: text models get local Windows OCR instead of the image. The first capture checks by itself whether the model sees images and remembers the result for that endpoint and model, instead of trusting what the server declares; if it does not see, OCR is used.
-- **Select text**: with a capture open, the **Select text** button shows the text read locally with Windows OCR first, and the AI reading below it when the model sees images. It is read-only, with **Copy all** and **Back**; nothing goes into the chat or the history.
-- **HDR captures**: on a monitor with HDR enabled, the capture merges frames from an auxiliary process so scRGB content keeps its tones. If the auxiliary process cannot start or fails, if the selector cannot be excluded from the capture, or if the deadline runs out, it falls back to a plain `BitBlt` capture. Without an HDR monitor, `BitBlt` is used directly.
+- **Private.** With a local model, your screenshots never leave your PC. No account, no telemetry.
+- **Light.** A 1.5 MB app that idles at about 3 MB of RAM. No Electron, no webview. (Your model server runs separately.)
+- **Simple.** Press Ctrl+Shift+Space, drag, ask.
 
 ## Quick start
 
-There is no prebuilt binary yet: build it from source.
+1. **Download.** Install `LocalContext-Setup-<version>.exe` — it installs for your user only, with no administrator rights — or unzip the portable ZIP. Get both from [the latest release](https://github.com/onann/localcontext/releases/latest).
 
-1. **Build and run.** Requires Windows 10 or later and `rustup` with the `x86_64-pc-windows-gnu` target (no Windows SDK needed).
+2. **Connect a model.** LocalContext talks to any server with an OpenAI-compatible API. Pick the server you use:
 
-   ```powershell
-   cargo build --release
-   .\target\release\localcontext.exe
-   ```
+   <details>
+   <summary>Ollama</summary>
 
-2. **Start a model server.** Any OpenAI-compatible server works, for example `llama-server` with vision:
+   Endpoint: `http://localhost:11434/v1`
+
+   </details>
+
+   <details>
+   <summary>LM Studio</summary>
+
+   Endpoint: `http://localhost:1234/v1`
+
+   </details>
+
+   <details>
+   <summary>llama.cpp</summary>
+
+   Start the server with vision:
 
    ```powershell
    llama-server -m model.gguf --mmproj mmproj.gguf --port 9931
    ```
 
-   Without `--mmproj` the model is text-only and OCR is used. In Settings → Model, set the address (default `http://127.0.0.1:9931/v1`) and the model name. Vision is not taken on trust from the server: the first capture probes it and remembers the result, and OCR is used when the model does not see images.
+   Endpoint: `http://127.0.0.1:9931/v1`
 
-3. **Capture.** Press `Ctrl+Shift+Space`, drag a rectangle and release. The app appears in the system tray. From the tray menu, **Capture full screen** captures a whole screen without dragging: pick one screen, or all of them when there are several.
+   </details>
 
-## Several consultations
+   <details>
+   <summary>Unsloth</summary>
 
-Each capture opens its own window, placed diagonally so it does not cover the title bar of the previous one. While you select the next area, the open windows (and Settings) are hidden so they do not appear in the capture; on success they return behind the new window, in the order they had, without taking focus, and if you cancel they return as they were. At most **20 consultations** can be open at once: with 20 open, a new capture is refused until you close one.
+   Copy the address and the key from the Unsloth interface, under Settings → API. Use the address that ends in `/v1`.
 
-From the tray menu, **Open consultations** lists the open ones so you can bring any forward, and **Close all** closes them all; the history is kept, and at most one window is kept hidden and reusable. A left click on the tray icon always starts a new capture, whether or not consultations are open; a right click opens the menu. **Stop** stops only the answer (or the text reading) of the window where you press it, keeping what was already written; the other consultations keep going.
+   </details>
 
-## Search history
+   <details>
+   <summary>Other OpenAI-compatible servers</summary>
 
-In the **History** submenu of the tray menu, **Search history…**, just above **Delete history…**, opens a search over every saved conversation from the last 7 days. It looks in the AI answers, the text read from the image and your written questions. Case and accents do not matter, `ñ` counts as `n`, and with several words all of them must appear, in any order. Arrow keys move the selection without leaving the box, Enter (or double click) opens the conversation, Tab moves between the box and the list, and Esc closes the search.
+   Any server that answers `/chat/completions` works. The API key is optional: leave it empty if the server does not ask for one.
+
+   </details>
+
+   These servers are compatible by their API; this project does not claim they have been tested. In Settings → Model, enter the endpoint and the API key if needed, then pick a model from the list. The app reads the model list from the server. If the model cannot see images, LocalContext uses OCR instead.
+
+3. **Capture.** Press `Ctrl+Shift+Space`, drag a rectangle, and release. The app lives in the system tray. From the tray menu, **Capture full screen** takes a whole screen without dragging: choose one screen, or all of them.
+
+## Download and verification
+
+Download only from the official GitHub Releases page: [github.com/onann/localcontext/releases](https://github.com/onann/localcontext/releases). Each release includes the installer, the portable ZIP and SHA256SUMS.txt.
+
+Before installing, verify the SHA-256 hash:
+
+```powershell
+Get-FileHash .\LocalContext-Setup-<version>.exe -Algorithm SHA256
+```
+
+The result must match the entry for that file in SHA256SUMS.txt.
+
+## Windows SmartScreen
+
+The v0.1.0 build is unsigned, so Windows may show a SmartScreen warning on first launch. This warning does not by itself mean the file is unsafe, but do not disable Windows protection to bypass it. Verify the hash first and continue only if you downloaded the file from the official GitHub Releases page and the hash matches.
 
 ## Use cases
 
-The chat below uses fictional captures drawn by code, with short answers. To translate, the **Translate** button translates the text from the capture, read with OCR.
+The images below use fictional data.
 
 <table>
   <tr>
-    <th align="center">Compiler error</th>
-    <th align="center">Sign in another language</th>
-    <th align="center">Chart</th>
+    <th align="center">A compiler error</th>
+    <th align="center">A sign in another language</th>
+    <th align="center">A chart</th>
   </tr>
   <tr>
-    <td align="center"><img src="docs/img/caso-error-en.png" width="280" alt="Chat answering about a terminal error: E0599, the save method is missing"></td>
-    <td align="center"><img src="docs/img/caso-traduccion-en.png" width="280" alt="Chat translating a sign in French"></td>
-    <td align="center"><img src="docs/img/caso-grafico-en.png" width="280" alt="Chat reading a bar chart: January 42, February 58, March 51"></td>
-  </tr>
-  <tr>
-    <td align="center">It names the missing method and the fix.</td>
-    <td align="center">It translates the sign: open, Monday to Sunday, 9:00 a.m. to 6:00 p.m.</td>
-    <td align="center">It reads the values and says February is the highest, with 58.</td>
+    <td align="center"><img src="docs/img/case-error.png" width="280" alt="Chat answering a question about a compiler error in a terminal"></td>
+    <td align="center"><img src="docs/img/case-translate.png" width="280" alt="Chat translating a sign shown in the capture"></td>
+    <td align="center"><img src="docs/img/case-chart.png" width="280" alt="Chat reading the values in a chart"></td>
   </tr>
 </table>
 
-## Screenshots
+The **Translate** button translates the text in the capture, read with OCR.
+
+## Features
+
+### Capture
+
+- Drag a rectangle, or capture a full screen: one screen, or all screens when there are several.
+- Change the shortcut in Settings. The default is `Ctrl+Shift+Space`.
+- HDR monitors: the capture keeps HDR tones and falls back to a plain capture when the HDR path is not available. Without HDR, the plain path is used directly.
+- Open windows are hidden while you drag, so they do not appear in the capture. Details in [docs/CONFIGURACION.md](docs/CONFIGURACION.md).
+
+### Ask
+
+- Each capture opens its own chat window. Ask follow-up questions in the same window.
+- The first question can be automatic. Change it in Settings.
+- The **Translate** button translates the text in the capture.
+- Up to 20 consultations can be open at once.
+- **Stop** stops only the window where you press it, and keeps what was already written.
+- Select a term in an answer and search it in your browser.
+
+### Reading text without vision
+
+- **Select text** shows the text read locally with Windows OCR first, then the AI reading below it when the model sees images. It is read-only, with **Copy all** and **Back**. Nothing is saved to disk.
+- Vision is checked, not trusted: Settings has a **Check** button, and the first capture checks the model and remembers the result for that endpoint and model. If the model cannot see images, the OCR text is sent instead.
+
+![Select text: local OCR first, AI reading below](docs/img/select-text.png)
+
+### Saving and copying
+
+- **Save**, **Save as…** and **Copy** use the original size, not the version reduced for the model. The version sent to the model is reduced to at most 1568 px on its longest side.
+- **Save** writes to your Pictures folder under `LocalContext`, unless you set another default folder in **Save as…**.
+
+### History and search
+
+- Conversations are kept for 7 days, then deleted.
+- The tray menu lists recent conversations and has **Delete history…** and **Search history…**.
+- History search looks in answers, the text read from the image and your questions. Case and accents do not matter, `ñ` counts as `n`, and with several words all of them must appear, in any order.
 
 <table>
   <tr>
-    <th align="center">Settings: model and vision</th>
-    <th align="center">Settings: web search</th>
-    <th align="center">Tray menu</th>
+    <th align="center">History in the tray menu</th>
+    <th align="center">History search</th>
   </tr>
   <tr>
-    <td align="center"><img src="docs/img/ajustes-modelo-vision-en-144dpi.png" width="320" alt="Settings: model and vision"></td>
-    <td align="center"><img src="docs/img/ajustes-busqueda-en-144dpi.png" width="320" alt="Settings: web search"></td>
-    <td align="center"><img src="docs/img/menu-resaltado-en-144dpi.png" width="320" alt="Tray menu with a highlighted entry"></td>
+    <td align="center"><img src="docs/img/tray-history.png" width="320" alt="Tray menu with the History submenu open"></td>
+    <td align="center"><img src="docs/img/search-history.png" width="320" alt="History search window with results"></td>
   </tr>
 </table>
 
-<p align="center"><em>Real screenshots of the interface. The gallery and the demo conversation use fictional data.</em></p>
+### Web search
+
+- Off by default. When you turn it on, the model can look things up with Tavily, Firecrawl or Camofox, in the order you choose. If one provider fails, the next is tried.
+- Only the query is sent — at most 300 characters. Never the image, never the full OCR text.
+- Web search needs at least one configured provider.
+
+### Start with Windows and languages
+
+- **Start with Windows** in the tray menu starts the app at sign-in.
+- Interface in English, Spanish and Galician. It follows Windows by default; change it in Settings without restarting.
+
+<details>
+<summary>Settings</summary>
+
+<table>
+  <tr>
+    <th align="center">Model</th>
+    <th align="center">Capture and chat</th>
+    <th align="center">Web search</th>
+  </tr>
+  <tr>
+    <td align="center"><img src="docs/img/settings-model.png" width="320" alt="Settings: endpoint, API key, model list and vision check"></td>
+    <td align="center"><img src="docs/img/settings-capture.png" width="320" alt="Settings: shortcut, first question, image sending and diagnostics log"></td>
+    <td align="center"><img src="docs/img/settings-search.png" width="320" alt="Settings: web search providers, order and keys"></td>
+  </tr>
+</table>
+
+- **Model:** endpoint, API key, model list and the vision check.
+- **Capture and chat:** shortcut, first automatic question, whether to send the image when the model supports it, and the diagnostics log (off by default).
+- **Web search:** providers, their order and their keys or addresses.
+
+Full reference: [docs/CONFIGURACION.md](docs/CONFIGURACION.md). Harness details: [docs/ARNES.md](docs/ARNES.md).
+
+</details>
 
 ## Privacy
 
 | What | Where it goes | When |
 | --- | --- | --- |
-| Question and capture | The endpoint you configure (image, or OCR text) | When you send |
+| Question and capture | The endpoint you configure (image, or OCR text) | When you send. If the endpoint is remote, the capture goes to that server |
 | Web search query (max. 300 characters) | The search provider you choose | Only if web search is enabled and the model calls `buscar_web` |
 | Text searched in history | Never leaves this computer, and is never stored | — |
 | Image or full OCR text | Never to a search provider | — |
 | Links from the model | Your default browser | Only when you click |
-| History and captures | Locally, in `%LOCALAPPDATA%\LocalContext` (or `LOCALCONTEXT_DATA`) | Deleted after 7 days |
+| History and captures | Locally, in `%LOCALAPPDATA%\LocalContext`, unencrypted | Deleted after 7 days |
 | API keys | Stored encrypted with DPAPI, decryptable only by your Windows user | — |
-| Diagnostics log (`diagnostics_log`, Settings > Capture, off by default) | Locally, in the data folder (`diagnostico.log`): one JSON line per turn with metadata only — model, whether an image was sent and its size, capture method, HTTP status and timings. Never captures, recognized text, questions, answers, queries, window titles, keys or headers. Rotates at 1 MB, expires after 7 days and is deleted with the history | Only when enabled |
+| Diagnostics log | Locally, in the data folder (`diagnostico.log`), metadata only | Only when enabled in Settings |
 
-Saving and copying always use the original size, not the version reduced for the model. The image sent to the model is reduced to at most 1568 px on its longest side.
+The app sends no telemetry. The only requests it makes go to the endpoint you configure, to a search provider when web search is enabled, or to your browser when you click a link. Details on the diagnostics log, HDR captures and window behaviour: [docs/CONFIGURACION.md](docs/CONFIGURACION.md).
 
-## Configuration
+## Resource use
 
-Full reference: [`docs/CONFIGURACION.md`](docs/CONFIGURACION.md). Harness details: [`docs/ARNES.md`](docs/ARNES.md).
+Measured on Windows 11, idle in the tray: about 3 MB resident, 5 MB private, and 0% CPU. The executable is about 1.5 MB.
 
-<details>
-<summary>Harness</summary>
+Usage rises while capturing and while the model answers. These figures do not include your model server, which runs separately.
 
-The harness decides what the model should not decide: the response mode, how many searches it may make, and how sources are cited.
+## Frequently asked questions
 
-| Mode | Max. searches | Max. rounds |
-| --- | --- | --- |
-| Fast | 1 | 2 |
-| Contrast-checked | 3 | 4 |
-| Direct action (translation) | 0 | 1 |
+- **Does it work offline?** Yes, with a local model server. Web search needs a connection, and only when you enable it.
+- **Do I need a GPU?** No. The app itself needs no GPU; your model server decides what it needs.
+- **Can I use a cloud API?** Yes, with any endpoint that answers `/chat/completions` and an API key. A chat subscription is not the same as an API key.
+- **Does it work on Mac or Linux?** No. Windows 10 or later only.
 
-</details>
+## Limitations
 
-<details>
-<summary>Development</summary>
+- Windows 10 or later only.
+- OCR reads text. It does not identify objects or understand images.
+- Without an endpoint and a model configured, there is no answer. Web search needs at least one configured provider.
+
+## Build from source
+
+Requires `rustup` with the `x86_64-pc-windows-gnu` target. No Windows SDK needed.
 
 ```powershell
 cargo test
 cargo clippy --all-targets
 cargo build --release
+.\target\release\localcontext.exe
 ```
 
-`Cargo.lock` is versioned. The target is `x86_64-pc-windows-gnu` and `windows` 0.58 ships prebuilt import libs.
-
-The interface test `python tools\e2e.py target\release\localcontext.exe` opens windows and takes focus: only with explicit permission. The screenshots on this page are generated by `#[ignore]` tests that never show visible windows.
-
-To regenerate all demo and README images in both languages with a single command, see [`docs/IMAGENES.md`](docs/IMAGENES.md): `python tools\demo.py --todo`.
-
-</details>
-
-## Limitations
-
-- Windows only.
-- Text-only OCR reads text; it does not identify objects or understand images.
-- No endpoint or model configured, no answer; web search needs at least one configured provider.
+`Cargo.lock` is versioned. The `windows` 0.58 crate ships prebuilt import libraries.
 
 ## Contributing
 
 Open an issue or a pull request. Run `cargo test` and `cargo clippy --all-targets` before submitting, and keep changes consistent with the surrounding code.
+
+## License
+
+MIT. See [LICENSE](LICENSE) and [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt).
+
+The LocalContext name and logo identify this project. Forks should use a different name and logo.
+
+Ollama, LM Studio, llama.cpp and Unsloth are trademarks of their respective owners. LocalContext is not affiliated with them.

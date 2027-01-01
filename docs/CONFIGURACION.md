@@ -84,3 +84,49 @@ defecto de la tabla.
 - «Guardar» escribe con nombre `Captura AAAA-MM-DD HH.MM.SS.png` y sin
   sobrescribir nunca; «Guardar como…» abre el diálogo nativo y puede fijar
   `save_dir` como carpeta por defecto.
+
+## Detalle técnico (README)
+
+### Registro de diagnóstico
+
+Con `diagnostics_log` activado, `src/diag.rs` escribe una línea JSON por
+turno en `diagnostico.log` (carpeta de datos). Los campos son `ts`,
+`version`, `kind`, `model`, `origin`, `use_vision`, `vision_checked`,
+`vision_declared`, `image_sent`, `image_w`, `image_h`, `upscaled`,
+`capture_method`, `capture_fallback_reason`, `ocr_chars`, `http_status`,
+`first_text_ms`, `total_ms`, `end` y `error`. `origin` solo guarda el
+esquema y la autoridad del endpoint (esquema, host y puerto, sin ruta,
+consulta ni credenciales). El registro no incluye capturas, textos
+reconocidos, preguntas, respuestas, consultas, títulos de ventana,
+claves ni cabeceras. Al superar 1 MB, el archivo actual pasa a
+`diagnostico.log.1` (reemplazando al anterior) y se sigue escribiendo en
+un nuevo `diagnostico.log`. Las líneas caducan a los 7 días y al borrar
+el historial se borran ambos archivos. Apagado, no crea ningún archivo.
+
+`harness_trace` es independiente: escribe `harness-traces.jsonl` con el
+modo, las consultas, proveedor, resultados, tiempos, citas válidas y
+eliminadas y motivo de parada, también a los 7 días y borrado con el
+historial. Ver [`docs/ARNES.md`](ARNES.md).
+
+### Capturas HDR y BitBlt
+
+Sin monitor HDR se usa `BitBlt`. Con un monitor HDR, el selector pide
+fotogramas a un proceso auxiliar (`--hdr-helper`, la misma aplicación);
+si el proceso no arranca o falla, si no se puede excluir la ventana del
+selector de la captura o se agota el plazo, la captura vuelve a
+`BitBlt` y queda registrado el motivo (`helper_launch_failed`,
+`helper_failed`, `affinity_failed` o `timeout`). La imagen que se envía
+al modelo se reduce a un máximo de 1568 px de lado; la versión completa
+se conserva en `<id>-full.png` cuando supera ese límite, para guardar
+y copiar siempre a tamaño original.
+
+### Ventanas durante la captura
+
+Al abrir el selector, las consultas abiertas, Ajustes y la búsqueda de
+historial visibles se ocultan con `SW_HIDE` y se excluyen de la
+captura con `WDA_EXCLUDEFROMCAPTURE`, guardando posición, maximizado,
+orden de apilamiento y ventana en primer plano. Si la captura tiene
+éxito, vuelven detrás de la nueva ventana, en su orden anterior y sin
+tomar el foco; si se cancela, vuelven y se restaura el primer plano
+anterior. Cada captura abre su propia ventana (máximo 20 abiertas):
+una captura nueva se rechaza con 20 abiertas hasta cerrar una.

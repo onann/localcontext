@@ -39,6 +39,7 @@ Rust y Win32 nativo (crate `windows` 0.58).
 - `installer/localcontext.iss`: instalador de Inno Setup 6 (solo usuario, x64, inglés/español/gallego), con `AppId` fijo y versión leída del `.exe`; `installer/Galician.isl`: traducción gallega descargada de la rama `is-6_7_3` de Inno Setup.
 - `tools/empaquetar.ps1`: compila en release con `--target-dir target\paquete`, genera el instalador, el ZIP portable y `SHA256SUMS.txt` en `target\paquete\salida`.
 - `tools/probar-instalador.ps1` y `tools/probar-instalador-dentro.ps1`: prueba del instalador en Windows Sandbox (genera el `.wsb` y espera `resultados\fin.txt`; el script interior solo corre en el Sandbox).
+- `tools/icono.py`: genera `assets/icon.ico` desde el diseño del logo (lienzo de 64, sin leer el SVG) por supermuestreo 8x8, con las 6 entradas 16, 20, 24, 32, 48 y 256 px como PNG RGBA; si el diseño cambia, regenerar después las imágenes con `python tools\demo.py --todo`.
 - `docs/EMPAQUETAR.md`: requisitos, comando de empaquetado, cómo subir la versión y pruebas manuales de instalación.
 
 ## Compilar y probar

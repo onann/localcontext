@@ -22,12 +22,16 @@ $exePath = Join-Path $targetDir 'release\localcontext.exe'
 $salidaDir = Join-Path $targetDir 'salida'
 $issPath = Join-Path $repoRoot 'installer\localcontext.iss'
 $licensePath = Join-Path $repoRoot 'LICENSE'
+$noticesPath = Join-Path $repoRoot 'THIRD-PARTY-NOTICES.txt'
 
 if (-not (Test-PathExists $issPath)) {
     Stop-WithError "No se encontró el script de Inno Setup: $issPath"
 }
 if (-not (Test-PathExists $licensePath)) {
     Stop-WithError "No se encontró LICENSE: $licensePath"
+}
+if (-not (Test-PathExists $noticesPath)) {
+    Stop-WithError "No se encontró THIRD-PARTY-NOTICES.txt: $noticesPath"
 }
 
 # Localiza cargo.
@@ -162,7 +166,7 @@ if ($setupFiles.Count -ne 1) {
 }
 $setupPath = $setupFiles[0].FullName
 
-# ZIP portable: solo el .exe y LICENSE, en la raíz del ZIP.
+# ZIP portable: solo el .exe, LICENSE y THIRD-PARTY-NOTICES.txt, en la raíz del ZIP.
 $zipPath = Join-Path $salidaDir ('LocalContext-' + $version + '-portable.zip')
 $stagingDir = Join-Path $targetDir 'portable-tmp'
 if (Test-PathExists $stagingDir) {
@@ -172,6 +176,7 @@ New-Item -ItemType Directory -Force -Path $stagingDir | Out-Null
 try {
     Copy-Item -LiteralPath $exePath -Destination $stagingDir -Force
     Copy-Item -LiteralPath $licensePath -Destination $stagingDir -Force
+    Copy-Item -LiteralPath $noticesPath -Destination $stagingDir -Force
     Compress-Archive -Path (Join-Path $stagingDir '*') -DestinationPath $zipPath -Force
     if (-not $?) {
         Stop-WithError "Compress-Archive falló al crear $zipPath."

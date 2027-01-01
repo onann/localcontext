@@ -469,6 +469,8 @@ try {
 
     $script:AppDir = Join-Path $env:LOCALAPPDATA 'Programs\LocalContext'
     $script:AppExe = Join-Path $script:AppDir 'localcontext.exe'
+    $script:LicenseApp = Join-Path $script:AppDir 'LICENSE'
+    $script:NoticesApp = Join-Path $script:AppDir 'THIRD-PARTY-NOTICES.txt'
     $script:UninsPath = Join-Path $script:AppDir 'unins000.exe'
     $script:DataDir = Join-Path $env:LOCALAPPDATA 'LocalContext'
     $script:RunKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
@@ -605,6 +607,7 @@ public static class Win32Prueba
         Copiar-Registro -Origen $log1 -Destino $log1
         Registrar '1. Instalación nueva: código 0' ($resultado1.ExitCode -eq 0) "código $($resultado1.ExitCode) en $($resultado1.ElapsedSec) s (registro: $log1)"
         Registrar '1. Instalación nueva: exe en Programs\LocalContext' (Test-Path -LiteralPath $script:AppExe) $script:AppExe
+        Registrar '1. Instalación nueva: LICENSE y THIRD-PARTY-NOTICES.txt en Programs\LocalContext' ((Test-Path -LiteralPath $script:LicenseApp) -and (Test-Path -LiteralPath $script:NoticesApp)) "$script:LicenseApp; $script:NoticesApp"
         $hashInstalado = $null
         $hashPortable = $null
         if (Test-Path -LiteralPath $script:AppExe) {
@@ -719,8 +722,8 @@ public static class Win32Prueba
         $log5 = Join-Path $script:ResultadosDir 'log-5-desinstalar.txt'
         $desinstalar5 = Invoke-DesinstaladorSilencioso -Argumentos ('/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG="' + $log5 + '"') -TimeoutSec 60
         Copiar-Registro -Origen $log5 -Destino $log5
-        $efecto5 = Wait-Until { (-not (Test-Path -LiteralPath $script:AppExe)) -and ($null -eq (Get-UnidadDesinstalacion)) } -TimeoutSec 60
-        Registrar '5. Desinstalación silenciosa: programa y entrada desaparecen' $efecto5 "código $($desinstalar5.ExitCode) en $($desinstalar5.ElapsedSec) s; exe existe: $(Test-Path -LiteralPath $script:AppExe); entrada: $(if ($null -eq (Get-UnidadDesinstalacion)) { 'ausente' } else { 'presente' }) (registro: $log5)"
+        $efecto5 = Wait-Until { (-not (Test-Path -LiteralPath $script:AppExe)) -and (-not (Test-Path -LiteralPath $script:LicenseApp)) -and (-not (Test-Path -LiteralPath $script:NoticesApp)) -and ($null -eq (Get-UnidadDesinstalacion)) } -TimeoutSec 60
+        Registrar '5. Desinstalación silenciosa: programa, LICENSE y avisos desaparecen' $efecto5 "código $($desinstalar5.ExitCode) en $($desinstalar5.ElapsedSec) s; exe existe: $(Test-Path -LiteralPath $script:AppExe); LICENSE existe: $(Test-Path -LiteralPath $script:LicenseApp); avisos existen: $(Test-Path -LiteralPath $script:NoticesApp); entrada: $(if ($null -eq (Get-UnidadDesinstalacion)) { 'ausente' } else { 'presente' }) (registro: $log5)"
         $accesos5 = Get-AccesosInicio
         Registrar '5. Desinstalación silenciosa: acceso del menú Inicio desaparece' ($accesos5.Count -eq 0) "encontrados $($accesos5.Count)"
         $run5 = Get-ValorRun
@@ -742,8 +745,8 @@ public static class Win32Prueba
         $log6b = Join-Path $script:ResultadosDir 'log-6-desinstalar.txt'
         $desinstalar6 = Invoke-DesinstaladorSilencioso -Argumentos ('/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG="' + $log6b + '"') -TimeoutSec 60
         Copiar-Registro -Origen $log6b -Destino $log6b
-        $efecto6 = Wait-Until { -not (Test-Path -LiteralPath $script:AppExe) } -TimeoutSec 60
-        Registrar '6. Desinstala en silencio: programa desaparece' $efecto6 "código $($desinstalar6.ExitCode) en $($desinstalar6.ElapsedSec) s (registro: $log6b)"
+        $efecto6 = Wait-Until { (-not (Test-Path -LiteralPath $script:AppExe)) -and (-not (Test-Path -LiteralPath $script:LicenseApp)) -and (-not (Test-Path -LiteralPath $script:NoticesApp)) } -TimeoutSec 60
+        Registrar '6. Desinstala en silencio: programa, LICENSE y avisos desaparecen' $efecto6 "código $($desinstalar6.ExitCode) en $($desinstalar6.ElapsedSec) s; LICENSE existe: $(Test-Path -LiteralPath $script:LicenseApp); avisos existen: $(Test-Path -LiteralPath $script:NoticesApp) (registro: $log6b)"
         $run6b = Get-ValorRun
         Registrar '6. Desinstala en silencio: el valor Run se borra' ($null -eq $run6b) "Run=$run6b"
     } catch {
@@ -804,8 +807,8 @@ public static class Win32Prueba
             }
             $terminaOk = $salio7 -and ($null -ne $exitCode7) -and (-not (Test-ProcesoVivo $proceso7.Id))
             Registrar '7. Desinstalación interactiva: el desinstalador termina' $terminaOk "salió: $salio7; código $(if ($null -eq $exitCode7) { 'vacío' } else { $exitCode7 })"
-            $efecto7 = Wait-Until { (-not (Test-Path -LiteralPath $script:AppExe)) -and (-not (Test-Path -LiteralPath $script:DataDir)) } -TimeoutSec 60
-            Registrar '7. Desinstalación interactiva: programa desaparece' $efecto7 "salió el desinstalador: $salio7; exe existe: $(Test-Path -LiteralPath $script:AppExe) (registro: $log7b)"
+            $efecto7 = Wait-Until { (-not (Test-Path -LiteralPath $script:AppExe)) -and (-not (Test-Path -LiteralPath $script:LicenseApp)) -and (-not (Test-Path -LiteralPath $script:NoticesApp)) -and (-not (Test-Path -LiteralPath $script:DataDir)) } -TimeoutSec 60
+            Registrar '7. Desinstalación interactiva: programa, LICENSE y avisos desaparecen' $efecto7 "salió el desinstalador: $salio7; exe existe: $(Test-Path -LiteralPath $script:AppExe); LICENSE existe: $(Test-Path -LiteralPath $script:LicenseApp); avisos existen: $(Test-Path -LiteralPath $script:NoticesApp) (registro: $log7b)"
             Registrar '7. Desinstalación interactiva: carpeta de datos desaparece' (-not (Test-Path -LiteralPath $script:DataDir)) $script:DataDir
             Registrar '7. Desinstalación interactiva: centinela en Imágenes\LocalContext intacto' (Test-Centinela -Ruta $centinelaImagenes -ContenidoEsperado 'centinela-imagenes') $centinelaImagenes
         }

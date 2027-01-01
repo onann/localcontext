@@ -7,7 +7,7 @@
   #define OutputDir "..\target\paquete\salida"
 #endif
 #define MyAppName "LocalContext"
-#define MyAppPublisher "LocalContext contributors"
+#define MyAppPublisher "onann"
 ; Versión visible con tres partes (p. ej. 0.1.0), derivada siempre del
 ; .exe: GetVersionComponents la descompone en Major/Minor/Rev/Build y se
 ; descartan el cuarto componente y los ceros de relleno.
@@ -54,6 +54,8 @@ Name: "startup"; Description: "{cm:StartWithWindows,{#MyAppName}}"; Flags: unche
 
 [Files]
 Source: "{#MyAppExe}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\THIRD-PARTY-NOTICES.txt"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\LocalContext"; Filename: "{app}\localcontext.exe"; IconFilename: "{app}\localcontext.exe"

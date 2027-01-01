@@ -41,9 +41,12 @@ En `target\paquete\salida\` deja:
   usuario, x64, Windows 10 o posterior. Inglés, español y gallego según el
   idioma del sistema, sin preguntar si coincide con el suyo. Deja un único
   acceso directo en el Menú Inicio (`{autoprograms}\LocalContext`), sin
-  carpeta de programa ni acceso al desinstalador.
-- `LocalContext-<versión>-portable.zip`: solo `localcontext.exe` y `LICENSE`,
-  en la raíz del ZIP.
+  carpeta de programa ni acceso al desinstalador. Instala en `{app}`
+  `localcontext.exe`, `LICENSE` y `THIRD-PARTY-NOTICES.txt` (sección
+  `[Files]` del `.iss`); la desinstalación los elimina, como los demás
+  archivos de esa sección. No hay página de aceptación de licencia.
+- `LocalContext-<versión>-portable.zip`: solo `localcontext.exe`, `LICENSE` y
+  `THIRD-PARTY-NOTICES.txt`, en la raíz del ZIP.
 - `SHA256SUMS.txt`: hashes SHA-256 de los dos archivos anteriores.
 
 La versión sale del propio `.exe` (`VS_VERSIONINFO`), nunca se escribe a mano
@@ -59,6 +62,26 @@ el nombre del instalador, `AppVersion`, `UninstallDisplayName` y el ZIP
    nueva versión (la del `exe`, con tres partes visibles: `0.1.0`).
 3. No toques el `AppId` de `installer\localcontext.iss`: es fijo y
    identifica la instalación; cambiarlo rompería las actualizaciones.
+
+## Avisos de terceros
+
+`THIRD-PARTY-NOTICES.txt` (raíz) recoge los avisos de licencia de las
+dependencias que quedan en el binario de Windows, la biblioteca estándar
+de Rust y el runtime de MinGW-w64. El script `tools\empaquetar.ps1`
+comprueba que existe, igual que `LICENSE`, y lo copia al ZIP; el
+instalador lo incluye en `{app}`. Al cambiar dependencias hay que
+regenerarlo:
+
+1. Lista con `cargo tree --target x86_64-pc-windows-gnu -e normal` y
+   excluye los proc-macros y lo demás que solo se usa al compilar.
+2. Con `cargo metadata` localiza el `manifest_path` de cada crate en la
+   caché de Cargo y copia el texto real de su archivo de licencia, eligiendo
+   MIT cuando hay opción; agrupa los textos idénticos.
+3. Para Rust y MinGW-w64 usa los archivos locales del toolchain
+   (`share/doc/rust/licenses/…`, `share/doc/COPYING3`,
+   `share/doc/COPYING.RUNTIME`), sin inventar titulares.
+4. Mantén la mención a `installer/Galician.isl` con la autoría de su
+   cabecera, sin copiar correos.
 
 ## Prueba en Windows Sandbox
 

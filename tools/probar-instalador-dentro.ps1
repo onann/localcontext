@@ -89,15 +89,70 @@ function Invoke-Instalador {
     }
 }
 
+function Get-RutaDesinstalador {
+    # La ruta se obtiene de UninstallString (HKCU), no se supone fija.
+    $unidad = Get-UnidadDesinstalacion
+    if ($null -eq $unidad -or [string]::IsNullOrWhiteSpace($unidad.UninstallString)) {
+        return $null
+    }
+    $cadena = $unidad.UninstallString.Trim()
+    if ($cadena.StartsWith('"')) {
+        $fin = $cadena.IndexOf('"', 1)
+        if ($fin -gt 1) {
+            return $cadena.Substring(1, $fin - 1)
+        }
+    }
+    return ($cadena -split '\s+')[0]
+}
+
+function Get-UninsFiles {
+    if (-not (Test-Path -LiteralPath $script:AppDir)) {
+        return @()
+    }
+    return @(Get-ChildItem -LiteralPath $script:AppDir -Filter 'unins*.exe' -File -ErrorAction SilentlyContinue)
+}
+
+function Test-ProcesoDesinstaladorVivo {
+    param([int]$IdProceso = 0)
+    if ($IdProceso -ne 0 -and (Test-ProcesoVivo $IdProceso)) {
+        return $true
+    }
+    try {
+        $procesos = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Name -like 'unins*' })
+        if ($procesos.Count -gt 0) {
+            return $true
+        }
+    } catch {
+    }
+    return $false
+}
+
+function Wait-DesinstalacionCompleta {
+    param(
+        [int]$TimeoutSec = 60,
+        [int]$IdProceso = 0
+    )
+    # El desinstalador se copia a sí mismo y unins000.exe se borra un poco
+    # después de terminar: reinstalar antes contaría como actualización.
+    # Se espera hasta 60 s a que no quede ningún unins*.exe ni la carpeta
+    # Programs\LocalContext y a que no siga vivo ningún proceso unins*.
+    return (Wait-Until {
+            (-not (Test-Path -LiteralPath $script:AppDir)) -and
+            ((Get-UninsFiles).Count -eq 0) -and
+            (-not (Test-ProcesoDesinstaladorVivo -IdProceso $IdProceso))
+        } -TimeoutSec $TimeoutSec)
+}
+
 function Invoke-DesinstaladorSilencioso {
     param(
+        [string]$RutaDesinstalador,
         [string]$Argumentos,
         [int]$TimeoutSec = 60
     )
     $inicio = Get-Date
-    $proceso = Start-Process -FilePath $script:UninsPath -ArgumentList $Argumentos -PassThru
+    $proceso = Start-Process -FilePath $RutaDesinstalador -ArgumentList $Argumentos -PassThru
     if ($null -eq $proceso) {
-        return [pscustomobject]@{ ExitCode = -1; ElapsedSec = 0; TimedOut = $true; ProcessId = 0; Process = $null }
+        return [pscustomobject]@{ ExitCode = -1; ElapsedSec = 0; TimedOut = $true; ProcessId = 0; Process = $null; DesinstalacionCompleta = $false }
     }
     # Leer Handle justo tras arrancar: en PowerShell 5.1, WaitForExit(ms)
     # puede dejar ExitCode vacío si no se ha inicializado el handle.
@@ -110,12 +165,17 @@ function Invoke-DesinstaladorSilencioso {
             if ($null -eq $codigo) { $codigo = -1 }
         } catch { $codigo = -1 }
     }
+    $desinstalacionCompleta = $false
+    if ($salio -and ($codigo -eq 0)) {
+        $desinstalacionCompleta = Wait-DesinstalacionCompleta -TimeoutSec 60 -IdProceso $proceso.Id
+    }
     return [pscustomobject]@{
         ExitCode  = $codigo
         ElapsedSec = [int]((Get-Date) - $inicio).TotalSeconds
         TimedOut  = (-not $salio)
         ProcessId = $proceso.Id
         Process   = $proceso
+        DesinstalacionCompleta = $desinstalacionCompleta
     }
 }
 
@@ -228,19 +288,6 @@ function Wait-AppWindow {
         Start-Sleep -Milliseconds 250
     }
     return Find-AppWindow
-}
-
-function Close-AppByWindow {
-    param([int]$IdProceso, [int]$TimeoutSec = 15)
-    $hwnd = Find-AppWindow
-    if ($hwnd -eq [IntPtr]::Zero) {
-        return $false
-    }
-    $enviado = [Win32Prueba]::PostMessageW($hwnd, 0x10, [IntPtr]::Zero, [IntPtr]::Zero)
-    if (-not $enviado) {
-        return $false
-    }
-    return Wait-Until { -not (Test-ProcesoVivo $IdProceso) } -TimeoutSec $TimeoutSec
 }
 
 function Start-AppAndWaitWindow {
@@ -471,7 +518,6 @@ try {
     $script:AppExe = Join-Path $script:AppDir 'localcontext.exe'
     $script:LicenseApp = Join-Path $script:AppDir 'LICENSE'
     $script:NoticesApp = Join-Path $script:AppDir 'THIRD-PARTY-NOTICES.txt'
-    $script:UninsPath = Join-Path $script:AppDir 'unins000.exe'
     $script:DataDir = Join-Path $env:LOCALAPPDATA 'LocalContext'
     $script:RunKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
     $script:GuidApp = '313FCDAA-D307-4767-A053-B5D528EE9E0B'
@@ -700,11 +746,22 @@ public static class Win32Prueba
         Registrar '4. App que no responde: proceso no matado' (Test-ProcesoVivo $pid4) "PID $pid4"
         $reanudado = Resume-Process -IdProceso $pid4
         Registrar '4. App que no responde: proceso reanudado (NtResumeProcess)' $reanudado "PID $pid4"
-        $cerrado4 = $false
-        if (Test-ProcesoVivo $pid4) {
-            $cerrado4 = Close-AppByWindow -IdProceso $pid4 -TimeoutSec 15
+        # El instalador ya dejó un WM_CLOSE en la cola: al reanudarse, la app
+        # debe cerrarse sola. La comprobación es que tras reanudar el proceso
+        # termina en 15 s; solo si no lo hace y la ventana sigue ahí se manda
+        # otro WM_CLOSE (0x10), como limpieza separada.
+        $cerrado4 = Wait-Until { -not (Test-ProcesoVivo $pid4) } -TimeoutSec 15
+        Registrar '4. App que no responde: tras reanudar, el proceso termina en 15 s' $cerrado4 "PID $pid4"
+        if (-not $cerrado4) {
+            $hwnd4 = Find-AppWindow
+            if ($hwnd4 -ne [IntPtr]::Zero) {
+                [Win32Prueba]::PostMessageW($hwnd4, 0x10, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
+                $cerradoLimpieza4 = Wait-Until { -not (Test-ProcesoVivo $pid4) } -TimeoutSec 15
+                Registrar '4. App que no responde: cierre de limpieza con WM_CLOSE tras reanudar' $cerradoLimpieza4 "PID $pid4; HWND $hwnd4"
+            } else {
+                Registrar '4. App que no responde: cierre de limpieza con WM_CLOSE tras reanudar' $false "PID $pid4; ventana no encontrada"
+            }
         }
-        Registrar '4. App que no responde: cierre con WM_CLOSE tras reanudar' $cerrado4 "PID $pid4"
     } catch {
         Registrar '4. App que no responde' $false $_.Exception.Message
     }
@@ -720,8 +777,16 @@ public static class Win32Prueba
         $centinela5 = Join-Path $script:DataDir 'centinela-caso-5.txt'
         New-Centinela -Ruta $centinela5 -Contenido 'centinela-5'
         $log5 = Join-Path $script:ResultadosDir 'log-5-desinstalar.txt'
-        $desinstalar5 = Invoke-DesinstaladorSilencioso -Argumentos ('/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG="' + $log5 + '"') -TimeoutSec 60
+        $rutaDesinstalar5 = Get-RutaDesinstalador
+        if ([string]::IsNullOrWhiteSpace($rutaDesinstalar5) -or (-not (Test-Path -LiteralPath $rutaDesinstalar5))) {
+            Registrar '5. Desinstalación silenciosa: ruta del desinstalador desde UninstallString' $false "UninstallString=$($rutaDesinstalar5)"
+            $desinstalar5 = [pscustomobject]@{ ExitCode = -1; ElapsedSec = 0; TimedOut = $true; ProcessId = 0; Process = $null; DesinstalacionCompleta = $false }
+        } else {
+            $desinstalar5 = Invoke-DesinstaladorSilencioso -RutaDesinstalador $rutaDesinstalar5 -Argumentos ('/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG="' + $log5 + '"') -TimeoutSec 60
+        }
         Copiar-Registro -Origen $log5 -Destino $log5
+        $completa5 = Wait-DesinstalacionCompleta -TimeoutSec 60 -IdProceso $desinstalar5.ProcessId
+        Registrar '5. Desinstalación silenciosa: carpeta Programs\LocalContext desaparece' ($completa5 -and (-not (Test-Path -LiteralPath $script:AppDir))) "$script:AppDir (DesinstalacionCompleta=$($desinstalar5.DesinstalacionCompleta))"
         $efecto5 = Wait-Until { (-not (Test-Path -LiteralPath $script:AppExe)) -and (-not (Test-Path -LiteralPath $script:LicenseApp)) -and (-not (Test-Path -LiteralPath $script:NoticesApp)) -and ($null -eq (Get-UnidadDesinstalacion)) } -TimeoutSec 60
         Registrar '5. Desinstalación silenciosa: programa, LICENSE y avisos desaparecen' $efecto5 "código $($desinstalar5.ExitCode) en $($desinstalar5.ElapsedSec) s; exe existe: $(Test-Path -LiteralPath $script:AppExe); LICENSE existe: $(Test-Path -LiteralPath $script:LicenseApp); avisos existen: $(Test-Path -LiteralPath $script:NoticesApp); entrada: $(if ($null -eq (Get-UnidadDesinstalacion)) { 'ausente' } else { 'presente' }) (registro: $log5)"
         $accesos5 = Get-AccesosInicio
@@ -736,6 +801,9 @@ public static class Win32Prueba
     # 6. Reinstala y desinstala en silencio con Run apuntando a la app.
     try {
         $script:CasosEjecutados++
+        # Borrar Run antes de reinstalar: así la comprobación de abajo solo
+        # pasa si el valor lo escribe el instalador.
+        Borrar-ValorRun
         $log6a = Join-Path $script:ResultadosDir 'log-6-reinstalar.txt'
         $resultado6 = Invoke-Instalador -Argumentos ('/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /TASKS="startup" /LOG="' + $log6a + '"') -TimeoutSec 120
         Copiar-Registro -Origen $log6a -Destino $log6a
@@ -743,8 +811,16 @@ public static class Win32Prueba
         $run6 = Get-ValorRun
         Registrar '6. Reinstala con Run apuntando a la app: Run presente' ($run6 -eq ('"' + $script:AppExe + '"')) "Run=$run6"
         $log6b = Join-Path $script:ResultadosDir 'log-6-desinstalar.txt'
-        $desinstalar6 = Invoke-DesinstaladorSilencioso -Argumentos ('/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG="' + $log6b + '"') -TimeoutSec 60
+        $rutaDesinstalar6 = Get-RutaDesinstalador
+        if ([string]::IsNullOrWhiteSpace($rutaDesinstalar6) -or (-not (Test-Path -LiteralPath $rutaDesinstalar6))) {
+            Registrar '6. Desinstala en silencio: ruta del desinstalador desde UninstallString' $false "UninstallString=$($rutaDesinstalar6)"
+            $desinstalar6 = [pscustomobject]@{ ExitCode = -1; ElapsedSec = 0; TimedOut = $true; ProcessId = 0; Process = $null; DesinstalacionCompleta = $false }
+        } else {
+            $desinstalar6 = Invoke-DesinstaladorSilencioso -RutaDesinstalador $rutaDesinstalar6 -Argumentos ('/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG="' + $log6b + '"') -TimeoutSec 60
+        }
         Copiar-Registro -Origen $log6b -Destino $log6b
+        $completa6 = Wait-DesinstalacionCompleta -TimeoutSec 60 -IdProceso $desinstalar6.ProcessId
+        Registrar '6. Desinstala en silencio: carpeta Programs\LocalContext desaparece' ($completa6 -and (-not (Test-Path -LiteralPath $script:AppDir))) "$script:AppDir (DesinstalacionCompleta=$($desinstalar6.DesinstalacionCompleta))"
         $efecto6 = Wait-Until { (-not (Test-Path -LiteralPath $script:AppExe)) -and (-not (Test-Path -LiteralPath $script:LicenseApp)) -and (-not (Test-Path -LiteralPath $script:NoticesApp)) } -TimeoutSec 60
         Registrar '6. Desinstala en silencio: programa, LICENSE y avisos desaparecen' $efecto6 "código $($desinstalar6.ExitCode) en $($desinstalar6.ElapsedSec) s; LICENSE existe: $(Test-Path -LiteralPath $script:LicenseApp); avisos existen: $(Test-Path -LiteralPath $script:NoticesApp) (registro: $log6b)"
         $run6b = Get-ValorRun
@@ -762,11 +838,15 @@ public static class Win32Prueba
         Registrar '7. Reinstala antes de la desinstalación interactiva: código 0' ($resultado7.ExitCode -eq 0) "código $($resultado7.ExitCode) en $($resultado7.ElapsedSec) s (registro: $log7a)"
         $centinela7 = Join-Path $script:DataDir 'centinela-caso-7.txt'
         New-Centinela -Ruta $centinela7 -Contenido 'centinela-7'
-        $pictures = [System.Environment]::GetFolderPath('Pictures')
+        $pictures = [System.Environment]::GetFolderPath('MyPictures')
         $centinelaImagenes = Join-Path $pictures 'LocalContext\centinela-imagenes.txt'
         New-Centinela -Ruta $centinelaImagenes -Contenido 'centinela-imagenes'
         $log7b = Join-Path $script:ResultadosDir 'log-7-desinstalar.txt'
-        $proceso7 = Start-Process -FilePath $script:UninsPath -ArgumentList ('/NORESTART /LOG="' + $log7b + '"') -PassThru
+        $rutaDesinstalar7 = Get-RutaDesinstalador
+        if ([string]::IsNullOrWhiteSpace($rutaDesinstalar7) -or (-not (Test-Path -LiteralPath $rutaDesinstalar7))) {
+            Registrar '7. Desinstalación interactiva: ruta del desinstalador desde UninstallString' $false "UninstallString=$($rutaDesinstalar7)"
+        } else {
+        $proceso7 = Start-Process -FilePath $rutaDesinstalar7 -ArgumentList ('/NORESTART /LOG="' + $log7b + '"') -PassThru
         # Leer Handle justo tras arrancar (ver Invoke-Instalador).
         try { $null = $proceso7.Handle } catch { }
         if ($null -eq $proceso7) {
@@ -807,10 +887,13 @@ public static class Win32Prueba
             }
             $terminaOk = $salio7 -and ($null -ne $exitCode7) -and (-not (Test-ProcesoVivo $proceso7.Id))
             Registrar '7. Desinstalación interactiva: el desinstalador termina' $terminaOk "salió: $salio7; código $(if ($null -eq $exitCode7) { 'vacío' } else { $exitCode7 })"
+            $completa7 = Wait-DesinstalacionCompleta -TimeoutSec 60 -IdProceso $proceso7.Id
+            Registrar '7. Desinstalación interactiva: carpeta Programs\LocalContext desaparece' ($completa7 -and (-not (Test-Path -LiteralPath $script:AppDir))) "$script:AppDir"
             $efecto7 = Wait-Until { (-not (Test-Path -LiteralPath $script:AppExe)) -and (-not (Test-Path -LiteralPath $script:LicenseApp)) -and (-not (Test-Path -LiteralPath $script:NoticesApp)) -and (-not (Test-Path -LiteralPath $script:DataDir)) } -TimeoutSec 60
             Registrar '7. Desinstalación interactiva: programa, LICENSE y avisos desaparecen' $efecto7 "salió el desinstalador: $salio7; exe existe: $(Test-Path -LiteralPath $script:AppExe); LICENSE existe: $(Test-Path -LiteralPath $script:LicenseApp); avisos existen: $(Test-Path -LiteralPath $script:NoticesApp) (registro: $log7b)"
             Registrar '7. Desinstalación interactiva: carpeta de datos desaparece' (-not (Test-Path -LiteralPath $script:DataDir)) $script:DataDir
             Registrar '7. Desinstalación interactiva: centinela en Imágenes\LocalContext intacto' (Test-Centinela -Ruta $centinelaImagenes -ContenidoEsperado 'centinela-imagenes') $centinelaImagenes
+        }
         }
     } catch {
         Registrar '7. Desinstalación interactiva' $false $_.Exception.Message

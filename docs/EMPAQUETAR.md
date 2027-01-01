@@ -90,7 +90,7 @@ regenerarlo:
 no responde, desinstalaciones silenciosas e interactiva) dentro de
 Windows Sandbox, con la red desactivada y `target\paquete\salida` y
 `tools` en solo lectura; solo `target\paquete\prueba\resultados` se
-escribe. Espera hasta 6 minutos a `resultados\fin.txt`. Deja
+escribe. Espera hasta 10 minutos a `resultados\fin.txt`. Deja
 `resultados\resumen.txt` con cada PASA/FALLA y los registros de Inno, y
 `resultados\fin.txt` con `OK` o `FALLO`; `OK` solo si no hubo una
 excepción general, existe `resumen.txt` y se ejecutaron los 7 casos sin
@@ -98,6 +98,19 @@ fallos. Exige `WindowsSandbox.exe` (función activada y equipo reiniciado)
 y no ejecuta nada en el PC real: el script interior se niega a correr si
 el usuario no es `WDAGUtilityAccount`. Para solo generar el `.wsb` sin
 abrirlo, usa `pwsh -ExecutionPolicy Bypass -File tools\probar-instalador.ps1 -SoloGenerar`.
+
+Si existe `wsb.exe`, el `.wsb` no lleva `LogonCommand`: el script abre
+el Sandbox, obtiene su id con `wsb list --raw` y lanza el script
+interior desde fuera con `wsb exec --id <id> -r ExistingLogin -c
+"<orden>"`, reintentando hasta 90 s solo mientras no exista
+`resultados\resumen.txt` para no lanzarlo dos veces. Si ya hay un
+Sandbox abierto al empezar, se detiene sin tocarlo: no es el suyo. Al
+terminar, cierra con `wsb stop --id` solo el Sandbox que abrió, salvo
+con `-MantenerAbierto`. Sin `wsb.exe` usa `LogonCommand` como antes y
+no cierra el Sandbox a la fuerza. Tras cada desinstalación espera
+hasta 60 s a que no quede ningún `unins*.exe` ni la carpeta
+`Programs\LocalContext` y a que no siga vivo ningún proceso del
+desinstalador; la ruta del desinstalador se obtiene de `UninstallString`.
 
 ## Pruebas manuales
 

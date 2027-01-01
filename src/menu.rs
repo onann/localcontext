@@ -793,7 +793,7 @@ pub fn menu_char(wp: WPARAM, lp: LPARAM) -> LRESULT {
 }
 
 #[cfg(test)]
-pub(crate) fn render_png(rows: &[Row], dpi: u32, path: &std::path::Path, highlight: Option<usize>) {
+pub(crate) fn render_image(rows: &[Row], dpi: u32, highlight: Option<usize>) -> crate::image::Image {
     let s = |v| scale(v, dpi);
     let mut w = 0;
     let mut h = s(12);
@@ -815,12 +815,28 @@ pub(crate) fn render_png(rows: &[Row], dpi: u32, path: &std::path::Path, highlig
         unsafe { draw(dc, &rc, r, highlight == Some(i), dpi, true) };
         y += rh;
     }
-    let mut bits = unsafe { std::slice::from_raw_parts(bits_ptr as *const u8, (w * h * 4) as usize).to_vec() };
+    let bits = unsafe { std::slice::from_raw_parts(bits_ptr as *const u8, (w * h * 4) as usize).to_vec() };
     unsafe {
         SelectObject(dc, old);
         let _ = DeleteObject(bmp);
         let _ = DeleteDC(dc);
     }
+    crate::image::Image { w: w as u32, h: h as u32, px: bits }
+}
+
+#[cfg(test)]
+fn row_top(rows: &[Row], dpi: u32, index: usize) -> i32 {
+    let mut y = scale(6, dpi);
+    for r in &rows[..index] {
+        y += measure(r, dpi).1;
+    }
+    y
+}
+
+#[cfg(test)]
+pub(crate) fn render_png(rows: &[Row], dpi: u32, path: &std::path::Path, highlight: Option<usize>) {
+    let img = render_image(rows, dpi, highlight);
+    let mut bits = img.px.clone();
     for px in bits.as_chunks_mut::<4>().0 {
         px.swap(0, 2);
         px[3] = 255;
@@ -829,7 +845,7 @@ pub(crate) fn render_png(rows: &[Row], dpi: u32, path: &std::path::Path, highlig
         let _ = std::fs::create_dir_all(parent);
     }
     let mut f = std::fs::File::create(path).expect("PNG de menú");
-    let mut enc = png::Encoder::new(&mut f, w as u32, h as u32);
+    let mut enc = png::Encoder::new(&mut f, img.w, img.h);
     enc.set_color(png::ColorType::Rgba);
     enc.set_depth(png::BitDepth::Eight);
     let mut wr = enc.write_header().expect("cabecera PNG");
@@ -1175,5 +1191,65 @@ mod tests {
                 render_png(&test_rows(), dpi, &dir.join(format!("menu-resaltado-{name}dpi.png")), Some(1));
             }
         }
+    }
+
+    #[ignore = "genera docs/img/tray-history.png en inglés a 144 ppp"]
+    #[test]
+    fn tray_history_screenshot() {
+        let _lock = crate::config::TEST_DATA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::i18n::set_from_config_value("en");
+        let dpi = 144;
+        let main_rows = vec![
+            Row::Header { model: "qwen3-vl-8b".into(), vision: VisionState::Yes },
+            Row::Capture { hotkey: "Ctrl+Shift+Space".into() },
+            Row::FullScreenSingle,
+            Row::HistoryPopup,
+            Row::OpenPopup,
+            Row::Separator,
+            Row::Settings,
+            Row::Autostart { on: true },
+            Row::Separator,
+            Row::Exit,
+        ];
+        let history_rows = vec![
+            Row::History { title: "Invoice from the main supplier".into(), time: "28 Dec, 7:40 PM".into() },
+            Row::History { title: "What does this chart show?".into(), time: "27 Dec, 10:15 AM".into() },
+            Row::History { title: "Opening hours sign, in English".into(), time: "26 Dec, 6:02 PM".into() },
+            Row::Separator,
+            Row::Find,
+            Row::Clear,
+        ];
+        let main = render_image(&main_rows, dpi, Some(3));
+        let sub = render_image(&history_rows, dpi, None);
+        // El submenú se alinea con la fila History: su primera fila
+        // queda al mismo alto que la fila resaltada del menú principal.
+        let hist_top = row_top(&main_rows, dpi, 3);
+        let sub_x = main.w as i32 + 8;
+        let sub_y = hist_top - scale(6, dpi);
+        assert!(sub_y >= 0, "el submenú sale por arriba: {sub_y}");
+        let canvas_w = sub_x + sub.w as i32;
+        let canvas_h = (main.h as i32).max(sub_y + sub.h as i32);
+        let mut canvas = crate::image::Image { w: canvas_w as u32, h: canvas_h as u32, px: vec![0u8; (canvas_w as usize) * (canvas_h as usize) * 4] };
+        for px in canvas.px.as_chunks_mut::<4>().0 {
+            *px = [0x20, 0x1c, 0x1b, 255];
+        }
+        let blit = |canvas: &mut crate::image::Image, src: &crate::image::Image, ox: i32, oy: i32| {
+            for sy in 0..src.h {
+                let dy = oy + sy as i32;
+                if dy < 0 || dy >= canvas.h as i32 { continue; }
+                for sx in 0..src.w {
+                    let dx = ox + sx as i32;
+                    if dx < 0 || dx >= canvas.w as i32 { continue; }
+                    let si = ((sy * src.w + sx) * 4) as usize;
+                    let di = ((dy * canvas.w as i32 + dx) * 4) as usize;
+                    canvas.px[di..di + 4].copy_from_slice(&src.px[si..si + 4]);
+                }
+            }
+        };
+        blit(&mut canvas, &main, 0, 0);
+        blit(&mut canvas, &sub, sub_x, sub_y);
+        let out = std::path::Path::new("docs/img/tray-history.png");
+        if let Some(parent) = out.parent() { let _ = std::fs::create_dir_all(parent); }
+        std::fs::write(out, canvas.to_png()).expect("tray-history.png");
     }
 }

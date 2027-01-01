@@ -1508,6 +1508,33 @@ mod tests {
         write_fictional_config_lang(vision, "es")
     }
 
+    /// Configuración ficticia solo para las capturas del README:
+    /// modelo y endpoint de ejemplo, en inglés, con visión comprobada.
+    fn write_readme_config() {
+        let dir = unique_data_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        std::env::set_var("LOCALCONTEXT_DATA", &dir);
+        let mut cfg = Config {
+            endpoint: "http://127.0.0.1:11434/v1".into(),
+            model: "qwen3-vl-8b".into(),
+            ui_language: "en".into(),
+            hotkey: "Ctrl+Shift+Space".into(),
+            use_vision: true,
+            web_search: true,
+            firecrawl_url: "https://api.firecrawl.dev".into(),
+            camofox_url: "http://127.0.0.1:4444".into(),
+            ..Default::default()
+        };
+        let _ = cfg.set_api_key("clave-ficticia");
+        let _ = cfg.set_tavily_key("tv-ficticia");
+        let _ = cfg.set_firecrawl_key("fc-ficticia");
+        let _ = cfg.set_camofox_key("cx-ficticia");
+        cfg.vision_checked.clear();
+        cfg.vision_checked.insert("http://127.0.0.1:11434/v1|qwen3-vl-8b".into(), true);
+        let _ = cfg.save();
+        UI.set(None);
+    }
+
     fn write_fictional_config_lang(vision: Option<bool>, ui_language: &str) {
         let dir = unique_data_dir();
         let _ = std::fs::create_dir_all(&dir);
@@ -1851,6 +1878,24 @@ mod tests {
             unsafe { let _ = DestroyWindow(hwnd); };
             }
         }
+    }
+
+    #[ignore = "genera docs/img/settings-*.png en inglés a 144 ppp"]
+    #[test]
+    fn settings_readme_screenshots() {
+        let _guard = test_guard();
+        write_readme_config();
+        open_impl(HWND::default(), Some(144), true);
+        let hwnd = window();
+        unsafe { let _ = UpdateWindow(hwnd); };
+        capture_png(hwnd, std::path::Path::new("docs/img/settings-model.png"));
+        show_section(SECTION_CAPTURA);
+        unsafe { let _ = UpdateWindow(hwnd); };
+        capture_png(hwnd, std::path::Path::new("docs/img/settings-capture.png"));
+        show_section(SECTION_BUSQUEDA);
+        unsafe { let _ = UpdateWindow(hwnd); };
+        capture_png(hwnd, std::path::Path::new("docs/img/settings-search.png"));
+        unsafe { let _ = DestroyWindow(hwnd); };
     }
 
     #[test]

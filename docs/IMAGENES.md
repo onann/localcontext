@@ -1,9 +1,11 @@
 # Imágenes de demo y del README
 
 Las imágenes del README se dibujan con el código real de la app (chat,
-captura y overlay) mediante tests `#[ignore]`, sin ventanas visibles ni
-red. Los textos ficticios de la demostración cambian con el idioma; los
-botones y las etiquetas salen de la app, no se dibujan a mano.
+captura, overlay, menú, ajustes y búsqueda en el historial) mediante
+tests `#[ignore]`, sin ventanas visibles ni red. Los textos visibles
+salien de la app, no se dibujan a mano; los datos son ficticios y el
+idioma de las imágenes del README es siempre inglés, con el modelo de
+ejemplo `qwen3-vl-8b` y el endpoint `http://127.0.0.1:11434/v1`.
 
 ## El icono
 
@@ -22,57 +24,63 @@ los GIF de demo) con `python tools\demo.py --todo`, revisando con
 
 ## Regenerar todo
 
-Un solo comando genera las dos versiones, español e inglés:
+Un solo comando genera el conjunto completo en inglés:
 
 ```powershell
 python tools\demo.py --todo
 ```
 
 Requiere `cargo`, `ffmpeg`/`ffprobe` y Python (solo biblioteca estándar).
-En el orden de `GENERATION_TESTS` de `tools/demo.py`:
+
+Primero, `generate_ui()` ejecuta una sola vez las tres pruebas que
+recorren los tres idiomas (`es`, `en` y `gl`) y dejan las capturas en
+`target/ui/<idioma>/`: `settings::tests::settings_screenshots`,
+`menu::tests::menu_screenshots` y
+`find_window::tests::find_screenshots`. Después, en el orden de
+`GENERATION_TESTS` de `tools/demo.py`, las pruebas inglesas dedicadas a
+144 ppp escriben directamente en `docs/img/`:
 
 1. Fotogramas de escritorio (`overlay::tests::demo_desktop_frames`).
 2. Estados del chat del demo (`chat::tests::demo_chat_frames`).
-3. Portada (`chat::tests::readme_chat_screenshot`).
+3. Portada intermedia (`chat::tests::readme_chat_screenshot`, en
+   `target/ui/readme-chat.png`).
 4. Galería de casos de uso (`chat::tests::gallery_screenshots`).
-5. Social preview (`chat::tests::social_preview`).
+5. Vista «Select text» (`chat::tests::select_text_readme_screenshot`).
+6. Social preview (`chat::tests::social_preview`).
+7. Las tres páginas de Ajustes (`settings::tests::settings_readme_screenshots`).
+8. Menú de bandeja con submenú de historial (`menu::tests::tray_history_screenshot`).
+9. Búsqueda en el historial (`find_window::tests::search_history_readme_screenshot`).
 
-El idioma de cada pasada se pasa con `LC_DEMO_LANG=es|en` y la
-configuración ficticia fija `ui_language` a ese idioma, así que los
-botones y las etiquetas salen en la lengua de cada pasada y no en la
-del sistema. Antes de esas pasadas, `generate_ui()` ejecuta una sola
-vez `settings::tests::settings_screenshots` y
-`menu::tests::menu_screenshots`, que recorren los tres idiomas y dejan
-las capturas en `target/ui/<idioma>/`; el script copia las de 144 dpi
-de `es` y `en` a `docs/img` con sufijo de idioma. Después, el script
-monta cada `demo.gif` (1000×680, 10 fps) con `ffmpeg` en dos pasadas
-de paleta y deja seis fotogramas clave en `target/ui/`.
+Por último, el script monta `demo.gif` (1000×680, 10 fps) con `ffmpeg`
+en dos pasadas de paleta y deja seis fotogramas clave en `target/ui/`
+(`demo-1-desktop` a `demo-6-final`). Las configuraciones ficticias de
+las capturas del README fijan `ui_language` a `en`, así que los botones
+y las etiquetas salen en inglés y no en el idioma del sistema.
 
 ## Salidas
 
-| Salida | Idioma |
+| Salida | Contenido |
 | --- | --- |
-| `docs/img/demo.gif` | español |
-| `docs/img/demo-en.gif` | inglés |
-| `docs/img/readme-chat.png` | español |
-| `docs/img/readme-chat-en.png` | inglés |
-| `docs/img/caso-error.png`, `caso-traduccion.png`, `caso-grafico.png` | español |
-| `docs/img/caso-error-en.png`, `caso-traduccion-en.png`, `caso-grafico-en.png` | inglés |
-| `docs/img/social-preview.png` | inglés (por defecto) |
-| `target/ui/social-preview-es.png` | español |
-| `docs/img/ajustes-modelo-vision-es-144dpi.png`, `ajustes-busqueda-es-144dpi.png`, `menu-resaltado-es-144dpi.png` | español |
-| `docs/img/ajustes-modelo-vision-en-144dpi.png`, `ajustes-busqueda-en-144dpi.png`, `menu-resaltado-en-144dpi.png` | inglés |
+| `docs/img/demo.gif` | Demo animado: selección de un error de terminal, respuesta y repregunta (1000×680). |
+| `docs/img/case-error.png` | Galería: error de terminal explicado. |
+| `docs/img/case-translate.png` | Galería: cartel en francés traducido al inglés. |
+| `docs/img/case-chart.png` | Galería: gráfico de barras descrito. |
+| `docs/img/select-text.png` | Vista «Select text» con «Windows OCR» y «AI reading». |
+| `docs/img/tray-history.png` | Menú de bandeja con «History» resaltado y su submenú. |
+| `docs/img/search-history.png` | Ventana de búsqueda en el historial. |
+| `docs/img/settings-model.png` | Ajustes, página Modelo, con estado «Has vision». |
+| `docs/img/settings-capture.png` | Ajustes, página Captura y chat. |
+| `docs/img/settings-search.png` | Ajustes, página Búsqueda web. |
+| `docs/img/social-preview.png` | Portada 1280×640. |
 
-Los fotogramas intermedios quedan en `target/ui/demo/` (español) y
-`target/ui/demo-en/` (inglés); los clave, con nombres
-`demo-1-escritorio` a `demo-6-final` (con sufijo `-en` en inglés).
+Las tres capturas de la galería y las de Ajustes van a 144 ppp; las de
+la galería comparten tamaño entre sí. Los fotogramas intermedios quedan
+en `target/ui/demo/`.
 
 ## Un solo idioma
 
 ```powershell
-python tools\demo.py --lang=es
-python tools\demo.py --lang=en
-python tools\demo.py --lang=es --sin-generar
+python tools\demo.py --sin-generar
 ```
 
 `--sin-generar` salta los tests y solo monta el GIF desde los
@@ -83,6 +91,5 @@ fotogramas ya generados en `target/ui/`.
 Repetir `python tools\demo.py --todo` basta: las capturas se toman de
 la ventana real, así que Ajustes, el menú y los botones saldrán en el
 idioma correspondiente sin tocar el script ni las tablas de textos.
-Cada README solo enlaza imágenes con el sufijo de su idioma, y todas
-usan datos ficticios (modelo ficticio configurado, sin endpoint ni
-datos personales).
+Todas las imágenes usan datos ficticios (modelo de ejemplo
+`qwen3-vl-8b`, sin datos personales).

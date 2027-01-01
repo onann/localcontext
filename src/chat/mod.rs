@@ -2253,78 +2253,42 @@ mod tests {
         let _ = std::fs::remove_dir_all(&data_dir);
     }
 
-    fn demo_lang() -> &'static str {
-        match std::env::var("LC_DEMO_LANG").as_deref().unwrap_or("es") {
-            "en" => "en",
-            other => {
-                assert_eq!(other, "es", "LC_DEMO_LANG solo admite es|en");
-                "es"
-            }
-        }
+    fn demo_dialogue() -> (String, String, String, String, String) {
+        (
+            "What error is this?".into(),
+            "**E0599**: the `save` method is missing on the type.".into(),
+            "**E0599**: the `save` method is missing on the type. Add the method to the type or fix the name you are calling.".into(),
+            "How do I fix it?".into(),
+            "Add `fn save(&self, path: &Path)` inside `impl Capture`.".into(),
+        )
     }
 
-    fn demo_dialogue(lang: &str) -> (String, String, String, String, String) {
-        match lang {
-            "en" => (
-                "What error is this?".into(),
-                "**E0599**: the `save` method is missing on the type.".into(),
-                "**E0599**: the `save` method is missing on the type. Add the method to the type or fix the name you are calling.".into(),
-                "How do I fix it?".into(),
-                "Add `fn save(&self, path: &Path)` inside `impl Capture`.".into(),
-            ),
-            _ => (
-                "¿Qué error es este?".into(),
-                "**E0599**: falta el método `guardar` en el tipo.".into(),
-                "**E0599**: falta el método `guardar` en el tipo. Añade el método al tipo o corrige el nombre que llamas.".into(),
-                "¿Cómo lo arreglo?".into(),
-                "Añade `fn guardar(&self, ruta: &Path)` dentro de `impl Captura`.".into(),
-            ),
-        }
+    fn demo_first_answer_partials() -> Vec<String> {
+        vec![
+            "**E0599**:".into(),
+            "**E0599**: the `save` method is missing on the type.".into(),
+            "**E0599**: the `save` method is missing on the type. Add the method...".into(),
+        ]
     }
 
-    fn demo_first_answer_partials(lang: &str) -> Vec<String> {
-        match lang {
-            "en" => vec![
-                "**E0599**:".into(),
-                "**E0599**: the `save` method is missing on the type.".into(),
-                "**E0599**: the `save` method is missing on the type. Add the method...".into(),
-            ],
-            _ => vec![
-                "**E0599**:".into(),
-                "**E0599**: falta el método `guardar` en el tipo.".into(),
-                "**E0599**: falta el método `guardar` en el tipo. Añade el método...".into(),
-            ],
-        }
+    fn demo_answer_intro() -> &'static str {
+        "Add `fn save(&self, path: &Path)`"
     }
 
-    fn demo_answer_intro(lang: &str) -> &'static str {
-        if lang == "en" { "Add `fn save(&self, path: &Path)`" } else { "Añade `fn guardar(&self, ruta: &Path)`" }
+    fn demo_config() -> String {
+        r#"{"model":"qwen3-vl-8b","endpoint":"http://127.0.0.1:11434/v1","use_vision":true,"ui_language":"en","browser_search_url":"https://www.google.com/search?q={q}","vision_checked":{"http://127.0.0.1:11434/v1|qwen3-vl-8b":true}}"#.into()
     }
 
-    fn demo_config(lang: &str) -> String {
-        let model = if lang == "en" { "demo-model" } else { "modelo-demo" };
-        format!(r#"{{"model":"{model}","use_vision":false,"ui_language":"{lang}","browser_search_url":"https://www.google.com/search?q={{q}}"}}"#)
-    }
-
-    fn demo_crop_image(lang: &str) -> Image {
+    fn demo_crop_image() -> Image {
         let (w, h) = (712u32, 160u32);
         const ERROR_TERM: COLORREF = COLORREF(0x00808aff);
         const FG_TERM: COLORREF = COLORREF(0x00ece8e8);
-        let lines: [(&str, COLORREF); 4] = if lang == "en" {
-            [
-                ("error[E0599]: no method named `save`", ERROR_TERM),
-                (" --> src\\capture.rs:42:14", FG_TERM),
-                ("42 |     capture.save(path);", FG_TERM),
-                ("  |            ^^^^ method not found", ERROR_TERM),
-            ]
-        } else {
-            [
-                ("error[E0599]: no method named `guardar`", ERROR_TERM),
-                (" --> src\\captura.rs:42:14", FG_TERM),
-                ("42 |     captura.guardar(ruta);", FG_TERM),
-                ("  |            ^^^^^^^ method not found", ERROR_TERM),
-            ]
-        };
+        let lines: [(&str, COLORREF); 4] = [
+            ("error[E0599]: no method named `save`", ERROR_TERM),
+            (" --> src\\capture.rs:42:14", FG_TERM),
+            ("42 |     capture.save(path);", FG_TERM),
+            ("  |            ^^^^ method not found", ERROR_TERM),
+        ];
         unsafe {
             let info = crate::util::bitmap_info(w as i32, h as i32);
             let mut bits_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
@@ -2370,11 +2334,11 @@ mod tests {
         let data_dir = std::env::temp_dir().join(format!("localcontext-readme-chat-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&data_dir);
         std::env::set_var("LOCALCONTEXT_DATA", &data_dir);
-        std::fs::write(data_dir.join("config.json"), demo_config(demo_lang()))
+        std::fs::write(data_dir.join("config.json"), demo_config())
         .expect("config.json temporal de la portada");
-        crate::i18n::set_from_config_value(demo_lang());
+        crate::i18n::set_from_config_value("en");
 
-        let (q1, _parcial, a1, q2, a2) = demo_dialogue(demo_lang());
+        let (q1, _parcial, a1, q2, a2) = demo_dialogue();
         set_test_dpi(Some(144));
         let mut conv = Conversation::new();
         conv.messages = vec![
@@ -2383,19 +2347,14 @@ mod tests {
             msg("user", &q2, Vec::new()),
             msg("assistant", &a2, Vec::new()),
         ];
-        open(HWND::default(), conv, Arc::new(Shot::new(demo_crop_image(demo_lang()))), None);
+        open(HWND::default(), conv, Arc::new(Shot::new(demo_crop_image())), None);
         let (hwnd, view) = test_with(|c| (c.hwnd, c.view)).expect("ventana de chat de la portada");
         unsafe {
             let _ = SetWindowPos(hwnd, None, -2000, -2000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         }
         zoom_view_144(view);
         drain_queue();
-        let out = if demo_lang() == "en" {
-            std::path::Path::new("target/ui/readme-chat-en.png")
-        } else {
-            std::path::Path::new("target/ui/readme-chat.png")
-        };
-        capture_png(hwnd, out);
+        capture_png(hwnd, std::path::Path::new("target/ui/readme-chat.png"));
         close_chat();
         set_test_dpi(None);
         let _ = std::fs::remove_dir_all(&data_dir);
@@ -2416,19 +2375,18 @@ mod tests {
         let data_dir = std::env::temp_dir().join(format!("localcontext-demo-chat-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&data_dir);
         std::env::set_var("LOCALCONTEXT_DATA", &data_dir);
-        std::fs::write(data_dir.join("config.json"), demo_config(demo_lang()))
+        std::fs::write(data_dir.join("config.json"), demo_config())
         .expect("config.json temporal del demo");
-        crate::i18n::set_from_config_value(demo_lang());
+        crate::i18n::set_from_config_value("en");
 
-        let lang = demo_lang();
-        let (q1_t, _parcial, a1_t, q2_t, a2_t) = demo_dialogue(lang);
+        let (q1_t, _parcial, a1_t, q2_t, a2_t) = demo_dialogue();
         let q1 = msg("user", &q1_t, Vec::new());
         let a1 = msg("assistant", &a1_t, Vec::new());
         let q2 = msg("user", &q2_t, Vec::new());
         let a2 = msg("assistant", &a2_t, Vec::new());
-        let a2_intro = msg("assistant", demo_answer_intro(lang), Vec::new());
+        let a2_intro = msg("assistant", demo_answer_intro(), Vec::new());
         let mut states: Vec<Vec<Message>> = vec![vec![q1.clone()]];
-        for partial in demo_first_answer_partials(lang) {
+        for partial in demo_first_answer_partials() {
             states.push(vec![q1.clone(), msg("assistant", &partial, Vec::new())]);
         }
         states.push(vec![q1.clone(), a1.clone()]);
@@ -2438,15 +2396,11 @@ mod tests {
         assert_eq!(states.len(), 8, "el demo debe tener 8 estados de chat");
         let total_states = states.len();
         set_test_dpi(Some(144));
-        let dir = if demo_lang() == "en" {
-            std::path::Path::new("target/ui/demo-en")
-        } else {
-            std::path::Path::new("target/ui/demo")
-        };
+        let dir = std::path::Path::new("target/ui/demo");
         for (i, messages) in states.into_iter().enumerate() {
             let mut conv = Conversation::new();
             conv.messages = messages;
-            open(HWND::default(), conv, Arc::new(Shot::new(demo_crop_image(lang))), None);
+            open(HWND::default(), conv, Arc::new(Shot::new(demo_crop_image())), None);
             let (hwnd, view) = test_with(|c| (c.hwnd, c.view)).expect("ventana de chat del demo");
             unsafe {
                 let _ = SetWindowPos(hwnd, None, -2000, -2000, scale(480, 144), scale(566, 144), SWP_NOZORDER | SWP_NOACTIVATE);
@@ -2513,15 +2467,27 @@ mod tests {
                 .expect("sección DIB del cartel");
             let dc = CreateCompatibleDC(HDC::default());
             let old_bmp = SelectObject(dc, bmp);
-            let brush = CreateSolidBrush(COLORREF(0xf2f2ee));
+            let brush = CreateSolidBrush(COLORREF(0xe8e2d2));
             let _ = FillRect(dc, &RECT { left: 0, top: 0, right: w as i32, bottom: h as i32 }, brush);
             let _ = DeleteObject(brush);
-            let font = CreateFontW(-44, 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0, w!("Segoe UI"));
+            // Cartel: marco grueso, banda superior de color y texto
+            // centrado en tres líneas, sin más palabras de las traducidas.
+            let border = CreateSolidBrush(COLORREF(0x0d5a50));
+            for r in [
+                RECT { left: 14, top: 14, right: w as i32 - 14, bottom: 28 },
+                RECT { left: 14, top: h as i32 - 28, right: w as i32 - 14, bottom: h as i32 - 14 },
+                RECT { left: 14, top: 14, right: 28, bottom: h as i32 - 14 },
+                RECT { left: w as i32 - 28, top: 14, right: w as i32 - 14, bottom: h as i32 - 14 },
+            ] {
+                let _ = FillRect(dc, &r, border);
+            }
+            let _ = DeleteObject(border);
+            let font = CreateFontW(-48, 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0, w!("Segoe UI"));
             let old_font = SelectObject(dc, font);
             let _ = SetBkMode(dc, TRANSPARENT);
-            let _ = SetTextColor(dc, COLORREF(0x1a1a1a));
+            let _ = SetTextColor(dc, COLORREF(0x0d5a50));
             for (i, line) in ["Ouvert", "Lundi à dimanche", "9 h 00 – 18 h 00"].iter().enumerate() {
-                let mut r = RECT { left: 36, top: 36 + i as i32 * 78, right: w as i32 - 36, bottom: 36 + i as i32 * 78 + 78 };
+                let mut r = RECT { left: 40, top: 42 + i as i32 * 92, right: w as i32 - 40, bottom: 42 + i as i32 * 92 + 72 };
                 let mut t = wide(line);
                 t.pop();
                 let _ = DrawTextW(dc, &mut t, &mut r, DT_CENTER | DT_SINGLELINE | DT_NOPREFIX);
@@ -2536,7 +2502,7 @@ mod tests {
         }
     }
 
-    fn chart_image(w: u32, h: u32, lang: &str) -> Image {
+    fn chart_image(w: u32, h: u32) -> Image {
         unsafe {
             let info = crate::util::bitmap_info(w as i32, h as i32);
             let mut bits_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
@@ -2547,33 +2513,61 @@ mod tests {
             let brush = CreateSolidBrush(COLORREF(0xffffff));
             let _ = FillRect(dc, &RECT { left: 0, top: 0, right: w as i32, bottom: h as i32 }, brush);
             let _ = DeleteObject(brush);
+            // Ejes y rejilla: y de 0 a 90 sign-ups, 5 meses.
+            let grid = CreateSolidBrush(COLORREF(0xd9d9d9));
+            for gy in [0i32, 30, 60] {
+                let y = h as i32 - 90 - gy * 2;
+                let _ = FillRect(dc, &RECT { left: 60, top: y, right: w as i32 - 30, bottom: y + 1 }, grid);
+            }
+            let _ = DeleteObject(grid);
             let pen = CreatePen(PS_SOLID, 2, COLORREF(0x1a1a1a));
             let old_pen = SelectObject(dc, pen);
-            let _ = MoveToEx(dc, 60, h as i32 - 80, None);
-            let _ = LineTo(dc, 60, 40);
-            let _ = MoveToEx(dc, 60, h as i32 - 80, None);
-            let _ = LineTo(dc, w as i32 - 30, h as i32 - 80);
+            let _ = MoveToEx(dc, 60, h as i32 - 90, None);
+            let _ = LineTo(dc, 60, 44);
+            let _ = MoveToEx(dc, 60, h as i32 - 90, None);
+            let _ = LineTo(dc, w as i32 - 30, h as i32 - 90);
             SelectObject(dc, old_pen);
             let _ = DeleteObject(pen);
             let bar = CreateSolidBrush(COLORREF(0x2563eb));
-            let font = CreateFontW(-32, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, w!("Consolas"));
-            let old_font = SelectObject(dc, font);
+            let title_font = CreateFontW(-30, 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0, w!("Segoe UI"));
+            let old_font = SelectObject(dc, title_font);
             let _ = SetBkMode(dc, TRANSPARENT);
             let _ = SetTextColor(dc, COLORREF(0x1a1a1a));
-            let labels: [&str; 3] = if lang == "en" { ["Jan", "Feb", "Mar"] } else { ["Ene", "Feb", "Mar"] };
-            for (i, value) in [42u32, 58, 51].iter().enumerate() {
-                let x = 120 + i as i32 * 160;
-                let top = h as i32 - 80 - *value as i32 * 3;
-                let _ = FillRect(dc, &RECT { left: x, top, right: x + 110, bottom: h as i32 - 80 }, bar);
-                let mut r = RECT { left: x, top: top - 42, right: x + 110, bottom: top };
+            let mut r = RECT { left: 60, top: 8, right: w as i32 - 30, bottom: 44 };
+            let mut t = wide("Monthly sign-ups");
+            t.pop();
+            let _ = DrawTextW(dc, &mut t, &mut r, DT_CENTER | DT_SINGLELINE | DT_NOPREFIX);
+            SelectObject(dc, old_font);
+            let _ = DeleteObject(title_font);
+            let font = CreateFontW(-30, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, w!("Consolas"));
+            let old_font = SelectObject(dc, font);
+            let labels: [&str; 5] = ["Jan", "Feb", "Mar", "Apr", "May"];
+            for (i, value) in [42u32, 58, 51, 47, 63].iter().enumerate() {
+                let x = 110 + i as i32 * 100;
+                let top = h as i32 - 90 - *value as i32 * 2;
+                let _ = FillRect(dc, &RECT { left: x, top, right: x + 64, bottom: h as i32 - 90 }, bar);
+                let mut r = RECT { left: x, top: top - 40, right: x + 64, bottom: top };
                 let mut t = wide(&value.to_string());
                 t.pop();
                 let _ = DrawTextW(dc, &mut t, &mut r, DT_CENTER | DT_SINGLELINE | DT_NOPREFIX);
-                let mut r = RECT { left: x, top: h as i32 - 70, right: x + 110, bottom: h as i32 - 30 };
+                let mut r = RECT { left: x, top: h as i32 - 82, right: x + 64, bottom: h as i32 - 46 };
                 let mut t = wide(labels[i]);
                 t.pop();
                 let _ = DrawTextW(dc, &mut t, &mut r, DT_CENTER | DT_SINGLELINE | DT_NOPREFIX);
             }
+            // Etiquetas de los ejes: valores a la izquierda y título
+            // del eje horizontal bajo los meses.
+            for gy in [0i32, 30, 60] {
+                let y = h as i32 - 90 - gy * 2;
+                let mut r = RECT { left: 8, top: y - 14, right: 56, bottom: y + 14 };
+                let mut t = wide(&gy.to_string());
+                t.pop();
+                let _ = DrawTextW(dc, &mut t, &mut r, DT_RIGHT | DT_SINGLELINE | DT_NOPREFIX);
+            }
+            let mut r = RECT { left: 60, top: h as i32 - 44, right: w as i32 - 30, bottom: h as i32 - 10 };
+            let mut t = wide("Month");
+            t.pop();
+            let _ = DrawTextW(dc, &mut t, &mut r, DT_CENTER | DT_SINGLELINE | DT_NOPREFIX);
             let _ = DeleteObject(bar);
             let _ = SelectObject(dc, old_font);
             let _ = DeleteObject(font);
@@ -2583,13 +2577,13 @@ mod tests {
                 px[p..p + 4].try_into().expect("píxel del gráfico")
             };
             assert_eq!(&pix(60, 100)[..3], [0x1a, 0x1a, 0x1a], "eje vertical");
-            assert_eq!(&pix(300, h as i32 - 80)[..3], [0x1a, 0x1a, 0x1a], "eje horizontal");
+            assert_eq!(&pix(300, h as i32 - 90)[..3], [0x1a, 0x1a, 0x1a], "eje horizontal");
             assert_eq!(&pix(300, 100)[..3], [255, 255, 255], "sin diagonal sobre las barras");
-            for (i, value) in [42u32, 58, 51].iter().enumerate() {
-                let x = 120 + i as i32 * 160;
-                let top = h as i32 - 80 - *value as i32 * 3;
-                assert_eq!(&pix(x + 55, top + 4)[..3], [0x25, 0x63, 0xeb], "barra {value} sin altura {top}");
-                assert_eq!(&pix(x + 55, top - 4)[..3], [255, 255, 255], "barra {value} por encima de su altura");
+            for (i, value) in [42u32, 58, 51, 47, 63].iter().enumerate() {
+                let x = 110 + i as i32 * 100;
+                let top = h as i32 - 90 - *value as i32 * 2;
+                assert_eq!(&pix(x + 32, top + 4)[..3], [0x25, 0x63, 0xeb], "barra {value} sin altura {top}");
+                assert_eq!(&pix(x + 32, top - 8)[..3], [255, 255, 255], "barra {value} por encima de su altura");
             }
             SelectObject(dc, old_bmp);
             let _ = DeleteObject(bmp);
@@ -2613,51 +2607,37 @@ mod tests {
         let data_dir = std::env::temp_dir().join(format!("localcontext-gallery-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&data_dir);
         std::env::set_var("LOCALCONTEXT_DATA", &data_dir);
-        std::fs::write(data_dir.join("config.json"), demo_config(demo_lang()))
+        std::fs::write(data_dir.join("config.json"), demo_config())
         .expect("config.json temporal de la galería");
-        crate::i18n::set_from_config_value(demo_lang());
-        let en = demo_lang() == "en";
-        let suffix = if en { "-en" } else { "" };
+        crate::i18n::set_from_config_value("en");
         let cases: [(&str, Image, Vec<Message>); 3] = [
             (
-                "caso-error",
-                demo_crop_image(demo_lang()),
-                if en {
-                    vec![msg("user", "What error is this?", Vec::new()), msg("assistant", "**E0599**: the `save` method is missing on the type. Add the method to the type or fix the name you are calling.", Vec::new())]
-                } else {
-                    vec![msg("user", "¿Qué error es este?", Vec::new()), msg("assistant", "**E0599**: falta el método `guardar` en el tipo. Añade el método al tipo o corrige el nombre que llamas.", Vec::new())]
-                },
+                "case-error",
+                demo_crop_image(),
+                vec![msg("user", "What error is this?", Vec::new()), msg("assistant", "**E0599**: the `save` method is missing on the type. Add the method to the type or fix the name you are calling.", Vec::new())],
             ),
             (
-                "caso-traduccion",
+                "case-translate",
                 sign_image(640, 360),
-                if en {
-                    vec![msg("user", "What does this sign say?", Vec::new()), msg("assistant", "It says: Open · Monday to Sunday, 9:00 a.m.–6:00 p.m.", Vec::new())]
-                } else {
-                    vec![msg("user", "¿Qué pone este cartel?", Vec::new()), msg("assistant", "Pone: Abierto · De lunes a domingo, de 9:00 a 18:00.", Vec::new())]
-                },
+                vec![msg("user", "What does this sign say?", Vec::new()), msg("assistant", "It says: Open · Monday to Sunday, 9:00 a.m.–6:00 p.m.", Vec::new())],
             ),
             (
-                "caso-grafico",
-                chart_image(640, 360, demo_lang()),
-                if en {
-                    vec![msg("user", "What does this chart show?", Vec::new()), msg("assistant", "January: 42, February: 58, March: 51. February is the highest, with 58.", Vec::new())]
-                } else {
-                    vec![msg("user", "¿Qué muestra este gráfico?", Vec::new()), msg("assistant", "Enero: 42, febrero: 58 y marzo: 51. Febrero es el mayor, con 58.", Vec::new())]
-                },
+                "case-chart",
+                chart_image(640, 360),
+                vec![msg("user", "What does this chart show?", Vec::new()), msg("assistant", "January: 42, February: 58, March: 51, April: 47, and May: 63. May is the highest, with 63.", Vec::new())],
             ),
         ];
-        set_test_dpi(Some(96));
+        set_test_dpi(Some(144));
         for (name, shot, messages) in cases {
             let mut conv = Conversation::new();
             conv.messages = messages;
             open(HWND::default(), conv, Arc::new(Shot::new(shot)), None);
             let hwnd = test_with(|c| c.hwnd).expect("ventana de chat de la galería");
             unsafe {
-                let _ = SetWindowPos(hwnd, None, -2000, -2000, 480, 440, SWP_NOZORDER | SWP_NOACTIVATE);
+                let _ = SetWindowPos(hwnd, None, -2000, -2000, scale(480, 144), scale(440, 144), SWP_NOZORDER | SWP_NOACTIVATE);
             }
             drain_queue();
-            capture_png(hwnd, &std::path::Path::new("docs/img").join(format!("{name}{suffix}.png")));
+            capture_png(hwnd, &std::path::Path::new("docs/img").join(format!("{name}.png")));
             close_chat();
         }
         set_test_dpi(None);
@@ -2666,19 +2646,89 @@ mod tests {
 
 
 
+    fn select_text_image(w: u32, h: u32) -> Image {
+        unsafe {
+            let info = crate::util::bitmap_info(w as i32, h as i32);
+            let mut bits_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+            let bmp = CreateDIBSection(HDC::default(), &info, DIB_RGB_COLORS, &mut bits_ptr, HANDLE::default(), 0)
+                .expect("sección DIB de la captura con texto");
+            let dc = CreateCompatibleDC(HDC::default());
+            let old_bmp = SelectObject(dc, bmp);
+            let brush = CreateSolidBrush(COLORREF(0xffffff));
+            let _ = FillRect(dc, &RECT { left: 0, top: 0, right: w as i32, bottom: h as i32 }, brush);
+            let _ = DeleteObject(brush);
+            let font = CreateFontW(-30, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, w!("Segoe UI"));
+            let old_font = SelectObject(dc, font);
+            let _ = SetBkMode(dc, TRANSPARENT);
+            let _ = SetTextColor(dc, COLORREF(0x1a1a1a));
+            for (i, line) in ["OPENING HOURS", "Monday to Sunday", "9:00 a.m. – 6:00 p.m."].iter().enumerate() {
+                let mut r = RECT { left: 36, top: 30 + i as i32 * 52, right: w as i32 - 36, bottom: 30 + i as i32 * 52 + 52 };
+                let mut t = wide(line);
+                t.pop();
+                let _ = DrawTextW(dc, &mut t, &mut r, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
+            }
+            let px = std::slice::from_raw_parts(bits_ptr as *const u8, (w * h * 4) as usize).to_vec();
+            let _ = SelectObject(dc, old_font);
+            let _ = DeleteObject(font);
+            SelectObject(dc, old_bmp);
+            let _ = DeleteObject(bmp);
+            let _ = DeleteDC(dc);
+            Image { w, h, px }
+        }
+    }
+
+    #[ignore = "genera docs/img/select-text.png en inglés a 144 ppp"]
+    #[test]
+    fn select_text_readme_screenshot() {
+        unsafe {
+            let _ = RegisterClassW(&WNDCLASSW {
+                lpfnWndProc: Some(wndproc),
+                hInstance: instance(),
+                hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+                lpszClassName: CLASS,
+                ..Default::default()
+            });
+        }
+        let _lock = crate::config::TEST_DATA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let data_dir = std::env::temp_dir().join(format!("localcontext-select-text-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data_dir);
+        let _ = std::fs::create_dir_all(&data_dir);
+        std::env::set_var("LOCALCONTEXT_DATA", &data_dir);
+        std::fs::write(data_dir.join("config.json"), demo_config()).expect("config.json temporal de select-text");
+        crate::i18n::set_from_config_value("en");
+        set_test_dpi(Some(144));
+        let ocr = "OPENING HOURS\nMonday to Sunday\n9:00 a.m. – 6:00 p.m.";
+        let ai_done = "OPENING HOURS — Monday to Sunday, 9:00 a.m. to 6:00 p.m.";
+        let mut conv = Conversation::new();
+        conv.ocr = Some(ocr.into());
+        conv.messages = vec![
+            msg("user", "What does it say?", Vec::new()),
+            msg("assistant", "It says the opening hours are Monday to Sunday, 9:00 a.m. to 6:00 p.m.", Vec::new()),
+        ];
+        open(HWND::default(), conv, Arc::new(Shot::new(select_text_image(480, 240))), None);
+        let hwnd = test_with(|c| c.hwnd).expect("ventana de chat de select-text");
+        unsafe {
+            let _ = SetWindowPos(hwnd, None, -2000, -2000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        drain_queue();
+        inject_text_view(text_view::AiState::Done(ai_done.into()), None, false, ocr);
+        drain_queue();
+        assert_eq!(test_with(|c| c.text_active), Some(true));
+        let rendered = test_with(|c| c.text_state.as_ref().map(|s| s.render_text())).flatten().unwrap_or_default();
+        assert!(rendered.contains("Windows OCR") && rendered.contains("AI reading"), "etiquetas ausentes: {rendered}");
+        assert!(rendered.contains("OPENING HOURS") && rendered.contains(ai_done), "{rendered}");
+        capture_png(hwnd, std::path::Path::new("docs/img/select-text.png"));
+        close_chat();
+        set_test_dpi(None);
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
     #[ignore = "genera docs/img/social-preview.png desde target/ui/readme-chat.png"]
     #[test]
     fn social_preview() {
-        let lang = match std::env::var("LC_DEMO_LANG").as_deref() {
-            Ok("es") => "es",
-            Ok("en") | Err(_) => "en",
-            Ok(other) => panic!("LC_DEMO_LANG solo admite es|en (recibido {other})"),
-        };
-        let (hooks, footer): (&[&str], &str) = match lang {
-            "en" => (&["Point at anything on", "your screen. Your local", "AI tells you what it is."], "Windows  ·  Rust  ·  no webview"),
-            _ => (&["Señala cualquier cosa", "de tu pantalla. Tu IA", "local te dice qué es."], "Windows  ·  Rust  ·  sin webview"),
-        };
-        let src = if lang == "en" { "target/ui/readme-chat-en.png" } else { "target/ui/readme-chat.png" };
+        let hooks: [&str; 3] = ["Select anything on", "your screen. Ask your", "local AI."];
+        let footer = "Ollama · LM Studio · llama.cpp · OpenAI-compatible";
+        let src = "target/ui/readme-chat.png";
         let chat = {
             let bytes = std::fs::read(src).expect("readme-chat.png previo");
             let mut reader = png::Decoder::new(&bytes[..]).read_info().expect("cabecera de la portada");
@@ -2725,8 +2775,10 @@ mod tests {
                 draw_text(line, 44, false, 340 + i as i32 * 50, COLORREF(0xf3ede6));
             }
             draw_text(footer, 26, false, 530, COLORREF(0xb2a49a));
-            let chat_img = chat.resized(480, (chat.h as f32 * 480.0 / chat.w as f32).round() as u32);
-            let _ = SetDIBitsToDevice(dc, 760, 0, 480, chat_img.h, 0, 0, 0, chat_img.h, chat_img.px.as_ptr() as _, &crate::util::bitmap_info(480, chat_img.h as i32), DIB_RGB_COLORS);
+            // El chat a alto 600 con margen: nunca se corta por abajo.
+            let chat_w = (600.0 * chat.w as f32 / chat.h as f32).round() as u32;
+            let chat_img = chat.resized(chat_w, 600);
+            let _ = SetDIBitsToDevice(dc, 730, 20, chat_img.w, 600, 0, 0, 0, 600, chat_img.px.as_ptr() as _, &crate::util::bitmap_info(chat_img.w as i32, 600), DIB_RGB_COLORS);
             let px = std::slice::from_raw_parts(bits_ptr as *const u8, (w * h * 4) as usize).to_vec();
             for (x, y) in [(40i32, 90i32), (159, 90), (40, 209), (159, 209)] {
                 let idx = ((y * w + x) * 4) as usize;
@@ -2735,11 +2787,7 @@ mod tests {
             SelectObject(dc, old_bmp);
             let _ = DeleteObject(bmp);
             let _ = DeleteDC(dc);
-            let out = if lang == "en" {
-                std::path::Path::new("docs/img/social-preview.png")
-            } else {
-                std::path::Path::new("target/ui/social-preview-es.png")
-            };
+            let out = std::path::Path::new("docs/img/social-preview.png");
             if let Some(parent) = out.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }

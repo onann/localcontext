@@ -1318,6 +1318,32 @@ mod tests {
         }
     }
 
+    fn seed_readme_en(dir: &std::path::Path) {
+        write_conv(dir, "largo", 100, Some("Invoice INV-1042 from the main supplier"), vec![msg("assistant", "The invoice total is $1,240.00, due on Friday.", false)]);
+        write_conv(dir, "ans", 99, None, vec![msg("assistant", "The invoice arrived this morning.", false)]);
+        write_conv(dir, "q", 98, None, vec![msg("user", "Where is the invoice?", false), msg("assistant", "Check the Inbox folder.", false)]);
+        write_conv(dir, "img", 97, Some("Scanned invoice receipt"), vec![msg("assistant", "No hint here.", false)]);
+        write_conv(dir, "dos", 96, None, vec![msg("user", "What is the invoice amount?", false), msg("assistant", "The invoice is attached.", false)]);
+        write_conv(dir, "dos2", 95, None, vec![msg("assistant", "Invoice and amount reviewed.", false)]);
+        write_conv(dir, "otra", 94, Some("Other text"), vec![msg("assistant", "A different topic.", false)]);
+    }
+
+    #[test]
+    #[ignore = "genera docs/img/search-history.png en inglés a 144 ppp"]
+    fn search_history_readme_screenshot() {
+        let _guard = test_guard();
+        let dir = setup(&_guard, "en");
+        seed_readme_en(&dir);
+        let hwnd = open_find(144);
+        wait_loaded();
+        let (edit, _, _) = hwnds();
+        set_query(edit, "invoice");
+        assert!(list_count() >= 3, "se esperaban al menos 3 resultados, hay {}", list_count());
+        assert!(status().contains("of 7 conversations"), "estado: {}", status());
+        capture_png(hwnd, std::path::Path::new("docs/img/search-history.png"));
+        close_find(hwnd);
+    }
+
     #[test]
     #[ignore = "medición: solo a mano con --ignored --nocapture en release"]
     fn tiempo_de_pulsacion() {

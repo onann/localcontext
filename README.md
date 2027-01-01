@@ -6,6 +6,8 @@
 
 <h3 align="center">Select anything on your screen. Ask your local AI.</h3>
 
+<p align="center">A tiny, open-source Windows app that works with <strong>Ollama, LM Studio, llama.cpp, Unsloth</strong> and any OpenAI-compatible endpoint.</p>
+
 <p align="center">
   <img src="assets/badges/windows-10-plus.svg" alt="Windows 10 or later">
   <img src="assets/badges/rust-native.svg" alt="Native Rust">
@@ -20,7 +22,7 @@
 <p align="center">Available in English, Spanish and Galician.</p>
 
 <p align="center">
-  <a href="https://github.com/onann/localcontext/releases/latest">Download for Windows</a>
+  <a href="https://github.com/onann/localcontext/releases/latest"><strong>Download for Windows</strong></a>
 </p>
 
 <p align="center">
@@ -33,7 +35,7 @@
 
 - **Private.** With a local model, your screenshots never leave your PC. No account, no telemetry.
 - **Light.** A 1.5 MB app that idles at about 3 MB of RAM. No Electron, no webview. (Your model server runs separately.)
-- **Simple.** Press Ctrl+Shift+Space, drag, ask.
+- **Simple.** Press `Ctrl+Shift+Space`, drag, ask.
 
 ## Quick start
 
@@ -78,11 +80,11 @@
    <details>
    <summary>Other OpenAI-compatible servers</summary>
 
-   Any server that answers `/chat/completions` works. The API key is optional: leave it empty if the server does not ask for one.
+   Use any server that offers the OpenAI `/chat/completions` API. The API key is optional: leave it empty if the server does not ask for one.
 
    </details>
 
-   These servers are compatible by their API; this project does not claim they have been tested. In Settings → Model, enter the endpoint and the API key if needed, then pick a model from the list. The app reads the model list from the server. If the model cannot see images, LocalContext uses OCR instead.
+   In Settings → Model, enter the endpoint and the API key if needed, then pick a model from the list. The list comes from your server. If the model cannot see images, LocalContext uses OCR instead.
 
 3. **Capture.** Press `Ctrl+Shift+Space`, drag a rectangle, and release. The app lives in the system tray. From the tray menu, **Capture full screen** takes a whole screen without dragging: choose one screen, or all of them.
 
@@ -141,7 +143,7 @@ The **Translate** button translates the text in the capture, read with OCR.
 
 ### Reading text without vision
 
-- **Select text** shows the text read locally with Windows OCR first, then the AI reading below it when the model sees images. It is read-only, with **Copy all** and **Back**. Nothing is saved to disk.
+- **Select text** shows the text read locally with Windows OCR first, then the AI reading below it when the model sees images. It is read-only, with **Copy all** and **Back**. It adds nothing to the chat.
 - Vision is checked, not trusted: Settings has a **Check** button, and the first capture checks the model and remembers the result for that endpoint and model. If the model cannot see images, the OCR text is sent instead.
 
 ![Select text: local OCR first, AI reading below](docs/img/select-text.png)
@@ -208,7 +210,7 @@ Full reference: [docs/CONFIGURACION.md](docs/CONFIGURACION.md). Harness details:
 | What | Where it goes | When |
 | --- | --- | --- |
 | Question and capture | The endpoint you configure (image, or OCR text) | When you send. If the endpoint is remote, the capture goes to that server |
-| Web search query (max. 300 characters) | The search provider you choose | Only if web search is enabled and the model calls `buscar_web` |
+| Web search query (max. 300 characters) | The search provider you choose | Only if web search is enabled and the model asks for a search |
 | Text searched in history | Never leaves this computer, and is never stored | — |
 | Image or full OCR text | Never to a search provider | — |
 | Links from the model | Your default browser | Only when you click |
@@ -216,7 +218,7 @@ Full reference: [docs/CONFIGURACION.md](docs/CONFIGURACION.md). Harness details:
 | API keys | Stored encrypted with DPAPI, decryptable only by your Windows user | — |
 | Diagnostics log | Locally, in the data folder (`diagnostico.log`), metadata only | Only when enabled in Settings |
 
-The app sends no telemetry. The only requests it makes go to the endpoint you configure, to a search provider when web search is enabled, or to your browser when you click a link. Details on the diagnostics log, HDR captures and window behaviour: [docs/CONFIGURACION.md](docs/CONFIGURACION.md).
+The app sends no telemetry. It only connects to the endpoint you configure and, when web search is enabled, to your search providers. Links open in your browser when you click them. Details on the diagnostics log, HDR captures and window behaviour: [docs/CONFIGURACION.md](docs/CONFIGURACION.md).
 
 ## Resource use
 
@@ -228,7 +230,7 @@ Usage rises while capturing and while the model answers. These figures do not in
 
 - **Does it work offline?** Yes, with a local model server. Web search needs a connection, and only when you enable it.
 - **Do I need a GPU?** No. The app itself needs no GPU; your model server decides what it needs.
-- **Can I use a cloud API?** Yes, with any endpoint that answers `/chat/completions` and an API key. A chat subscription is not the same as an API key.
+- **Can I use a cloud API?** Yes, if it offers the OpenAI `/chat/completions` API and you have an API key. Your captures are then sent to that service. A chat subscription is not the same as an API key.
 - **Does it work on Mac or Linux?** No. Windows 10 or later only.
 
 ## Limitations

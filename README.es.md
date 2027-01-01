@@ -6,6 +6,8 @@
 
 <h3 align="center">Selecciona cualquier cosa de tu pantalla. Pregúntale a tu IA local.</h3>
 
+<p align="center">Una app de Windows diminuta y de código abierto que funciona con <strong>Ollama, LM Studio, llama.cpp, Unsloth</strong> y cualquier endpoint compatible con OpenAI.</p>
+
 <p align="center">
   <img src="assets/badges/windows-10-plus.svg" alt="Windows 10 o posterior">
   <img src="assets/badges/rust-native.svg" alt="Rust nativo">
@@ -20,7 +22,7 @@
 <p align="center">Disponible en inglés, español y gallego.</p>
 
 <p align="center">
-  <a href="https://github.com/onann/localcontext/releases/latest">Descargar para Windows</a>
+  <a href="https://github.com/onann/localcontext/releases/latest"><strong>Descargar para Windows</strong></a>
 </p>
 
 <p align="center">
@@ -31,9 +33,9 @@
 
 *Los datos de la demostración son ficticios.*
 
-- **Privado.** Con un modelo local, tus capturas no salen de tu PC. Sin cuenta, sin telemetría.
-- **Ligero.** Una app de unos 1,5 MB que en reposo usa unos 3 MB de RAM. Sin Electron, sin webview. (El servidor del modelo corre aparte.)
-- **Simple.** Pulsa Ctrl+Shift+Space, arrastra y pregunta.
+- **Privada.** Con un modelo local, tus capturas no salen de tu PC. Sin cuenta, sin telemetría.
+- **Ligera.** Una app de unos 1,5 MB que en reposo usa unos 3 MB de RAM. Sin Electron, sin webview. (El servidor del modelo corre aparte.)
+- **Sencilla.** Pulsa `Ctrl+Shift+Space`, arrastra y pregunta.
 
 ## Inicio rápido
 
@@ -78,11 +80,11 @@
    <details>
    <summary>Otros servidores compatibles con OpenAI</summary>
 
-   Vale cualquier servidor que responda a `/chat/completions`. La clave de API es opcional: déjala vacía si el servidor no pide una.
+   Vale cualquier servidor que ofrezca la API `/chat/completions` de OpenAI. La clave de API es opcional: déjala vacía si el servidor no pide una.
 
    </details>
 
-   Estos servidores son compatibles por su API; este proyecto no afirma que estén probados. En Ajustes → Modelo, indica el endpoint y la clave de API si hace falta, y elige un modelo de la lista. La app lee la lista de modelos del servidor. Si el modelo no ve imágenes, LocalContext usa OCR.
+   En Ajustes → Modelo, indica el endpoint y la clave de API si hace falta, y elige un modelo de la lista. La lista viene de tu servidor. Si el modelo no ve imágenes, LocalContext usa OCR.
 
 3. **Capturar.** Pulsa `Ctrl+Shift+Space`, arrastra un rectángulo y suelta. La app vive en la bandeja de Windows. Desde el menú de la bandeja, «Capturar pantalla completa» captura una pantalla entera sin arrastrar: elige una pantalla, o todas.
 
@@ -133,7 +135,7 @@ El botón «Traducir» traduce el texto de la captura, leído con OCR.
 ### Preguntar
 
 - Cada captura abre su propia ventana de chat. Haz preguntas de seguimiento en la misma ventana.
-- La primera pregunta puede ser automática. Cambiala en Ajustes.
+- La primera pregunta puede ser automática. Cámbiala en Ajustes.
 - El botón «Traducir» traduce el texto de la captura.
 - Pueden estar abiertas hasta 20 consultas a la vez.
 - «Parar» detiene solo la ventana en la que se pulsa, y conserva lo ya escrito.
@@ -141,7 +143,7 @@ El botón «Traducir» traduce el texto de la captura, leído con OCR.
 
 ### Leer texto sin visión
 
-- «Seleccionar texto» muestra primero el texto leído en local con el OCR de Windows, y debajo la lectura de la IA cuando el modelo ve imágenes. Es de solo lectura, con «Copiar todo» y «Volver». Nada se guarda en disco.
+- «Seleccionar texto» muestra primero el texto leído en local con el OCR de Windows, y debajo la lectura de la IA cuando el modelo ve imágenes. Es de solo lectura, con «Copiar todo» y «Volver». No añade nada al chat.
 - La visión se comprueba, no se da por supuesta: Ajustes tiene un botón «Comprobar», y la primera captura comprueba el modelo y recuerda el resultado para ese endpoint y modelo. Si el modelo no ve imágenes, se envía el texto de OCR.
 
 ![Seleccionar texto: primero el OCR local, debajo la lectura de la IA](docs/img/select-text.png)
@@ -208,7 +210,7 @@ Referencia completa: [docs/CONFIGURACION.md](docs/CONFIGURACION.md). Detalle del
 | Qué | Dónde va | Cuándo |
 | --- | --- | --- |
 | Pregunta y captura | El endpoint que configures (imagen o texto de OCR) | Al enviar. Si el endpoint es remoto, la captura va a ese servidor |
-| Consulta de búsqueda web (máx. 300 caracteres) | El proveedor de búsqueda elegido | Solo si la búsqueda web está activada y el modelo llama a `buscar_web` |
+| Consulta de búsqueda web (máx. 300 caracteres) | El proveedor de búsqueda elegido | Solo si la búsqueda web está activada y el modelo pide una búsqueda |
 | Texto buscado en el historial | Nunca sale del equipo, y no se guarda | — |
 | Imagen o texto OCR completo | Nunca a un proveedor de búsqueda | — |
 | Enlaces del modelo | Tu navegador predeterminado | Solo al pulsar |
@@ -216,7 +218,7 @@ Referencia completa: [docs/CONFIGURACION.md](docs/CONFIGURACION.md). Detalle del
 | Claves de API | Guardadas cifradas con DPAPI, solo descifrables por tu usuario de Windows | — |
 | Registro de diagnóstico | Localmente, en la carpeta de datos (`diagnostico.log`), solo metadatos | Solo si está activado en Ajustes |
 
-La app no envía telemetría. Las únicas peticiones que hace van al endpoint que configures, a un proveedor de búsqueda cuando la búsqueda web está activada, o a tu navegador cuando pulsas un enlace. Detalle del registro de diagnóstico, las capturas HDR y el comportamiento de las ventanas: [docs/CONFIGURACION.md](docs/CONFIGURACION.md).
+La app no envía telemetría. Solo se conecta al endpoint que configures y, si activas la búsqueda web, a tus proveedores de búsqueda. Los enlaces se abren en tu navegador al pulsarlos. Detalle del registro de diagnóstico, las capturas HDR y el comportamiento de las ventanas: [docs/CONFIGURACION.md](docs/CONFIGURACION.md).
 
 ## Consumo
 
@@ -228,7 +230,7 @@ El consumo sube mientras captura y mientras el modelo responde. Estas cifras no 
 
 - **¿Funciona sin conexión?** Sí, con un servidor de modelo local. La búsqueda web necesita conexión, y solo cuando la activas.
 - **¿Necesito GPU?** No. La app en sí no necesita GPU; tu servidor del modelo decide lo que necesita.
-- **¿Puedo usar una API en la nube?** Sí, con cualquier endpoint que responda a `/chat/completions` y una clave de API. Una suscripción de chat no es lo mismo que una clave de API.
+- **¿Puedo usar una API en la nube?** Sí, si ofrece la API `/chat/completions` de OpenAI y tienes una clave de API. En ese caso, tus capturas se envían a ese servicio. Una suscripción de chat no es lo mismo que una clave de API.
 - **¿Funciona en Mac o Linux?** No. Solo Windows 10 o posterior.
 
 ## Limitaciones

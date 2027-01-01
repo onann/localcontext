@@ -5,6 +5,21 @@ captura y overlay) mediante tests `#[ignore]`, sin ventanas visibles ni
 red. Los textos ficticios de la demostración cambian con el idioma; los
 botones y las etiquetas salen de la app, no se dibujan a mano.
 
+## El icono
+
+`assets/icon.ico` se genera con:
+
+```powershell
+python tools\icono.py
+```
+
+`tools/icono.py` dibuja el logo (lienzo de 64x64) por supermuestreo 8x8
+sin leer el SVG y escribe las 6 entradas (16, 20, 24, 32, 48 y 256 px)
+como PNG RGBA. Si cambia el diseño del logo, regenera primero el icono
+con ese comando y después las imágenes que lo llevan (social preview y
+los GIF de demo) con `python tools\demo.py --todo`, revisando con
+`git status` qué otras imágenes hayan cambiado.
+
 ## Regenerar todo
 
 Un solo comando genera las dos versiones, español e inglés:

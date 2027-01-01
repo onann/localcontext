@@ -1,0 +1,106 @@
+# Empaquetar LocalContext
+
+Cómo generar el instalador de Windows, el ZIP portable y los hashes de
+comprobación. El comando no ejecuta el instalador ni abre la app.
+
+## Requisitos
+
+- `rustup` con el target `x86_64-pc-windows-gnu`.
+- Inno Setup 6.7.3 o posterior (`ISCC.exe`), por ejemplo con
+  `winget install -e --id JRSoftware.InnoSetup`. El script lo busca en el
+  `PATH`, en `%LOCALAPPDATA%\Programs\Inno Setup 6` y en
+  `Program Files (x86)\Inno Setup 6`.
+- Windows PowerShell 5.1 o PowerShell 7.
+
+## Comando
+
+```powershell
+pwsh -ExecutionPolicy Bypass -File tools\empaquetar.ps1
+```
+
+En Windows PowerShell 5.1, `powershell -ExecutionPolicy Bypass -File
+tools\empaquetar.ps1`.
+
+## Qué genera
+
+El script compila en release solo con `--target-dir target\paquete` (nunca
+toca `target\release`), con `--locked` y con `--remap-path-prefix` para la
+carpeta de Cargo, la de rustup y la del repositorio, calculadas al ejecutar.
+Comprueba que el `.exe` no contiene la ruta del perfil del usuario y, si
+aparece, se detiene sin generar nada.
+
+Antes de generar, el script borra de `target\paquete\salida\` solo los
+artefactos anteriores de este mismo script: `LocalContext-Setup-*.exe`,
+`LocalContext-*-portable.zip` y `SHA256SUMS.txt`. Así, al subir la versión
+no queda un instalador antiguo que haga fallar el paso que espera un único
+instalador.
+
+En `target\paquete\salida\` deja:
+
+- `LocalContext-Setup-<versión>.exe`: instalador de Inno Setup, solo para el
+  usuario, x64, Windows 10 o posterior. Inglés, español y gallego según el
+  idioma del sistema, sin preguntar si coincide con el suyo. Deja un único
+  acceso directo en el Menú Inicio (`{autoprograms}\LocalContext`), sin
+  carpeta de programa ni acceso al desinstalador.
+- `LocalContext-<versión>-portable.zip`: solo `localcontext.exe` y `LICENSE`,
+  en la raíz del ZIP.
+- `SHA256SUMS.txt`: hashes SHA-256 de los dos archivos anteriores.
+
+La versión sale del propio `.exe` (`VS_VERSIONINFO`), nunca se escribe a mano
+en el script de Inno Setup, y se muestra siempre con tres partes: `0.1.0` en
+el nombre del instalador, `AppVersion`, `UninstallDisplayName` y el ZIP
+(aunque el `.exe` guarde cuatro partes, `0.1.0.0`).
+
+## Cómo subir la versión
+
+1. Cambia `version` en `Cargo.toml` y actualiza `Cargo.lock` con
+   `cargo update -p localcontext` o con una compilación normal.
+2. Ejecuta de nuevo `tools\empaquetar.ps1`. Los nombres de archivo llevan la
+   nueva versión (la del `exe`, con tres partes visibles: `0.1.0`).
+3. No toques el `AppId` de `installer\localcontext.iss`: es fijo y
+   identifica la instalación; cambiarlo rompería las actualizaciones.
+
+## Prueba en Windows Sandbox
+
+`tools\probar-instalador.ps1` lanza los siete casos automatizados
+(instalación nueva, arranque, actualización con la app abierta, app que
+no responde, desinstalaciones silenciosas e interactiva) dentro de
+Windows Sandbox, con la red desactivada y `target\paquete\salida` y
+`tools` en solo lectura; solo `target\paquete\prueba\resultados` se
+escribe. Espera hasta 6 minutos a `resultados\fin.txt`. Deja
+`resultados\resumen.txt` con cada PASA/FALLA y los registros de Inno, y
+`resultados\fin.txt` con `OK` o `FALLO`; `OK` solo si no hubo una
+excepción general, existe `resumen.txt` y se ejecutaron los 7 casos sin
+fallos. Exige `WindowsSandbox.exe` (función activada y equipo reiniciado)
+y no ejecuta nada en el PC real: el script interior se niega a correr si
+el usuario no es `WDAGUtilityAccount`. Para solo generar el `.wsb` sin
+abrirlo, usa `pwsh -ExecutionPolicy Bypass -File tools\probar-instalador.ps1 -SoloGenerar`.
+
+## Pruebas manuales
+
+No hay cobertura automatizada de la instalación: comprueba a mano, en una
+máquina de pruebas y no en la de trabajo:
+
+1. Instalar desde cero y abrir LocalContext desde el menú Inicio.
+2. Marcar «Iniciar con Windows» en una instalación nueva y comprobar el
+   valor `LocalContext` en
+   `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
+3. Actualizar con la app abierta: el instalador debe cerrarla y seguir, la
+   casilla «Iniciar con Windows» no debe aparecer y no debe tocar el valor
+   de inicio con Windows que elijas dentro de la app.
+4. Desinstalar conservando los datos: tras cerrar la app y confirmar la
+   desinstalación, la pregunta de borrar datos sale con «No» por defecto y
+   la carpeta de datos (`%LOCALAPPDATA%\LocalContext`) debe seguir intacta.
+5. Desinstalar borrando los datos: la carpeta de datos desaparece, pero las
+   capturas de `Imágenes\LocalContext` no se tocan.
+6. Desinstalar en silencio: nunca pregunta ni borra los datos del usuario.
+7. Con una instancia de pruebas (`LocalContext-test`) abierta, instalar o
+   actualizar no debe cerrarla: el cierre busca clase y título, no solo la
+   clase.
+
+## Aviso de SmartScreen
+
+El instalador y la app no están firmados digitalmente. Windows puede
+mostrar el aviso de SmartScreen al ejecutar el instalador por primera vez:
+«Windows ha protegido tu PC». Pulsa «Más información» y «Ejecutar de todas
+formas». No se trata de un problema del paquete, solo de la falta de firma.

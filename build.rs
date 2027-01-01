@@ -20,6 +20,7 @@ fn u32le(b: &[u8], o: usize) -> u32 {
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=assets/icon.ico");
+    println!("cargo:rerun-if-env-changed=CARGO_PKG_VERSION");
 
     // (tipo, id, datos), ordenado por tipo e id como exige el formato.
     let ico = fs::read("assets/icon.ico").expect("assets/icon.ico");
@@ -34,6 +35,7 @@ fn main() {
         group.extend((i as u16 + 1).to_le_bytes());
     }
     res.push((14, 1, group));
+    res.push((16, 1, version_info()));
     res.push((24, 1, MANIFEST.as_bytes().to_vec()));
 
     let out = Path::new(&env::var("OUT_DIR").unwrap()).join("resources.o");
@@ -123,4 +125,119 @@ fn coff(res: &[(u32, u32, Vec<u8>)]) -> Vec<u8> {
     o.extend([3u8, 0]);
     o.extend(4u32.to_le_bytes());
     o
+}
+
+/// Versión numérica de `CARGO_PKG_VERSION` en cuatro componentes, con los
+/// huecos rellenados con 0 (p. ej. "0.1.0" -> (0, 1, 0, 0)).
+fn version_parts() -> (u16, u16, u16, u16) {
+    let mut parts = [0u16; 4];
+    for (i, p) in env::var("CARGO_PKG_VERSION")
+        .unwrap_or_default()
+        .split('.')
+        .take(4)
+        .enumerate()
+    {
+        parts[i] = p.parse().unwrap_or(0);
+    }
+    (parts[0], parts[1], parts[2], parts[3])
+}
+
+/// Valor de cadena: UTF-16 con terminador nulo, incluido en
+/// `wValueLength`, igual que escribe `rc.exe`.
+fn utf16_nul(s: &str) -> Vec<u8> {
+    let mut v: Vec<u8> = s.encode_utf16().flat_map(|c| c.to_le_bytes()).collect();
+    v.extend(0u16.to_le_bytes());
+    v
+}
+
+/// Rellena `b` hasta el siguiente múltiplo de 4 bytes.
+fn align4(b: &mut Vec<u8>) {
+    while b.len() % 4 != 0 {
+        b.push(0);
+    }
+}
+
+/// Nodo VS_VERSIONINFO: cabecera, clave UTF-16, valor y subnodos, todo
+/// alineado a 4 bytes. `value_len` es el wValueLength ya interpretado
+/// (en caracteres para texto, en bytes para el bloque fijo).
+fn version_node(key: &str, ty: u16, value_len: u16, value: &[u8], children: &[Vec<u8>]) -> Vec<u8> {
+    let mut b = Vec::new();
+    b.extend(0u16.to_le_bytes()); // wLength, se rellena al final
+    b.extend(value_len.to_le_bytes());
+    b.extend(ty.to_le_bytes());
+    b.extend(utf16_nul(key));
+    align4(&mut b);
+    b.extend(value);
+    align4(&mut b);
+    for child in children {
+        align4(&mut b);
+        b.extend(child);
+    }
+    let len = b.len() as u16;
+    b[0..2].copy_from_slice(&len.to_le_bytes());
+    b
+}
+
+fn version_info() -> Vec<u8> {
+    let (a, b, c, d) = version_parts();
+    let ms = ((a as u32) << 16) | b as u32;
+    let ls = ((c as u32) << 16) | d as u32;
+    let text = format!("{a}.{b}.{c}.{d}");
+    let mut fixed = Vec::new();
+    for v in [
+        0xFEEF_04BD, // dwSignature
+        0x0001_0000, // dwStrucVersion
+        ms,          // dwFileVersionMS
+        ls,          // dwFileVersionLS
+        ms,          // dwProductVersionMS
+        ls,          // dwProductVersionLS
+        0x3F,        // dwFileFlagsMask
+        0,           // dwFileFlags
+        0x0004_0004, // dwOS: VOS__PLATFORM_WINDOWS | VOS_NT_WINDOWS32
+        1,           // dwFileType: VFT_APP
+        0,           // dwSubtype
+        0,           // dwDateMS
+        0,           // dwDateLS
+    ] {
+        fixed.extend(v.to_le_bytes());
+    }
+    let strings: [(&str, String); 8] = [
+        ("CompanyName", "LocalContext contributors".into()),
+        ("FileDescription", "LocalContext".into()),
+        ("FileVersion", text.clone()),
+        ("InternalName", "localcontext".into()),
+        ("LegalCopyright", "Copyright (c) 2026 LocalContext contributors".into()),
+        ("OriginalFilename", "localcontext.exe".into()),
+        ("ProductName", "LocalContext".into()),
+        ("ProductVersion", text),
+    ];
+    let entries: Vec<Vec<u8>> = strings
+        .iter()
+        .map(|(k, v)| {
+            version_node(
+                k,
+                1,
+                (v.encode_utf16().count() + 1) as u16,
+                &utf16_nul(v),
+                &[],
+            )
+        })
+        .collect();
+    // Idioma en-US (0x0409), juego de caracteres Unicode (0x04b0).
+    let table = version_node("040904B0", 1, 0, &[], &entries);
+    let string_file_info = version_node("StringFileInfo", 1, 0, &[], &[table]);
+    // Traducción: idioma y juego de caracteres como dos u16 (4 bytes en
+    // total, 09 04 B0 04), no como dos u32.
+    let mut translation = Vec::new();
+    translation.extend(0x0409u16.to_le_bytes());
+    translation.extend(0x04b0u16.to_le_bytes());
+    let var = version_node("Translation", 0, 4, &translation, &[]);
+    let var_file_info = version_node("VarFileInfo", 1, 0, &[], &[var]);
+    version_node(
+        "VS_VERSION_INFO",
+        0,
+        fixed.len() as u16,
+        &fixed,
+        &[string_file_info, var_file_info],
+    )
 }

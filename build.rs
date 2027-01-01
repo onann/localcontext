@@ -202,11 +202,11 @@ fn version_info() -> Vec<u8> {
         fixed.extend(v.to_le_bytes());
     }
     let strings: [(&str, String); 8] = [
-        ("CompanyName", "LocalContext contributors".into()),
+        ("CompanyName", "onann".into()),
         ("FileDescription", "LocalContext".into()),
         ("FileVersion", text.clone()),
         ("InternalName", "localcontext".into()),
-        ("LegalCopyright", "Copyright (c) 2026 LocalContext contributors".into()),
+        ("LegalCopyright", "Copyright (c) 2026 onann".into()),
         ("OriginalFilename", "localcontext.exe".into()),
         ("ProductName", "LocalContext".into()),
         ("ProductVersion", text),

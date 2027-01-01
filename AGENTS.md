@@ -38,6 +38,7 @@ Rust y Win32 nativo (crate `windows` 0.58).
 - `build.rs`: incrusta icono, manifiesto y `VS_VERSIONINFO` (versión de `CARGO_PKG_VERSION`) sin `rc.exe` ni `windres`.
 - `installer/localcontext.iss`: instalador de Inno Setup 6 (solo usuario, x64, inglés/español/gallego), con `AppId` fijo y versión leída del `.exe`; `installer/Galician.isl`: traducción gallega descargada de la rama `is-6_7_3` de Inno Setup.
 - `tools/empaquetar.ps1`: compila en release con `--target-dir target\paquete`, genera el instalador, el ZIP portable y `SHA256SUMS.txt` en `target\paquete\salida`.
+- `tools/probar-instalador.ps1` y `tools/probar-instalador-dentro.ps1`: prueba del instalador en Windows Sandbox (genera el `.wsb` y espera `resultados\fin.txt`; el script interior solo corre en el Sandbox).
 - `docs/EMPAQUETAR.md`: requisitos, comando de empaquetado, cómo subir la versión y pruebas manuales de instalación.
 
 ## Compilar y probar

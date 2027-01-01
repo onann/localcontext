@@ -60,6 +60,20 @@ el nombre del instalador, `AppVersion`, `UninstallDisplayName` y el ZIP
 3. No toques el `AppId` de `installer\localcontext.iss`: es fijo y
    identifica la instalación; cambiarlo rompería las actualizaciones.
 
+## Prueba en Windows Sandbox
+
+`tools\probar-instalador.ps1` lanza los siete casos automatizados
+(instalación nueva, arranque, actualización con la app abierta, app que
+no responde, desinstalaciones silenciosas e interactiva) dentro de
+Windows Sandbox, con la red desactivada y `target\paquete\salida` y
+`tools` en solo lectura; solo `target\paquete\prueba\resultados` se
+escribe. Deja `resultados\resumen.txt` con cada PASA/FALLA y los
+registros de Inno, y `resultados\fin.txt` con `OK` o `FALLO`. Exige
+`WindowsSandbox.exe` (función activada y equipo reiniciado) y no
+ejecuta nada en el PC real: el script interior se niega a correr si el
+usuario no es `WDAGUtilityAccount`. Para solo generar el `.wsb` sin
+abrirlo, usa `pwsh -ExecutionPolicy Bypass -File tools\probar-instalador.ps1 -SoloGenerar`.
+
 ## Pruebas manuales
 
 No hay cobertura automatizada de la instalación: comprueba a mano, en una

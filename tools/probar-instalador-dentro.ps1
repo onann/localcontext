@@ -19,6 +19,8 @@ $ErrorActionPreference = 'Stop'
 $script:Fallos = 0
 $script:Lineas = @()
 $script:Win32Ok = $false
+$script:ExcepcionGeneral = $false
+$script:CasosEjecutados = 0
 
 function Registrar {
     param(
@@ -67,10 +69,16 @@ function Invoke-Instalador {
     if ($null -eq $proceso) {
         return [pscustomobject]@{ ExitCode = -1; ElapsedSec = 0; TimedOut = $true; ProcessId = 0; Process = $null }
     }
+    # Leer Handle justo tras arrancar: en PowerShell 5.1, WaitForExit(ms)
+    # puede dejar ExitCode vacío si no se ha inicializado el handle.
+    try { $null = $proceso.Handle } catch { }
     $salio = $proceso.WaitForExit($TimeoutSec * 1000)
     $codigo = -1
     if ($salio) {
-        try { $codigo = $proceso.ExitCode } catch { $codigo = -1 }
+        try {
+            $codigo = $proceso.ExitCode
+            if ($null -eq $codigo) { $codigo = -1 }
+        } catch { $codigo = -1 }
     }
     return [pscustomobject]@{
         ExitCode   = $codigo
@@ -91,10 +99,16 @@ function Invoke-DesinstaladorSilencioso {
     if ($null -eq $proceso) {
         return [pscustomobject]@{ ExitCode = -1; ElapsedSec = 0; TimedOut = $true; ProcessId = 0; Process = $null }
     }
+    # Leer Handle justo tras arrancar: en PowerShell 5.1, WaitForExit(ms)
+    # puede dejar ExitCode vacío si no se ha inicializado el handle.
+    try { $null = $proceso.Handle } catch { }
     $salio = $proceso.WaitForExit($TimeoutSec * 1000)
     $codigo = -1
     if ($salio) {
-        try { $codigo = $proceso.ExitCode } catch { $codigo = -1 }
+        try {
+            $codigo = $proceso.ExitCode
+            if ($null -eq $codigo) { $codigo = -1 }
+        } catch { $codigo = -1 }
     }
     return [pscustomobject]@{
         ExitCode  = $codigo
@@ -232,13 +246,16 @@ function Close-AppByWindow {
 function Start-AppAndWaitWindow {
     param([int]$TimeoutSec = 15)
     $proceso = Start-Process -FilePath $script:AppExe -PassThru
+    # Leer Handle justo tras arrancar (ver Invoke-Instalador).
+    try { $null = $proceso.Handle } catch { }
     $hwnd = Wait-AppWindow -TimeoutSec $TimeoutSec
     return [pscustomobject]@{ Process = $proceso; Hwnd = $hwnd }
 }
 
 function Suspend-Process {
     param([int]$IdProceso)
-    $handle = [Win32Prueba]::OpenProcess(0x0008, $false, $IdProceso)
+    # PROCESS_SUSPEND_RESUME (0x0800): hace falta para suspender/reanudar.
+    $handle = [Win32Prueba]::OpenProcess(0x0800, $false, $IdProceso)
     if ($handle -eq [IntPtr]::Zero) {
         return $false
     }
@@ -251,7 +268,8 @@ function Suspend-Process {
 
 function Resume-Process {
     param([int]$IdProceso)
-    $handle = [Win32Prueba]::OpenProcess(0x0008, $false, $IdProceso)
+    # PROCESS_SUSPEND_RESUME (0x0800): hace falta para suspender/reanudar.
+    $handle = [Win32Prueba]::OpenProcess(0x0800, $false, $IdProceso)
     if ($handle -eq [IntPtr]::Zero) {
         return $false
     }
@@ -320,8 +338,11 @@ function Guardar-Dialogo {
 
 function Test-BotonCoincide {
     param([string[]]$Patrones, [string]$Texto)
+    # Los botones Win32 llevan el acelerador '&' («&Yes», «&Sí»): se quita
+    # antes de comparar, también en el patrón por si lo llevara.
+    $textoLimpio = ($Texto -replace '&', '')
     foreach ($patron in $Patrones) {
-        if ($Texto -ieq $patron) {
+        if ($textoLimpio -ieq ($patron -replace '&', '')) {
             return $true
         }
     }
@@ -339,7 +360,8 @@ function Click-BotonDialogo {
         $botones = $raiz.FindAll([System.Windows.Automation.TreeScope]::Descendants, $condicion)
         foreach ($patron in $Patrones) {
             foreach ($boton in $botones) {
-                if ($boton.Current.Name -ieq $patron) {
+                # Quitar el acelerador '&' antes de comparar.
+                if (($boton.Current.Name -replace '&', '') -ieq ($patron -replace '&', '')) {
                     $invocar = $boton.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
                     $invocar.Invoke()
                     return $true
@@ -351,7 +373,8 @@ function Click-BotonDialogo {
     try {
         foreach ($patron in $Patrones) {
             foreach ($hijo in @([Win32Prueba]::GetChildWindows($Hwnd))) {
-                if ($hijo.ClassName -eq 'Button' -and $hijo.Text -ieq $patron) {
+                # Quitar el acelerador '&' antes de comparar.
+                if ($hijo.ClassName -eq 'Button' -and (($hijo.Text -replace '&', '') -ieq ($patron -replace '&', ''))) {
                     [Win32Prueba]::PostMessageW($hijo.Handle, 0x00F5, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
                     return $true
                 }
@@ -360,6 +383,31 @@ function Click-BotonDialogo {
     } catch {
     }
     return $false
+}
+
+function Get-PidsProcesoYDescendientes {
+    param([int]$IdProceso)
+    $pids = @($IdProceso)
+    $todos = @()
+    try {
+        $todos = @(Get-CimInstance -ClassName Win32_Process -Property ProcessId, ParentProcessId -ErrorAction Stop)
+    } catch {
+        try {
+            $todos = @(Get-WmiObject -Class Win32_Process -Property ProcessId, ParentProcessId -ErrorAction Stop)
+        } catch {
+        }
+    }
+    $cambiado = $true
+    while ($cambiado) {
+        $cambiado = $false
+        foreach ($proc in $todos) {
+            if ($pids -contains $proc.ParentProcessId -and $proc.ProcessId -notin $pids) {
+                $pids += $proc.ProcessId
+                $cambiado = $true
+            }
+        }
+    }
+    return $pids
 }
 
 function Wait-ForDialogo {
@@ -372,28 +420,34 @@ function Wait-ForDialogo {
     )
     $deadline = (Get-Date).AddSeconds($TimeoutSec)
     while ((Get-Date) -lt $deadline) {
-        foreach ($ventana in @([Win32Prueba]::GetWindowsForProcess($IdProceso))) {
-            if ($ExcluirHwnds -contains $ventana.Handle) {
-                continue
-            }
-            $hijos = @([Win32Prueba]::GetChildWindows($ventana.Handle))
-            $hayBoton = $false
-            foreach ($hijo in $hijos) {
-                if ($hijo.ClassName -eq 'Button' -and (Test-BotonCoincide -Patrones $Patrones -Texto $hijo.Text)) {
-                    $hayBoton = $true
-                    break
-                }
-            }
-            if (-not $hayBoton) {
-                continue
-            }
-            if ($RequiereTextoDatos) {
-                $texto = (@(Get-TextoDialogo -Hwnd $ventana.Handle) -join "`n")
-                if ($texto -notmatch '(?i)Borrar|Delete|historial|history|datos de usuario|user data|ajustes|settings') {
+        # unins000.exe se copia a una carpeta temporal y los diálogos los
+        # muestra un proceso HIJO: buscar en el PID original y en todos sus
+        # descendientes, recalculados en cada vuelta.
+        $pids = @(Get-PidsProcesoYDescendientes -IdProceso $IdProceso)
+        foreach ($pidActual in $pids) {
+            foreach ($ventana in @([Win32Prueba]::GetWindowsForProcess($pidActual))) {
+                if ($ExcluirHwnds -contains $ventana.Handle) {
                     continue
                 }
+                $hijos = @([Win32Prueba]::GetChildWindows($ventana.Handle))
+                $hayBoton = $false
+                foreach ($hijo in $hijos) {
+                    if ($hijo.ClassName -eq 'Button' -and (Test-BotonCoincide -Patrones $Patrones -Texto $hijo.Text)) {
+                        $hayBoton = $true
+                        break
+                    }
+                }
+                if (-not $hayBoton) {
+                    continue
+                }
+                if ($RequiereTextoDatos) {
+                    $texto = (@(Get-TextoDialogo -Hwnd $ventana.Handle) -join "`n")
+                    if ($texto -notmatch '(?i)Borrar|Delete|historial|history|datos de usuario|user data|ajustes|settings') {
+                        continue
+                    }
+                }
+                return $ventana.Handle
             }
-            return $ventana.Handle
         }
         Start-Sleep -Milliseconds 250
     }
@@ -545,6 +599,7 @@ public static class Win32Prueba
 
     # 1. Instalación nueva.
     try {
+        $script:CasosEjecutados++
         $log1 = Join-Path $script:ResultadosDir 'log-1-nueva.txt'
         $resultado1 = Invoke-Instalador -Argumentos ('/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /TASKS="startup" /LOG="' + $log1 + '"') -TimeoutSec 120
         Copiar-Registro -Origen $log1 -Destino $log1
@@ -580,8 +635,11 @@ public static class Win32Prueba
 
     # 2. La app arranca.
     try {
+        $script:CasosEjecutados++
         $inicio2 = Get-Date
         $proceso2 = Start-Process -FilePath $script:AppExe -PassThru
+        # Leer Handle justo tras arrancar (ver Invoke-Instalador).
+        try { $null = $proceso2.Handle } catch { }
         $vivo5s = $false
         while (((Get-Date) - $inicio2).TotalSeconds -lt 5) {
             if (-not (Test-ProcesoVivo $proceso2.Id)) {
@@ -601,6 +659,7 @@ public static class Win32Prueba
 
     # 3. Actualización con la app abierta (Run borrado antes).
     try {
+        $script:CasosEjecutados++
         $pidAnterior = $script:PidApp2
         Borrar-ValorRun
         $centinela3 = Join-Path $script:DataDir 'centinela-caso-3.txt'
@@ -623,6 +682,7 @@ public static class Win32Prueba
 
     # 4. App que no responde: suspender y reinstalar.
     try {
+        $script:CasosEjecutados++
         $arranque4 = Start-AppAndWaitWindow -TimeoutSec 15
         $pid4 = $arranque4.Process.Id
         Registrar '4. App que no responde: ventana encontrada antes de suspender' ($arranque4.Hwnd -ne [IntPtr]::Zero) "PID $pid4; HWND $($arranque4.Hwnd)"
@@ -648,6 +708,7 @@ public static class Win32Prueba
 
     # 5. Desinstalación silenciosa con la app abierta y Run a otra ruta.
     try {
+        $script:CasosEjecutados++
         $arranque5 = Start-AppAndWaitWindow -TimeoutSec 15
         $pid5 = $arranque5.Process.Id
         Registrar '5. Desinstalación silenciosa: app abierta' ($arranque5.Hwnd -ne [IntPtr]::Zero) "PID $pid5; HWND $($arranque5.Hwnd)"
@@ -671,6 +732,7 @@ public static class Win32Prueba
 
     # 6. Reinstala y desinstala en silencio con Run apuntando a la app.
     try {
+        $script:CasosEjecutados++
         $log6a = Join-Path $script:ResultadosDir 'log-6-reinstalar.txt'
         $resultado6 = Invoke-Instalador -Argumentos ('/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /TASKS="startup" /LOG="' + $log6a + '"') -TimeoutSec 120
         Copiar-Registro -Origen $log6a -Destino $log6a
@@ -690,6 +752,7 @@ public static class Win32Prueba
 
     # 7. Reinstala y desinstala de forma interactiva pulsando botones.
     try {
+        $script:CasosEjecutados++
         $log7a = Join-Path $script:ResultadosDir 'log-7-reinstalar.txt'
         $resultado7 = Invoke-Instalador -Argumentos ('/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG="' + $log7a + '"') -TimeoutSec 120
         Copiar-Registro -Origen $log7a -Destino $log7a
@@ -701,9 +764,13 @@ public static class Win32Prueba
         New-Centinela -Ruta $centinelaImagenes -Contenido 'centinela-imagenes'
         $log7b = Join-Path $script:ResultadosDir 'log-7-desinstalar.txt'
         $proceso7 = Start-Process -FilePath $script:UninsPath -ArgumentList ('/NORESTART /LOG="' + $log7b + '"') -PassThru
+        # Leer Handle justo tras arrancar (ver Invoke-Instalador).
+        try { $null = $proceso7.Handle } catch { }
         if ($null -eq $proceso7) {
             Registrar '7. Desinstalación interactiva: arranque del desinstalador' $false 'Start-Process devolvió $null'
         } else {
+            $hwndPrimero = [IntPtr]::Zero
+            $hwndSegundo = [IntPtr]::Zero
             $hwndPrimero = Wait-ForDialogo -IdProceso $proceso7.Id -TimeoutSec 20 -Patrones @('Uninstall', 'Desinstalar', 'Yes', 'Sí', 'Si', 'OK', 'Aceptar', 'Confirmar', 'Confirm')
             Registrar '7. Desinstalación interactiva: primer diálogo en 20 s' ($hwndPrimero -ne [IntPtr]::Zero) "HWND $hwndPrimero"
             if ($hwndPrimero -ne [IntPtr]::Zero) {
@@ -718,7 +785,25 @@ public static class Win32Prueba
                     Registrar '7. Desinstalación interactiva: «Sí» en la pregunta de datos' $clic2 $rutaDialogo2
                 }
             }
+            # Aviso final de Inno («OK»/«Aceptar»), excluyendo los diálogos
+            # anteriores: se espera 20 s, se guarda su texto y se pulsa.
+            $excluirFinal = @()
+            if ($hwndPrimero -ne [IntPtr]::Zero) { $excluirFinal += $hwndPrimero }
+            if ($hwndSegundo -ne [IntPtr]::Zero) { $excluirFinal += $hwndSegundo }
+            $hwndTercero = Wait-ForDialogo -IdProceso $proceso7.Id -TimeoutSec 20 -Patrones @('OK', 'Aceptar') -ExcluirHwnds $excluirFinal
+            Registrar '7. Desinstalación interactiva: aviso final (OK/Aceptar) en 20 s' ($hwndTercero -ne [IntPtr]::Zero) "HWND $hwndTercero"
+            if ($hwndTercero -ne [IntPtr]::Zero) {
+                $rutaDialogo3 = Guardar-Dialogo -Hwnd $hwndTercero -Numero 3
+                $clic3 = Click-BotonDialogo -Hwnd $hwndTercero -Patrones @('OK', 'Aceptar')
+                Registrar '7. Desinstalación interactiva: botón OK/Aceptar del aviso final pulsado' $clic3 $rutaDialogo3
+            }
             $salio7 = $proceso7.WaitForExit(60000)
+            $exitCode7 = $null
+            if ($salio7) {
+                try { $exitCode7 = $proceso7.ExitCode } catch { $exitCode7 = $null }
+            }
+            $terminaOk = $salio7 -and ($null -ne $exitCode7) -and (-not (Test-ProcesoVivo $proceso7.Id))
+            Registrar '7. Desinstalación interactiva: el desinstalador termina' $terminaOk "salió: $salio7; código $(if ($null -eq $exitCode7) { 'vacío' } else { $exitCode7 })"
             $efecto7 = Wait-Until { (-not (Test-Path -LiteralPath $script:AppExe)) -and (-not (Test-Path -LiteralPath $script:DataDir)) } -TimeoutSec 60
             Registrar '7. Desinstalación interactiva: programa desaparece' $efecto7 "salió el desinstalador: $salio7; exe existe: $(Test-Path -LiteralPath $script:AppExe) (registro: $log7b)"
             Registrar '7. Desinstalación interactiva: carpeta de datos desaparece' (-not (Test-Path -LiteralPath $script:DataDir)) $script:DataDir
@@ -728,16 +813,20 @@ public static class Win32Prueba
         Registrar '7. Desinstalación interactiva' $false $_.Exception.Message
     }
 } catch {
+    $script:ExcepcionGeneral = $true
     try {
-        if (Test-Path -LiteralPath $script:ResumenPath) {
+        if ($null -ne $script:ResumenPath -and (Test-Path -LiteralPath $script:ResumenPath)) {
             Registrar 'Excepción general' $false $_.Exception.Message
         }
     } catch {
     }
 } finally {
     try {
-        if (Test-Path -LiteralPath $script:ResultadosDir) {
-            $fin = $(if ($script:Fallos -eq 0) { 'OK' } else { 'FALLO' })
+        if ($null -ne $script:ResultadosDir -and (Test-Path -LiteralPath $script:ResultadosDir)) {
+            # fin.txt solo dice OK si no hubo excepción general, existe
+            # resumen.txt y se ejecutaron los 7 casos sin fallos.
+            $resumenOk = ($null -ne $script:ResumenPath) -and (Test-Path -LiteralPath $script:ResumenPath)
+            $fin = $(if (($script:Fallos -eq 0) -and (-not $script:ExcepcionGeneral) -and $resumenOk -and ($script:CasosEjecutados -ge 7)) { 'OK' } else { 'FALLO' })
             Set-Content -LiteralPath (Join-Path $script:ResultadosDir 'fin.txt') -Value $fin -Encoding UTF8 -Force
         }
     } catch {

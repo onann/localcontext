@@ -1,7 +1,7 @@
 ﻿# Prueba del instalador de LocalContext en Windows Sandbox.
 # Comprueba que existe WindowsSandbox.exe y un único instalador en
 # target\paquete\salida, crea target\paquete\prueba\resultados (nueva),
-# genera el .wsb y lo abre. Espera con límite de 4 minutos a
+# genera el .wsb y lo abre. Espera con límite de 6 minutos a
 # resultados\fin.txt, muestra el resumen y devuelve 0 solo si todo pasa.
 # No cierra el Sandbox a la fuerza.
 # Con -SoloGenerar genera el .wsb sin abrirlo (y sin exigir
@@ -76,7 +76,7 @@ try {
         $writer.WriteStartElement('MappedFolder')
         $writer.WriteElementString('HostFolder', $folder.Host)
         $writer.WriteElementString('ReadOnly', $folder.ReadOnly.ToString().ToLowerInvariant())
-        $writer.WriteElementString('MappedFolder', $folder.Mapped)
+        $writer.WriteElementString('SandboxFolder', $folder.Mapped)
         $writer.WriteEndElement()
     }
     $writer.WriteEndElement()
@@ -96,17 +96,17 @@ if ($SoloGenerar) {
     exit 0
 }
 
-# Abre el Sandbox y espera a fin.txt con límite de 4 minutos.
+# Abre el Sandbox y espera a fin.txt con límite de 6 minutos.
 Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\WindowsSandbox.exe') -ArgumentList ('"' + $wsbPath + '"') | Out-Null
 $finPath = Join-Path $resultadosDir 'fin.txt'
 $resumenPath = Join-Path $resultadosDir 'resumen.txt'
-$deadline = (Get-Date).AddMinutes(4)
+$deadline = (Get-Date).AddMinutes(6)
 while (-not (Test-Path -LiteralPath $finPath) -and (Get-Date) -lt $deadline) {
     Start-Sleep -Seconds 2
 }
 
 if (-not (Test-Path -LiteralPath $finPath)) {
-    Write-Host 'No se recibió resultados\fin.txt en 4 minutos. El Sandbox no se cierra a la fuerza.'
+    Write-Host 'No se recibió resultados\fin.txt en 6 minutos. El Sandbox no se cierra a la fuerza.'
     exit 1
 }
 
